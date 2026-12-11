@@ -1,0 +1,275 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function stagingNamespace(appId) {
+      return appId == 'fercofarma-erp-staging';
+    }
+
+    function signedIn() {
+      return request.auth != null;
+    }
+
+    function staffDocPath(appId, uid) {
+      return /databases/$(database)/documents/artifacts/$(appId)/public/data/staff/$(uid);
+    }
+
+    function hasActiveProfile(appId) {
+      return signedIn()
+        && exists(staffDocPath(appId, request.auth.uid))
+        && get(staffDocPath(appId, request.auth.uid)).data.activo != false
+        && get(staffDocPath(appId, request.auth.uid)).data.uid == request.auth.uid;
+    }
+
+    function hasRole(appId, role) {
+      return hasActiveProfile(appId)
+        && get(staffDocPath(appId, request.auth.uid)).data.rol == role;
+    }
+
+    function isAdmin(appId) { return hasRole(appId, 'Administrador'); }
+    function isDispatcher(appId) { return hasRole(appId, 'Despachador'); }
+    function isCourier(appId) { return hasRole(appId, 'Domiciliario'); }
+    function isEmployee(appId) {
+      return isAdmin(appId) || isDispatcher(appId) || isCourier(appId);
+    }
+
+    function isAssignedCourier(appId) {
+      return isCourier(appId)
+        && resource.data.get('domiciliarioId', '') == request.auth.uid;
+    }
+
+    // A dispatcher can create an order only together with its linked sale movement.
+    function dispatcherCanCreateOrder(appId, orderId) {
+      let movementPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/movements/$(request.resource.data.get('movimientoId', '__missing__'));
+      return stagingNamespace(appId)
+        && isDispatcher(appId)
+        && request.resource.data.despachadorId == request.auth.uid
+        && request.resource.data.movimientoId is string
+        && existsAfter(movementPath)
+        && getAfter(movementPath).data.referenciaId == orderId
+        && getAfter(movementPath).data.tipo in ['VENTA', 'VENTA_CREDITO'];
+    }
+
+    // A dispatcher may reduce product stock only as part of a linked sale transaction.
+    function dispatcherDecreasesProductStock(appId, productId) {
+      let orderPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/orders/$(request.resource.data.get('ultimoPedidoId', '__missing__'));
+      return isDispatcher(appId)
+        && resource.data.activo != false
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'ultimoPedidoId'])
+        && request.resource.data.ultimoPedidoId is string
+        && request.resource.data.ultimoPedidoId != resource.data.get('ultimoPedidoId', '')
+        && request.resource.data.stock is int
+        && request.resource.data.stock >= 0
+        && request.resource.data.stock < resource.data.get('stock', 0)
+        && existsAfter(orderPath)
+        && getAfter(orderPath).data.despachadorId == request.auth.uid
+        && productId in getAfter(orderPath).data.productIds
+        && getAfter(orderPath).data.stockReductions[productId] == resource.data.get('stock', 0) - request.resource.data.stock;
+    }
+
+    // A dispatcher can increase a client's CxC only from the credit balance of a new sale.
+    function dispatcherAddsClientCredit(appId, clientId) {
+      let orderPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/orders/$(request.resource.data.get('ultimoCreditoPedidoId', '__missing__'));
+      return isDispatcher(appId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'ultimoCreditoPedidoId'])
+        && request.resource.data.ultimoCreditoPedidoId is string
+        && request.resource.data.saldoCxC is number
+        && request.resource.data.saldoCxC > resource.data.get('saldoCxC', 0)
+        && existsAfter(orderPath)
+        && getAfter(orderPath).data.clienteId == clientId
+        && getAfter(orderPath).data.despachadorId == request.auth.uid
+        && getAfter(orderPath).data.saldoPendiente == request.resource.data.saldoCxC - resource.data.get('saldoCxC', 0);
+    }
+
+    // A dispatcher can reduce CxC only with an ABONO_CLIENTE movement in the same transaction.
+    function dispatcherAppliesClientPayment(appId, clientId) {
+      let movementPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/movements/$(request.resource.data.get('ultimoAbonoMovimientoId', '__missing__'));
+      return isDispatcher(appId)
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'ultimoAbonoMovimientoId'])
+        && request.resource.data.ultimoAbonoMovimientoId is string
+        && request.resource.data.saldoCxC is number
+        && request.resource.data.saldoCxC >= 0
+        && request.resource.data.saldoCxC < resource.data.get('saldoCxC', 0)
+        && existsAfter(movementPath)
+        && getAfter(movementPath).data.tipo == 'ABONO_CLIENTE'
+        && getAfter(movementPath).data.referenciaId == clientId
+        && getAfter(movementPath).data.monto == resource.data.get('saldoCxC', 0) - request.resource.data.saldoCxC;
+    }
+
+    // The dispatcher movement must match a newly created order and its recorded split.
+    function dispatcherRecordsSaleMovement(appId, movementId) {
+      let orderPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/orders/$(request.resource.data.get('referenciaId', '__missing__'));
+      return isDispatcher(appId)
+        && request.resource.data.referenciaId is string
+        && existsAfter(orderPath)
+        && getAfter(orderPath).data.movimientoId == movementId
+        && getAfter(orderPath).data.despachadorId == request.auth.uid
+        && getAfter(orderPath).data.montoPagado == request.resource.data.monto
+        && getAfter(orderPath).data.reparto.costoReposicion == request.resource.data.costoReposicion
+        && getAfter(orderPath).data.reparto.montoOperativo == request.resource.data.montoOperativo
+        && getAfter(orderPath).data.reparto.montoUtilidad == request.resource.data.montoUtilidad
+        && ((request.resource.data.monto > 0 && request.resource.data.tipo == 'VENTA')
+          || (request.resource.data.monto == 0 && request.resource.data.tipo == 'VENTA_CREDITO'))
+        && request.resource.data.usuario == get(staffDocPath(appId, request.auth.uid)).data.nombre
+        && request.resource.data.rol == 'Despachador';
+    }
+
+    function dispatcherRecordsClientAbono(appId, movementId) {
+      let clientPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/clients/$(request.resource.data.get('referenciaId', '__missing__'));
+      return isDispatcher(appId)
+        && request.resource.data.tipo == 'ABONO_CLIENTE'
+        && request.resource.data.referenciaId is string
+        && existsAfter(clientPath)
+        && getAfter(clientPath).data.ultimoAbonoMovimientoId == movementId
+        && get(clientPath).data.get('saldoCxC', 0) - getAfter(clientPath).data.get('saldoCxC', 0) == request.resource.data.monto
+        && request.resource.data.usuario == get(staffDocPath(appId, request.auth.uid)).data.nombre
+        && request.resource.data.rol == 'Despachador';
+    }
+
+    function courierPaymentUpdatesClient(appId, clientId) {
+      let orderPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/orders/$(request.resource.data.get('ultimoAbonoPedidoId', '__missing__'));
+      return isCourier(appId)
+        && request.resource.data.ultimoAbonoPedidoId is string
+        && existsAfter(orderPath)
+        && getAfter(orderPath).data.clienteId == clientId
+        && getAfter(orderPath).data.estado == 'Entregado'
+        && getAfter(orderPath).data.get('domiciliarioId', '') == request.auth.uid
+        && getAfter(orderPath).data.montoPagado > get(orderPath).data.get('montoPagado', 0)
+        && request.resource.data.saldoCxC == resource.data.get('saldoCxC', 0)
+          - (getAfter(orderPath).data.montoPagado - get(orderPath).data.get('montoPagado', 0));
+    }
+
+    // A courier can close an assigned order only together with its linked delivery movement.
+    function courierCanConfirmOrder(appId, orderId) {
+      let movementId = request.resource.data.get('movimientoEntregaId', '__missing__');
+      let movementPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/movements/$(movementId);
+      return isCourier(appId)
+        && resource.data.get('domiciliarioId', '') == request.auth.uid
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+          'estado', 'medioPago', 'montoPagado', 'montoPagadoEfectivo', 'montoPagadoTransferencia', 'recaudoEfectivoEntrega',
+          'saldoPendiente', 'fechaEntrega', 'movimientoEntregaId'
+        ])
+        && request.resource.data.estado == 'Entregado'
+        && request.resource.data.movimientoEntregaId is string
+        && request.resource.data.montoPagado is number
+        && request.resource.data.montoPagadoEfectivo is number
+        && request.resource.data.montoPagadoTransferencia is number
+        && request.resource.data.recaudoEfectivoEntrega is number
+        && request.resource.data.recaudoEfectivoEntrega >= resource.data.get('recaudoEfectivoEntrega', 0)
+        && request.resource.data.recaudoEfectivoEntrega - resource.data.get('recaudoEfectivoEntrega', 0)
+          == (request.resource.data.medioPago == 'Efectivo' ? request.resource.data.montoPagado - resource.data.get('montoPagado', 0) : 0)
+        && request.resource.data.montoPagadoEfectivo >= resource.data.get('montoPagadoEfectivo', resource.data.get('medioPago', '') == 'Efectivo' ? resource.data.get('montoPagado', 0) : 0)
+        && request.resource.data.montoPagadoTransferencia >= resource.data.get('montoPagadoTransferencia', resource.data.get('medioPago', '') == 'Transferencia' ? resource.data.get('montoPagado', 0) : 0)
+        && request.resource.data.montoPagadoEfectivo - resource.data.get('montoPagadoEfectivo', resource.data.get('medioPago', '') == 'Efectivo' ? resource.data.get('montoPagado', 0) : 0)
+          == (request.resource.data.medioPago == 'Efectivo' ? request.resource.data.montoPagado - resource.data.get('montoPagado', 0) : 0)
+        && request.resource.data.montoPagadoTransferencia - resource.data.get('montoPagadoTransferencia', resource.data.get('medioPago', '') == 'Transferencia' ? resource.data.get('montoPagado', 0) : 0)
+          == (request.resource.data.medioPago == 'Transferencia' ? request.resource.data.montoPagado - resource.data.get('montoPagado', 0) : 0)
+        && request.resource.data.montoPagado == request.resource.data.montoPagadoEfectivo + request.resource.data.montoPagadoTransferencia
+        && request.resource.data.saldoPendiente is number
+        && request.resource.data.saldoPendiente >= 0
+        && request.resource.data.montoPagado >= resource.data.get('montoPagado', 0)
+        && request.resource.data.saldoPendiente <= resource.data.get('saldoPendiente', 0)
+        && request.resource.data.montoPagado - resource.data.get('montoPagado', 0)
+          == resource.data.get('saldoPendiente', 0) - request.resource.data.saldoPendiente
+        && existsAfter(movementPath)
+        && getAfter(movementPath).data.referenciaId == orderId
+        && getAfter(movementPath).data.monto == request.resource.data.montoPagado - resource.data.get('montoPagado', 0)
+        && getAfter(movementPath).data.tipo in ['ABONO_CLIENTE', 'ENTREGA_CONFIRMADA'];
+    }
+
+    function courierCanRecordDeliveryMovement(appId, movementId) {
+      let orderPath = /databases/$(database)/documents/artifacts/$(appId)/public/data/orders/$(request.resource.data.get('referenciaId', '__missing__'));
+      return isCourier(appId)
+        && request.resource.data.referenciaId is string
+        && existsAfter(orderPath)
+        && getAfter(orderPath).data.estado == 'Entregado'
+        && getAfter(orderPath).data.movimientoEntregaId == movementId
+        && getAfter(orderPath).data.get('domiciliarioId', '') == request.auth.uid
+        && request.resource.data.monto == getAfter(orderPath).data.montoPagado - get(orderPath).data.get('montoPagado', 0)
+        && request.resource.data.tipo in ['ABONO_CLIENTE', 'ENTREGA_CONFIRMADA']
+        && request.resource.data.usuario == get(staffDocPath(appId, request.auth.uid)).data.nombre
+        && request.resource.data.rol == 'Domiciliario';
+    }
+
+    match /artifacts/{appId}/public/data/staff/{staffId} {
+      allow get: if stagingNamespace(appId) && signedIn()
+        && (request.auth.uid == staffId || isAdmin(appId));
+      allow list: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId));
+      allow create, update, delete: if stagingNamespace(appId) && isAdmin(appId);
+    }
+
+    match /artifacts/{appId}/public/data/config/{configId} {
+      allow read: if stagingNamespace(appId) && isEmployee(appId);
+      allow create, update: if stagingNamespace(appId) && isAdmin(appId);
+      allow delete: if false;
+    }
+
+    match /artifacts/{appId}/public/data/products/{productId} {
+      allow read: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId));
+      allow create: if stagingNamespace(appId) && isAdmin(appId);
+      allow delete: if stagingNamespace(appId) && isAdmin(appId) && resource.data.stock == 0;
+      allow update: if stagingNamespace(appId) && (
+        isAdmin(appId) || dispatcherDecreasesProductStock(appId, productId)
+      );
+    }
+
+    match /artifacts/{appId}/public/data/clients/{clientId} {
+      allow get: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId));
+      allow list: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId));
+      allow create: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId))
+        && (request.resource.data.saldoCxC == null || request.resource.data.saldoCxC == 0);
+      allow update: if stagingNamespace(appId) && (
+        isAdmin(appId)
+        || dispatcherAddsClientCredit(appId, clientId)
+        || dispatcherAppliesClientPayment(appId, clientId)
+        || (request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'ultimoAbonoPedidoId'])
+          && request.resource.data.saldoCxC is number
+          && request.resource.data.saldoCxC >= 0
+          && courierPaymentUpdatesClient(appId, clientId))
+      );
+      allow delete: if stagingNamespace(appId) && isAdmin(appId)
+        && (resource.data.saldoCxC == null || resource.data.saldoCxC == 0);
+    }
+
+    match /artifacts/{appId}/public/data/suppliers/{supplierId} {
+      allow read, create, update: if stagingNamespace(appId) && isAdmin(appId);
+      allow delete: if stagingNamespace(appId) && isAdmin(appId)
+        && (resource.data.saldoCxP == null || resource.data.saldoCxP == 0);
+    }
+
+    match /artifacts/{appId}/public/data/orders/{orderId} {
+      allow get: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId)
+        || isAssignedCourier(appId));
+      allow list: if stagingNamespace(appId) && (isAdmin(appId) || isDispatcher(appId)
+        || isAssignedCourier(appId));
+      allow create: if stagingNamespace(appId) && (
+        isAdmin(appId) || dispatcherCanCreateOrder(appId, orderId)
+      );
+      allow update: if stagingNamespace(appId) && (
+        isAdmin(appId)
+        || (isDispatcher(appId)
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado'])
+          && request.resource.data.estado == 'En Ruta')
+        || (isCourier(appId)
+          && resource.data.get('domiciliarioId', '') == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado'])
+          && request.resource.data.estado == 'En Ruta')
+        || courierCanConfirmOrder(appId, orderId)
+      );
+      allow delete: if false;
+    }
+
+    match /artifacts/{appId}/public/data/movements/{movementId} {
+      allow read: if stagingNamespace(appId) && isAdmin(appId);
+      allow create: if stagingNamespace(appId) && (
+        isAdmin(appId)
+        || dispatcherRecordsSaleMovement(appId, movementId)
+        || dispatcherRecordsClientAbono(appId, movementId)
+        || courierCanRecordDeliveryMovement(appId, movementId)
+      );
+      // Libro de auditoría inmutable desde el cliente.
+      allow update, delete: if false;
+    }
+
+    // Las rutas no declaradas quedan denegadas por defecto.
+  }
+}
