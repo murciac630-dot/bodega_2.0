@@ -1,9 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { Delete, Edit3, Plus, Search, UserCheck, UserX } from 'lucide-react';
+import {
+  Delete,
+  Edit3,
+  ExternalLink,
+  FileSpreadsheet,
+  Plus,
+  Search,
+  UserCheck,
+  UserX
+} from 'lucide-react';
 import { addDoc, doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
+import BulkImportModal from '../components/BulkImportModal';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
-import { formatCOP, formatFirestoreError, nextConsecutivo } from '../utils';
+import { formatCOP, formatFirestoreError, nextConsecutivo, sanitizeLocationUrl } from '../utils';
 
 export default function MastersView({
   products,
@@ -18,6 +28,7 @@ export default function MastersView({
   const [tab, setTab] = useState('products');
   const [searchTerm, setSearchTerm] = useState('');
   const [modalOpen, setModalOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
   const [form, setForm] = useState({});
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState(null);
@@ -68,6 +79,7 @@ export default function MastersView({
         nombre: '',
         telefono: '',
         direccion: '',
+        ubicacionUrl: '',
         tarifaTipo: 'Estándar',
         descuentoFijo: 0,
         limiteCredito: 500000,
@@ -255,6 +267,11 @@ export default function MastersView({
     }
 
     if (tab === 'clients') {
+      const cleanUrl = sanitizeLocationUrl(form.ubicacionUrl);
+      if (cleanUrl === null) {
+        return showToast('La URL de ubicación debe iniciar con http:// o https://', 'warning');
+      }
+      payload.ubicacionUrl = cleanUrl;
       payload.tarifaTipo = payload.tarifaTipo === 'Especial' ? 'Especial' : 'Estándar';
       payload.descuentoFijo =
         payload.tarifaTipo === 'Especial' ? Number(payload.descuentoFijo) || 0 : 0;
@@ -407,13 +424,22 @@ export default function MastersView({
             />
           </div>
           {(isAdmin || tab === 'products' || tab === 'clients') && (
-            <button
-              type="button"
-              onClick={openNew}
-              className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-orange-500 text-white text-xs font-bold rounded-xl shadow-sm"
-            >
-              <Plus className="w-4 h-4" /> {newButtonLabel}
-            </button>
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-3.5 py-2.5 bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/35 text-emerald-300 text-xs font-bold rounded-xl transition-colors"
+              >
+                <FileSpreadsheet className="w-4 h-4" /> Importar / Plantillas
+              </button>
+              <button
+                type="button"
+                onClick={openNew}
+                className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-orange-500 text-white text-xs font-bold rounded-xl shadow-sm"
+              >
+                <Plus className="w-4 h-4" /> {newButtonLabel}
+              </button>
+            </div>
           )}
         </div>
       </div>
@@ -541,6 +567,16 @@ export default function MastersView({
                       <p className="text-xs text-slate-400">
                         {c.telefono} {c.direccion ? `· ${c.direccion}` : ''}
                       </p>
+                      {sanitizeLocationUrl(c.ubicacionUrl) && (
+                        <a
+                          href={sanitizeLocationUrl(c.ubicacionUrl)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 mt-1 text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                        >
+                          <ExternalLink className="w-3 h-3" /> Ver ubicación
+                        </a>
+                      )}
                     </td>
                     <td className="p-3.5">
                       {c.tarifaTipo === 'Especial' ? (
@@ -733,6 +769,18 @@ export default function MastersView({
                 onChange={(e) => setForm({ ...form, direccion: e.target.value })}
                 className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
               />
+              <div>
+                <label className="block text-[11px] font-bold uppercase text-slate-400 mb-1">
+                  Enlace de ubicación (Google Maps / Waze, opcional)
+                </label>
+                <input
+                  type="url"
+                  placeholder="https://maps.app.goo.gl/..."
+                  value={form.ubicacionUrl ?? ''}
+                  onChange={(e) => setForm({ ...form, ubicacionUrl: e.target.value })}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                />
+              </div>
               <div className="grid grid-cols-2 gap-3">
                 <select
                   value={form.tarifaTipo || 'Estándar'}
@@ -814,6 +862,17 @@ export default function MastersView({
         message={`¿Eliminar definitivamente "${confirmDeleteRecord?.nombre || ''}"? Esta acción quedará registrada en el libro de auditoría.`}
         confirmLabel="Sí, eliminar"
         busy={saving}
+      />
+      <BulkImportModal
+        isOpen={importOpen}
+        onClose={() => setImportOpen(false)}
+        tab={tab}
+        existingProducts={products}
+        existingClients={clients}
+        existingSuppliers={suppliers}
+        isAdmin={isAdmin}
+        activeOperator={activeOperator}
+        showToast={showToast}
       />
     </div>
   );

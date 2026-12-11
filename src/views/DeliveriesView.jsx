@@ -1,13 +1,29 @@
 import React, { useMemo, useState } from 'react';
-import { MapPin, MessageSquareText, Phone, Truck } from 'lucide-react';
+import {
+  Bell,
+  Clock,
+  ExternalLink,
+  FileText,
+  MapPin,
+  MessageSquareText,
+  Navigation,
+  Phone,
+  Radio,
+  Truck
+} from 'lucide-react';
 import { doc, increment, runTransaction } from 'firebase/firestore';
+import ReceiptModal from '../components/ReceiptModal';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
+  SHIFT_TYPES,
+  buildMapsDirectionsUrl,
   calcularRepartoFinanciero,
+  calculateCourierSettlement,
   formatCOP,
   formatDateTime,
   formatFirestoreError,
+  getDefaultShiftType,
   isWithinPeriod,
   nextConsecutivo
 } from '../utils';
@@ -17,7 +33,12 @@ export default function DeliveriesView({
   movements,
   config,
   activeOperator,
-  showToast
+  showToast,
+  activeShift,
+  shiftControls,
+  courierShifts = [],
+  notificationState,
+  onRequestNotifications
 }) {
   const isDom = activeOperator.rol === 'Domiciliario';
   const canConfirmDelivery = isDom || activeOperator.rol === 'Administrador';
@@ -27,6 +48,8 @@ export default function DeliveriesView({
   const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
   const [deliverModalOrder, setDeliverModalOrder] = useState(null);
   const [deliveryPaymentMethod, setDeliveryPaymentMethod] = useState('Efectivo');
+  const [receiptOrder, setReceiptOrder] = useState(null);
+  const [selectedShiftType, setSelectedShiftType] = useState(() => getDefaultShiftType());
   const [busyOrderId, setBusyOrderId] = useState(null);
   const [saving, setSaving] = useState(false);
 
@@ -49,6 +72,15 @@ export default function DeliveriesView({
       )
       .reduce((acc, o) => acc + (Number(o.recaudoEfectivoEntrega) || 0), 0);
   }, [orders, isDom, activeOperator.id]);
+
+  const courierSettlementPreview = useMemo(() => {
+    if (!isDom) return null;
+    return calculateCourierSettlement({
+      shifts: courierShifts,
+      orders,
+      courierId: activeOperator.id
+    });
+  }, [isDom, courierShifts, orders, activeOperator.id]);
 
   const updateOrderStatus = async (order, newStatus) => {
     setBusyOrderId(order.id);
@@ -344,6 +376,43 @@ export default function DeliveriesView({
     }
   };
 
+  const renderGpsStatusBadge = () => {
+    const status = shiftControls?.gpsStatus || 'idle';
+    if (status === 'active') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+          <Radio className="w-3.5 h-3.5 animate-pulse" /> GPS en vivo (±{shiftControls?.accuracy ?? 0} m)
+        </span>
+      );
+    }
+    if (status === 'starting') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300">
+          Conectando GPS...
+        </span>
+      );
+    }
+    if (status === 'denied') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-rose-500/20 text-rose-300">
+          Permiso GPS denegado en el navegador
+        </span>
+      );
+    }
+    if (status === 'unsupported' || status === 'error') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-[11px] font-bold px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300">
+          GPS sin señal temporal
+        </span>
+      );
+    }
+    return null;
+  };
+
+  const modalMapsUrl = deliverModalOrder
+    ? buildMapsDirectionsUrl(deliverModalOrder.ubicacionUrl, deliverModalOrder.clienteDireccion)
+    : null;
+
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -352,7 +421,7 @@ export default function DeliveriesView({
             {isDom ? `Mis Entregas (${activeOperator.nombre})` : 'Control de Entregas y Rutas'}
           </h2>
           <p className="text-sm text-slate-400">
-            Seguimiento logístico y confirmación de recaudo en ruta
+            Seguimiento logístico, rutas en Maps y confirmación de recaudo
           </p>
         </div>
 
@@ -373,14 +442,112 @@ export default function DeliveriesView({
       </div>
 
       {isDom && (
-        <div className="bg-gradient-to-r from-purple-700/90 to-orange-600/90 text-white p-5 rounded-2xl shadow-xl border border-orange-400/30 flex items-center justify-between">
-          <div>
-            <p className="text-orange-100 text-xs uppercase font-bold tracking-wider">
-              Resumen de Recaudo del Turno (Efectivo a Caja)
-            </p>
-            <p className="text-3xl font-black mt-1">{formatCOP(efectivoEnManoHoy)}</p>
+        <div className="space-y-3">
+          <div className="bg-[#0f1229] border border-purple-500/25 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-bold uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
+                  <Clock className="w-4 h-4 text-orange-400" /> Control de Turno y GPS
+                </span>
+                {activeShift && renderGpsStatusBadge()}
+              </div>
+              {activeShift ? (
+                <p className="text-xs text-slate-300">
+                  En curso: <strong className="text-white">{SHIFT_TYPES[activeShift.tipoTurno]?.label}</strong> ·{' '}
+                  Base <strong className="text-orange-300">{formatCOP(activeShift.valorTurno)}</strong> ·{' '}
+                  Inicio {formatDateTime(activeShift.inicioAt)}
+                </p>
+              ) : (
+                <p className="text-xs text-slate-400">
+                  Inicia tu turno para activar el seguimiento GPS en mapa y registrar tu jornada.
+                </p>
+              )}
+            </div>
+
+            {activeShift ? (
+              <button
+                type="button"
+                disabled={shiftControls?.shiftBusy}
+                onClick={() => shiftControls?.endShift()}
+                className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-bold shrink-0"
+              >
+                {shiftControls?.shiftBusy ? 'Cerrando...' : 'Finalizar Turno'}
+              </button>
+            ) : (
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={selectedShiftType}
+                  onChange={(e) => setSelectedShiftType(e.target.value)}
+                  className="p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs font-semibold text-white"
+                >
+                  <option value="NOCHE_18_24">
+                    18:00 - 23:59 ({formatCOP(config?.tarifaTurnoNoche ?? 50000)})
+                  </option>
+                  <option value="MADRUGADA_00_06">
+                    00:00 - 06:00 ({formatCOP(config?.tarifaTurnoMadrugada ?? 70000)})
+                  </option>
+                </select>
+                <button
+                  type="button"
+                  disabled={shiftControls?.shiftBusy}
+                  onClick={() => shiftControls?.startShift(selectedShiftType)}
+                  className="px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold"
+                >
+                  {shiftControls?.shiftBusy ? 'Iniciando...' : 'Iniciar Turno'}
+                </button>
+              </div>
+            )}
           </div>
-          <Truck className="w-11 h-11 text-orange-200" />
+
+          {notificationState && notificationState !== 'granted' && notificationState !== 'unsupported' && (
+            <div className="bg-purple-500/15 border border-purple-500/35 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-purple-100 flex items-center gap-2">
+                <Bell className="w-4 h-4 text-orange-400 shrink-0" />
+                {notificationState === 'denied'
+                  ? 'Las notificaciones del navegador están bloqueadas; habilítalas en el candado de la barra de dirección para recibir alertas.'
+                  : 'Activa las notificaciones push para enterarte al instante cuando te asignen un pedido.'}
+              </span>
+              {notificationState !== 'denied' && (
+                <button
+                  type="button"
+                  onClick={onRequestNotifications}
+                  className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold"
+                >
+                  Activar Alertas
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="bg-gradient-to-r from-purple-700/90 to-orange-600/90 text-white p-5 rounded-2xl shadow-xl border border-orange-400/30 flex items-center justify-between">
+              <div>
+                <p className="text-orange-100 text-xs uppercase font-bold tracking-wider">
+                  Recaudo Hoy (Efectivo a Caja)
+                </p>
+                <p className="text-3xl font-black mt-1">{formatCOP(efectivoEnManoHoy)}</p>
+              </div>
+              <Truck className="w-11 h-11 text-orange-200" />
+            </div>
+
+            {courierSettlementPreview && (
+              <div className="bg-[#0f1229] p-5 rounded-2xl border border-purple-500/25 flex items-center justify-between">
+                <div>
+                  <p className="text-purple-300 text-xs uppercase font-bold tracking-wider">
+                    Acumulado Pendiente por Liquidar
+                  </p>
+                  <p className="text-3xl font-black text-emerald-400 mt-1">
+                    {formatCOP(courierSettlementPreview.totalPagar)}
+                  </p>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    Turnos: {formatCOP(courierSettlementPreview.totalTurnos)} · Domicilios:{' '}
+                    {formatCOP(courierSettlementPreview.totalDomicilios)} (
+                    {courierSettlementPreview.deliveredOrders.length} entregas)
+                  </p>
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -393,6 +560,7 @@ export default function DeliveriesView({
           visibleOrders.map((o) => {
             const pendingAmount = Math.max(0, Number(o.saldoPendiente) || 0);
             const isBusy = busyOrderId === o.id;
+            const mapsUrl = buildMapsDirectionsUrl(o.ubicacionUrl, o.clienteDireccion);
             return (
               <div
                 key={o.id}
@@ -411,17 +579,36 @@ export default function DeliveriesView({
                       <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" /> {o.clienteDireccion}
                     </p>
                   )}
-                  {o.clienteTelefono && (
-                    <a
-                      href={`tel:${o.clienteTelefono}`}
-                      className="text-xs text-purple-300 hover:text-orange-300 inline-flex items-center gap-1 mt-1"
-                    >
-                      <Phone className="w-3.5 h-3.5 shrink-0" /> {o.clienteTelefono}
-                    </a>
-                  )}
-                  <p className="text-xs text-slate-400 mt-1">
+                  <div className="flex flex-wrap items-center gap-3 mt-1.5">
+                    {o.clienteTelefono && (
+                      <a
+                        href={`tel:${o.clienteTelefono}`}
+                        className="text-xs text-purple-300 hover:text-orange-300 inline-flex items-center gap-1"
+                      >
+                        <Phone className="w-3.5 h-3.5 shrink-0" /> {o.clienteTelefono}
+                      </a>
+                    )}
+                    {mapsUrl && (
+                      <a
+                        href={mapsUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs font-bold text-emerald-300 hover:text-emerald-200 inline-flex items-center gap-1 bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 rounded-lg"
+                      >
+                        <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-400 mt-1.5">
                     {formatDateTime(o.fecha)} · Domiciliario:{' '}
                     <strong className="text-slate-200">{o.domiciliario}</strong>
+                    {Number(o.domicilioCosto) > 0 && (
+                      <span className="text-purple-300">
+                        {' '}
+                        · Domi: {formatCOP(o.domicilioCosto)}
+                      </span>
+                    )}
                   </p>
 
                   <div className="mt-2.5 bg-[#161a38] rounded-xl p-2.5 text-xs space-y-1 border border-purple-500/15">
@@ -471,7 +658,14 @@ export default function DeliveriesView({
                     )}
                   </div>
 
-                  <div className="flex gap-2">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setReceiptOrder(o)}
+                      className="px-3 py-2 bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                    >
+                      <FileText className="w-3.5 h-3.5" /> Comprobante
+                    </button>
                     {o.estado === 'Pendiente' && (
                       <button
                         type="button"
@@ -527,6 +721,17 @@ export default function DeliveriesView({
               {formatCOP(deliverModalOrder?.saldoPendiente || 0)}
             </strong>
           </p>
+          {modalMapsUrl && (
+            <a
+              href={modalMapsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 rounded-lg"
+            >
+              <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
           {deliverModalOrder?.observaciones && (
             <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
               <MessageSquareText className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
@@ -570,6 +775,14 @@ export default function DeliveriesView({
           </button>
         </div>
       </Modal>
+
+      <ReceiptModal
+        isOpen={!!receiptOrder}
+        onClose={() => setReceiptOrder(null)}
+        order={receiptOrder}
+        config={config}
+        showToast={showToast}
+      />
 
       <ConfirmModal
         isOpen={!!confirmCancelOrder}

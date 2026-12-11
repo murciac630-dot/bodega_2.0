@@ -21,6 +21,37 @@ const BOGOTA_DATETIME_FORMATTER = new Intl.DateTimeFormat('es-CO', {
   minute: '2-digit'
 });
 
+const BOGOTA_HOUR_FORMATTER = new Intl.DateTimeFormat('en-GB', {
+  timeZone: BUSINESS_TIME_ZONE,
+  hour: '2-digit',
+  hour12: false
+});
+
+export const SHIFT_TYPES = {
+  NOCHE_18_24: {
+    id: 'NOCHE_18_24',
+    label: 'Turno 18:00 - 23:59',
+    shortLabel: '18:00 - 23:59',
+    defaultRate: 50000
+  },
+  MADRUGADA_00_06: {
+    id: 'MADRUGADA_00_06',
+    label: 'Turno 00:00 - 06:00',
+    shortLabel: '00:00 - 06:00',
+    defaultRate: 70000
+  }
+};
+
+export const WEEK_DAYS = [
+  { key: 'lunes', label: 'Lunes', short: 'Lun' },
+  { key: 'martes', label: 'Martes', short: 'Mar' },
+  { key: 'miercoles', label: 'Miércoles', short: 'Mié' },
+  { key: 'jueves', label: 'Jueves', short: 'Jue' },
+  { key: 'viernes', label: 'Viernes', short: 'Vie' },
+  { key: 'sabado', label: 'Sábado', short: 'Sáb' },
+  { key: 'domingo', label: 'Domingo', short: 'Dom' }
+];
+
 const datePartsInBogota = (date) => {
   const parts = BOGOTA_DATE_PARTS_FORMATTER.formatToParts(date);
   return Object.fromEntries(
@@ -98,8 +129,8 @@ export const nextConsecutivo = (prefix) => {
 };
 
 export const compareByDateDesc = (a, b) => {
-  const timeA = Date.parse(a?.fecha) || 0;
-  const timeB = Date.parse(b?.fecha) || 0;
+  const timeA = Date.parse(a?.fecha || a?.inicioAt || a?.createdAt) || 0;
+  const timeB = Date.parse(b?.fecha || b?.inicioAt || b?.createdAt) || 0;
   return timeB - timeA;
 };
 
@@ -263,4 +294,496 @@ export const calculatePosTotals = ({
     montoPagadoHoy,
     saldoCredito
   };
+};
+
+export const escapeHtml = (value) =>
+  String(value ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+
+export const sanitizeLocationUrl = (rawUrl) => {
+  const trimmed = String(rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  if (trimmed.length > 500 || /\s/.test(trimmed)) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return trimmed;
+  } catch {
+    return null;
+  }
+};
+
+export const buildMapsDirectionsUrl = (ubicacionUrl, direccion) => {
+  const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
+  if (cleanUrl) return cleanUrl;
+  const cleanAddress = String(direccion ?? '').trim();
+  if (!cleanAddress || cleanAddress.toLowerCase() === 'retiro en bodega') return null;
+  return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(cleanAddress)}`;
+};
+
+export const getBogotaDateKey = (date = new Date()) => {
+  const parts = datePartsInBogota(date);
+  return `${parts.year}-${parts.month}-${parts.day}`;
+};
+
+export const getBogotaWeekdayKey = (date = new Date()) => {
+  const dateKey = getBogotaDateKey(date);
+  const day = new Date(`${dateKey}T12:00:00Z`).getUTCDay();
+  const map = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'];
+  return map[day] || 'lunes';
+};
+
+export const addDaysToDateKey = (dateKey, days) => {
+  const base = new Date(`${dateKey}T12:00:00Z`);
+  if (Number.isNaN(base.getTime())) return dateKey;
+  base.setUTCDate(base.getUTCDate() + Number(days || 0));
+  return base.toISOString().slice(0, 10);
+};
+
+export const getMondayOfWeek = (date = new Date()) => {
+  const dateKey = getBogotaDateKey(date);
+  const noonUtc = new Date(`${dateKey}T12:00:00Z`);
+  const utcDay = noonUtc.getUTCDay();
+  const offset = utcDay === 0 ? -6 : 1 - utcDay;
+  return addDaysToDateKey(dateKey, offset);
+};
+
+export const getDefaultShiftType = (date = new Date()) => {
+  const hour = Number(BOGOTA_HOUR_FORMATTER.format(date));
+  if (Number.isFinite(hour) && hour >= 0 && hour < 6) {
+    return 'MADRUGADA_00_06';
+  }
+  return 'NOCHE_18_24';
+};
+
+export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId }) => {
+  const unsettledShifts = shifts.filter(
+    (s) => s.domiciliarioId === courierId && s.estado !== 'LIQUIDADO' && !s.liquidacionId
+  );
+  const nocheCount = unsettledShifts.filter((s) => s.tipoTurno === 'NOCHE_18_24').length;
+  const madrugadaCount = unsettledShifts.filter((s) => s.tipoTurno === 'MADRUGADA_00_06').length;
+  const totalTurnos = unsettledShifts.reduce((sum, s) => sum + (Number(s.valorTurno) || 0), 0);
+
+  const courierUnsettledOrders = orders.filter(
+    (o) => o.domiciliarioId === courierId && !o.liquidacionId
+  );
+  const deliveredOrders = courierUnsettledOrders.filter((o) => o.estado === 'Entregado');
+  const pendingOrders = courierUnsettledOrders.filter(
+    (o) => o.estado === 'Pendiente' || o.estado === 'En Ruta'
+  );
+
+  const totalDomicilios = deliveredOrders.reduce(
+    (sum, o) => sum + Math.max(0, Number(o.domicilioCosto) || 0),
+    0
+  );
+  const efectivoRecaudadoReferencia = deliveredOrders.reduce(
+    (sum, o) => sum + Math.max(0, Number(o.recaudoEfectivoEntrega) || 0),
+    0
+  );
+  const totalPagar = totalTurnos + totalDomicilios;
+
+  return {
+    unsettledShifts,
+    nocheCount,
+    madrugadaCount,
+    totalTurnos,
+    deliveredOrders,
+    pendingOrders,
+    totalDomicilios,
+    totalPagar,
+    efectivoRecaudadoReferencia
+  };
+};
+
+export const buildWhatsAppReceiptText = (order, config = {}) => {
+  if (!order) return '';
+  const bodega = config.nombreBodega || 'FERCO FARMA';
+  const lines = [
+    `*${bodega}*`,
+    `Comprobante: ${order.consecutivo || '-'}`,
+    `Fecha: ${formatDateTime(order.fecha)}`,
+    `Cliente: ${order.clienteNombre || 'Cliente Mostrador'}`
+  ];
+  if (order.clienteDireccion) lines.push(`Dirección: ${order.clienteDireccion}`);
+  lines.push('', '*Detalle:*');
+  for (const item of order.items || []) {
+    const lineTotal = (Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0);
+    lines.push(`• ${item.cantidad}x ${item.nombre}: ${formatCOP(lineTotal)}`);
+  }
+  lines.push('');
+  lines.push(`Subtotal: ${formatCOP(order.subtotal)}`);
+  if (Number(order.descuentoTarifa) > 0) {
+    lines.push(`Tarifa Especial: -${formatCOP(order.descuentoTarifa)}`);
+  }
+  if (Number(order.descuentoUnico) > 0) {
+    lines.push(`Descuento: -${formatCOP(order.descuentoUnico)}`);
+  }
+  if (Number(order.domicilioCosto) > 0) {
+    lines.push(`Domicilio: ${formatCOP(order.domicilioCosto)}`);
+  }
+  lines.push(`*TOTAL: ${formatCOP(order.total)}*`);
+  lines.push(`Pagado: ${formatCOP(order.montoPagado)} (${order.medioPago || 'Efectivo'})`);
+  if (Number(order.saldoPendiente) > 0) {
+    lines.push(`Saldo Pendiente: ${formatCOP(order.saldoPendiente)}`);
+  }
+  if (order.observaciones) {
+    lines.push(`Observaciones: ${order.observaciones}`);
+  }
+  return lines.join('\n');
+};
+
+export const buildWhatsAppUrl = (phone, text) => {
+  const rawDigits = String(phone ?? '').replace(/\D/g, '');
+  let normalized = rawDigits;
+  if (rawDigits.length === 10 && rawDigits.startsWith('3')) {
+    normalized = `57${rawDigits}`;
+  }
+  const encoded = encodeURIComponent(text || '');
+  return normalized.length >= 7
+    ? `https://wa.me/${normalized}?text=${encoded}`
+    : `https://wa.me/?text=${encoded}`;
+};
+
+const normalizeHeaderKey = (key) =>
+  String(key ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+
+const normalizeRowMap = (rawRow) => {
+  const mapped = {};
+  for (const [k, v] of Object.entries(rawRow || {})) {
+    const nk = normalizeHeaderKey(k);
+    if (nk) mapped[nk] = typeof v === 'string' ? v.trim() : v;
+  }
+  return mapped;
+};
+
+const pickField = (row, aliases) => {
+  for (const alias of aliases) {
+    if (alias in row && row[alias] !== undefined && row[alias] !== null && row[alias] !== '') {
+      return row[alias];
+    }
+  }
+  return '';
+};
+
+const normalizeTextKey = (value) =>
+  String(value ?? '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('es-CO');
+
+const parseOptionalInt = (raw, fallback = null) => {
+  if (raw === '' || raw === null || raw === undefined) return fallback;
+  const num = Number(String(raw).replace(/,/g, '.'));
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) return NaN;
+  return num;
+};
+
+const parseOptionalMoney = (raw, fallback = null) => {
+  if (raw === '' || raw === null || raw === undefined) return fallback;
+  const num = Number(String(raw).replace(/,/g, '.'));
+  if (!Number.isFinite(num) || num < 0) return NaN;
+  return Math.round(num);
+};
+
+export const validateBulkImportRows = (
+  type,
+  rawRows = [],
+  {
+    existingProducts = [],
+    existingClients = [],
+    existingSuppliers = [],
+    isAdmin = false,
+    stockMode = 'replace'
+  } = {}
+) => {
+  const toCreate = [];
+  const toUpdate = [];
+  const errors = [];
+
+  if (type === 'suppliers' && !isAdmin) {
+    return {
+      toCreate,
+      toUpdate,
+      errors: [{ rowNumber: 0, message: 'Solo el Administrador puede importar proveedores.' }]
+    };
+  }
+
+  const productBySku = new Map();
+  const productByName = new Map();
+  for (const p of existingProducts) {
+    if (p.sku) productBySku.set(normalizeTextKey(p.sku), p);
+    if (p.nombre) productByName.set(normalizeTextKey(p.nombre), p);
+  }
+
+  const clientByName = new Map(
+    existingClients.filter((c) => c.nombre).map((c) => [normalizeTextKey(c.nombre), c])
+  );
+  const supplierByName = new Map(
+    existingSuppliers.filter((s) => s.nombre).map((s) => [normalizeTextKey(s.nombre), s])
+  );
+
+  rawRows.forEach((rawRow, idx) => {
+    const rowNumber = idx + 2;
+    const row = normalizeRowMap(rawRow);
+    if (Object.values(row).every((val) => val === '' || val === null || val === undefined)) {
+      return;
+    }
+
+    if (type === 'products') {
+      const sku = String(pickField(row, ['sku', 'codigo', 'cod'])).trim();
+      const nombre = String(pickField(row, ['nombre', 'producto', 'descripcion'])).trim();
+      if (!nombre) {
+        errors.push({ rowNumber, message: 'Falta el nombre del producto.' });
+        return;
+      }
+
+      const rawCosto = pickField(row, ['costo', 'costocompra', 'costounitario']);
+      const rawPrecio = pickField(row, ['precio', 'precioventa', 'preciounitario', 'valor']);
+      const rawStock = pickField(row, ['stock', 'existencias', 'cantidad']);
+      const rawMinStock = pickField(row, ['minstock', 'stockminimo', 'minimo']);
+
+      const existing =
+        (sku ? productBySku.get(normalizeTextKey(sku)) : null) ||
+        productByName.get(normalizeTextKey(nombre)) ||
+        null;
+
+      if (existing) {
+        if (!isAdmin) {
+          errors.push({
+            rowNumber,
+            message: `Solo el Administrador puede actualizar el producto existente "${existing.nombre}".`
+          });
+          return;
+        }
+        const costo = parseOptionalMoney(rawCosto, Number(existing.costo) || 0);
+        const precio = parseOptionalMoney(rawPrecio, Number(existing.precio) || 0);
+        const stockInput = parseOptionalInt(rawStock, stockMode === 'add' ? 0 : Number(existing.stock) || 0);
+        const minStock = parseOptionalInt(rawMinStock, Number(existing.minStock) || 5);
+
+        if ([costo, precio, stockInput, minStock].some(Number.isNaN)) {
+          errors.push({
+            rowNumber,
+            message: `Valores numéricos inválidos para "${nombre}" (costo, precio, stock o minStock).`
+          });
+          return;
+        }
+
+        const currentStock = Number(existing.stock) || 0;
+        const nextStock = stockMode === 'add' ? currentStock + stockInput : stockInput;
+
+        toUpdate.push({
+          id: existing.id,
+          currentStock,
+          payload: {
+            sku: sku || existing.sku || '',
+            nombre,
+            costo,
+            precio,
+            stock: nextStock,
+            minStock,
+            activo: existing.activo !== false
+          }
+        });
+      } else {
+        const costo = isAdmin ? parseOptionalMoney(rawCosto, 0) : 0;
+        const precio = parseOptionalMoney(rawPrecio, 0);
+        const stock = parseOptionalInt(rawStock, 0);
+        const minStock = parseOptionalInt(rawMinStock, 5);
+
+        if ([costo, precio, stock, minStock].some(Number.isNaN)) {
+          errors.push({
+            rowNumber,
+            message: `Valores numéricos inválidos para el nuevo producto "${nombre}".`
+          });
+          return;
+        }
+
+        const newRecord = {
+          sku,
+          nombre,
+          costo,
+          precio,
+          stock,
+          minStock,
+          activo: true
+        };
+        toCreate.push(newRecord);
+        if (sku) productBySku.set(normalizeTextKey(sku), newRecord);
+        productByName.set(normalizeTextKey(nombre), newRecord);
+      }
+      return;
+    }
+
+    if (type === 'clients') {
+      const nombre = String(pickField(row, ['nombre', 'cliente', 'razonsocial'])).trim();
+      if (!nombre) {
+        errors.push({ rowNumber, message: 'Falta el nombre del cliente.' });
+        return;
+      }
+
+      const telefono = String(pickField(row, ['telefono', 'celular', 'tel'])).trim();
+      const direccion = String(pickField(row, ['direccion', 'dir'])).trim();
+      const rawUrl = String(pickField(row, ['ubicacionurl', 'ubicacion', 'url', 'maps', 'link'])).trim();
+      const cleanUrl = sanitizeLocationUrl(rawUrl);
+      if (cleanUrl === null) {
+        errors.push({
+          rowNumber,
+          message: `URL de ubicación inválida para "${nombre}" (debe iniciar con http:// o https://).`
+        });
+        return;
+      }
+
+      const rawTarifa = normalizeTextKey(pickField(row, ['tarifatipo', 'tarifa', 'tipotarifa']));
+      const tarifaTipo = rawTarifa === 'especial' ? 'Especial' : 'Estándar';
+      const rawDescuento = pickField(row, ['descuentofijo', 'descuento', 'pctdescuento']);
+      const descuentoParsed =
+        tarifaTipo === 'Especial' ? parseOptionalMoney(rawDescuento, 0) : 0;
+      if (Number.isNaN(descuentoParsed) || descuentoParsed > 100) {
+        errors.push({
+          rowNumber,
+          message: `Descuento fijo inválido (0-100) para "${nombre}".`
+        });
+        return;
+      }
+
+      const rawLimite = pickField(row, ['limitecredito', 'cupo', 'credito']);
+      const limiteCredito = parseOptionalMoney(rawLimite, 500000);
+      if (Number.isNaN(limiteCredito)) {
+        errors.push({
+          rowNumber,
+          message: `Límite de crédito inválido para "${nombre}".`
+        });
+        return;
+      }
+
+      const existing = clientByName.get(normalizeTextKey(nombre)) || null;
+      if (existing) {
+        if (!isAdmin) {
+          errors.push({
+            rowNumber,
+            message: `Solo el Administrador puede actualizar el cliente existente "${existing.nombre}".`
+          });
+          return;
+        }
+        toUpdate.push({
+          id: existing.id,
+          payload: {
+            nombre,
+            telefono: telefono || existing.telefono || '',
+            direccion: direccion || existing.direccion || '',
+            ubicacionUrl: cleanUrl || existing.ubicacionUrl || '',
+            tarifaTipo,
+            descuentoFijo: descuentoParsed,
+            limiteCredito
+          }
+        });
+      } else {
+        const newClient = {
+          nombre,
+          telefono,
+          direccion,
+          ubicacionUrl: cleanUrl,
+          tarifaTipo,
+          descuentoFijo: descuentoParsed,
+          limiteCredito,
+          saldoCxC: 0
+        };
+        toCreate.push(newClient);
+        clientByName.set(normalizeTextKey(nombre), newClient);
+      }
+      return;
+    }
+
+    if (type === 'suppliers') {
+      const nombre = String(pickField(row, ['nombre', 'proveedor', 'empresa'])).trim();
+      if (!nombre) {
+        errors.push({ rowNumber, message: 'Falta el nombre del proveedor.' });
+        return;
+      }
+      const contacto = String(pickField(row, ['contacto', 'asesor', 'persona'])).trim();
+      const telefono = String(pickField(row, ['telefono', 'celular', 'tel'])).trim();
+
+      const existing = supplierByName.get(normalizeTextKey(nombre)) || null;
+      if (existing) {
+        toUpdate.push({
+          id: existing.id,
+          payload: {
+            nombre,
+            contacto: contacto || existing.contacto || '',
+            telefono: telefono || existing.telefono || ''
+          }
+        });
+      } else {
+        const newSupplier = { nombre, contacto, telefono, saldoCxP: 0 };
+        toCreate.push(newSupplier);
+        supplierByName.set(normalizeTextKey(nombre), newSupplier);
+      }
+    }
+  });
+
+  return { toCreate, toUpdate, errors };
+};
+
+export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
+  const activeStaff = staffList.filter(
+    (member) =>
+      member.activo !== false &&
+      (member.rol === 'Despachador' || member.rol === 'Domiciliario')
+  );
+  const byUid = new Map(activeStaff.map((m) => [m.uid, m]));
+  const byName = new Map(activeStaff.map((m) => [normalizeTextKey(m.nombre), m]));
+
+  const matched = [];
+  const unmatched = [];
+
+  rawRows.forEach((rawRow, idx) => {
+    const rowNumber = idx + 2;
+    const row = normalizeRowMap(rawRow);
+    if (Object.values(row).every((val) => val === '' || val === null || val === undefined)) {
+      return;
+    }
+
+    const uidVal = String(pickField(row, ['uid', 'id'])).trim();
+    const userVal = String(pickField(row, ['usuario', 'nombre', 'empleado', 'colaborador'])).trim();
+
+    const member =
+      (uidVal ? byUid.get(uidVal) : null) ||
+      (userVal ? byName.get(normalizeTextKey(userVal)) : null) ||
+      null;
+
+    if (!member) {
+      unmatched.push({
+        rowNumber,
+        label: userVal || uidVal || '(fila sin usuario)'
+      });
+      return;
+    }
+
+    const dias = {};
+    for (const day of WEEK_DAYS) {
+      dias[day.key] = String(row[day.key] ?? '').trim();
+    }
+    const notas = String(pickField(row, ['notas', 'nota', 'observaciones'])).trim();
+
+    matched.push({
+      uid: member.uid,
+      nombre: member.nombre,
+      rol: member.rol,
+      dias,
+      notas
+    });
+  });
+
+  return { matched, unmatched };
 };

@@ -1,0 +1,19 @@
+{
+  "name": "FERCO FARMA | ERP de Bodega",
+  "short_name": "FERCO FARMA",
+  "description": "Sistema de gestión de bodega, despachos, entregas en tiempo real e inventario.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "theme_color": "#070812",
+  "background_color": "#070812",
+  "icons": [
+    {
+      "src": "./favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

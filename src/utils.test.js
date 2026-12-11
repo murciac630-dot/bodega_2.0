@@ -1,15 +1,26 @@
 import { describe, expect, it } from 'vitest';
 import {
+  addDaysToDateKey,
   buildCsvContent,
+  buildMapsDirectionsUrl,
+  buildWhatsAppReceiptText,
+  buildWhatsAppUrl,
   calcularRepartoFinanciero,
+  calculateCourierSettlement,
   calculatePosTotals,
   compareByDateDesc,
   computeFinancialKpis,
+  escapeHtml,
   formatCOP,
   formatDateTime,
   formatFirestoreError,
+  getDefaultShiftType,
+  getMondayOfWeek,
   isWithinPeriod,
-  nextConsecutivo
+  nextConsecutivo,
+  parseScheduleImportRows,
+  sanitizeLocationUrl,
+  validateBulkImportRows
 } from './utils';
 
 describe('calcularRepartoFinanciero', () => {
@@ -283,5 +294,163 @@ describe('buildCsvContent, compareByDateDesc, nextConsecutivo y formatFirestoreE
     expect(formatFirestoreError({ code: 'permission-denied' })).toContain('permisos');
     expect(formatFirestoreError({ message: 'Error personalizado' })).toBe('Error personalizado');
     expect(formatFirestoreError(null, 'Fallo genérico')).toBe('Fallo genérico');
+  });
+});
+
+describe('URLs de ubicación, escape HTML y WhatsApp', () => {
+  it('acepta URLs http/https y rechaza esquemas peligrosos', () => {
+    expect(sanitizeLocationUrl('')).toBe('');
+    expect(sanitizeLocationUrl('  https://maps.app.goo.gl/xyz  ')).toBe('https://maps.app.goo.gl/xyz');
+    expect(sanitizeLocationUrl('javascript:alert(1)')).toBeNull();
+    expect(sanitizeLocationUrl('not-a-url')).toBeNull();
+  });
+
+  it('construye enlace a Maps desde URL o dirección y omite Retiro en Bodega', () => {
+    expect(buildMapsDirectionsUrl('https://waze.com/ul/abc', 'Calle 10')).toBe('https://waze.com/ul/abc');
+    expect(buildMapsDirectionsUrl('', 'Calle 10 # 5-20, Cali')).toContain('google.com/maps/search');
+    expect(buildMapsDirectionsUrl('', 'Retiro en Bodega')).toBeNull();
+  });
+
+  it('escapa caracteres HTML peligrosos', () => {
+    expect(escapeHtml('<script>"test"</script>')).toBe('&lt;script&gt;&quot;test&quot;&lt;/script&gt;');
+  });
+
+  it('formatea comprobante y URL de WhatsApp agregando indicativo 57 en móviles colombianos', () => {
+    const text = buildWhatsAppReceiptText(
+      {
+        consecutivo: 'DES-001',
+        fecha: '2026-12-11T19:00:00-05:00',
+        clienteNombre: 'Farmacia Central',
+        items: [{ nombre: 'Acetaminofén', cantidad: 2, precioUnitario: 5000 }],
+        subtotal: 10000,
+        domicilioCosto: 3000,
+        total: 13000,
+        montoPagado: 13000,
+        saldoPendiente: 0,
+        medioPago: 'Efectivo',
+        observaciones: 'Llamar en portería'
+      },
+      { nombreBodega: 'FERCO FARMA' }
+    );
+    expect(text).toContain('DES-001');
+    expect(text).toContain('Llamar en portería');
+    expect(buildWhatsAppUrl('3001234567', text)).toContain('https://wa.me/573001234567?text=');
+  });
+});
+
+describe('turnos, fechas semanales y liquidación de domiciliarios', () => {
+  it('calcula lunes de la semana y suma días correctamente', () => {
+    expect(getMondayOfWeek(new Date('2026-12-11T12:00:00-05:00'))).toBe('2026-12-07');
+    expect(getMondayOfWeek(new Date('2026-12-13T12:00:00-05:00'))).toBe('2026-12-07');
+    expect(addDaysToDateKey('2026-12-07', 6)).toBe('2026-12-13');
+  });
+
+  it('sugiere turno según la hora en Colombia', () => {
+    expect(getDefaultShiftType(new Date('2026-12-11T20:00:00-05:00'))).toBe('NOCHE_18_24');
+    expect(getDefaultShiftType(new Date('2026-12-11T02:30:00-05:00'))).toBe('MADRUGADA_00_06');
+  });
+
+  it('liquida turnos no liquidados y domicilios únicamente de pedidos Entregados', () => {
+    const settlement = calculateCourierSettlement({
+      courierId: 'dom1',
+      shifts: [
+        { id: 's1', domiciliarioId: 'dom1', tipoTurno: 'NOCHE_18_24', valorTurno: 50000, estado: 'FINALIZADO' },
+        { id: 's2', domiciliarioId: 'dom1', tipoTurno: 'MADRUGADA_00_06', valorTurno: 70000, estado: 'ACTIVO' },
+        { id: 's3', domiciliarioId: 'dom1', tipoTurno: 'NOCHE_18_24', valorTurno: 50000, estado: 'LIQUIDADO', liquidacionId: 'liq1' }
+      ],
+      orders: [
+        { id: 'o1', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 5000, recaudoEfectivoEntrega: 30000 },
+        { id: 'o2', domiciliarioId: 'dom1', estado: 'En Ruta', domicilioCosto: 6000 },
+        { id: 'o3', domiciliarioId: 'dom1', estado: 'Anulado', domicilioCosto: 8000 },
+        { id: 'o4', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 4000, liquidacionId: 'liq1' }
+      ]
+    });
+
+    expect(settlement.nocheCount).toBe(1);
+    expect(settlement.madrugadaCount).toBe(1);
+    expect(settlement.totalTurnos).toBe(120000);
+    expect(settlement.deliveredOrders.map((o) => o.id)).toEqual(['o1']);
+    expect(settlement.pendingOrders.map((o) => o.id)).toEqual(['o2']);
+    expect(settlement.totalDomicilios).toBe(5000);
+    expect(settlement.totalPagar).toBe(125000);
+    expect(settlement.efectivoRecaudadoReferencia).toBe(30000);
+  });
+});
+
+describe('importación masiva y malla de turnos', () => {
+  it('valida importación de productos en modo reemplazar y sumar, respetando permisos de despachador', () => {
+    const existingProducts = [
+      { id: 'p1', sku: 'FER-001', nombre: 'Vitamina C', costo: 5000, precio: 10000, stock: 10, minStock: 3, activo: true }
+    ];
+    const rows = [
+      { SKU: 'FER-001', Nombre: 'Vitamina C', Costo: 5500, Precio: 11000, Stock: 5, MinStock: 4 },
+      { SKU: 'FER-002', Nombre: 'Zinc Plus', Costo: 4000, Precio: 9000, Stock: 12, MinStock: 5 },
+      { SKU: 'FER-003', Nombre: '', Precio: 1000, Stock: 2 }
+    ];
+
+    const adminRes = validateBulkImportRows('products', rows, {
+      existingProducts,
+      isAdmin: true,
+      stockMode: 'add'
+    });
+    expect(adminRes.toUpdate).toHaveLength(1);
+    expect(adminRes.toUpdate[0].payload.stock).toBe(15);
+    expect(adminRes.toCreate).toHaveLength(1);
+    expect(adminRes.errors).toHaveLength(1);
+
+    const dispatcherRes = validateBulkImportRows('products', rows, {
+      existingProducts,
+      isAdmin: false,
+      stockMode: 'replace'
+    });
+    expect(dispatcherRes.toUpdate).toHaveLength(0);
+    expect(dispatcherRes.toCreate).toHaveLength(1);
+    expect(dispatcherRes.toCreate[0].costo).toBe(0);
+    expect(dispatcherRes.errors).toHaveLength(2);
+  });
+
+  it('valida clientes con URL de ubicación y protege saldos en actualizaciones', () => {
+    const res = validateBulkImportRows(
+      'clients',
+      [
+        {
+          Nombre: 'Droguería Sol',
+          Teléfono: '3001112233',
+          UbicacionUrl: 'https://maps.app.goo.gl/sol',
+          TarifaTipo: 'Especial',
+          DescuentoFijo: 10,
+          LimiteCredito: 200000
+        },
+        {
+          Nombre: 'Cliente Malo',
+          UbicacionUrl: 'javascript:alert(1)'
+        }
+      ],
+      { existingClients: [], isAdmin: true }
+    );
+    expect(res.toCreate).toHaveLength(1);
+    expect(res.toCreate[0].saldoCxC).toBe(0);
+    expect(res.errors).toHaveLength(1);
+  });
+
+  it('asocia filas de malla de turnos por UID o nombre sin distinguir mayúsculas/acentos', () => {
+    const staff = [
+      { uid: 'u1', nombre: 'Bodega Uno', rol: 'Despachador', activo: true },
+      { uid: 'u2', nombre: 'Carlos Domi', rol: 'Domiciliario', activo: true },
+      { uid: 'u0', nombre: 'Admin', rol: 'Administrador', activo: true }
+    ];
+    const res = parseScheduleImportRows(
+      [
+        { Usuario: 'bodega uno', Lunes: '18:00-00:00', Martes: 'Descanso', Notas: 'Turno A' },
+        { UID: 'u2', Usuario: 'Otro', Viernes: '00:00-06:00' },
+        { Usuario: 'Desconocido', Lunes: '18:00-23:59' }
+      ],
+      staff
+    );
+    expect(res.matched).toHaveLength(2);
+    expect(res.matched[0].uid).toBe('u1');
+    expect(res.matched[0].dias.lunes).toBe('18:00-00:00');
+    expect(res.matched[1].uid).toBe('u2');
+    expect(res.unmatched).toHaveLength(1);
   });
 });

@@ -53,6 +53,19 @@ service cloud.firestore {
         && data.costoReposicion + data.montoOperativo + data.montoUtilidad == data.monto;
     }
 
+    function isValidOptionalUrl(url) {
+      return url is string && url.size() <= 500 && (url == '' || url.matches('^https?://.+'));
+    }
+
+    function expectedShiftRate(shiftType) {
+      let configPath = /databases/$(database)/documents/config/settings;
+      return shiftType == 'NOCHE_18_24'
+        ? (exists(configPath) ? get(configPath).data.get('tarifaTurnoNoche', 50000) : 50000)
+        : (shiftType == 'MADRUGADA_00_06'
+          ? (exists(configPath) ? get(configPath).data.get('tarifaTurnoMadrugada', 70000) : 70000)
+          : -1);
+    }
+
     // Un despachador solo puede crear un pedido junto con su movimiento de venta vinculado.
     function dispatcherCanCreateOrder(orderId) {
       let movementPath = /databases/$(database)/documents/movements/$(request.resource.data.get('movimientoId', '__missing__'));
@@ -65,6 +78,7 @@ service cloud.firestore {
         && request.resource.data.saldoPendiente >= 0
         && request.resource.data.get('observaciones', '') is string
         && request.resource.data.get('observaciones', '').size() <= 500
+        && isValidOptionalUrl(request.resource.data.get('ubicacionUrl', ''))
         && request.resource.data.get('movimientoId', null) is string
         && existsAfter(movementPath)
         && getAfter(movementPath).data.get('referenciaId', '') == orderId
@@ -305,7 +319,11 @@ service cloud.firestore {
         && request.resource.data.porcentajeOperativo <= 100
         && request.resource.data.get('porcentajeUtilidad', -1) == 100 - request.resource.data.porcentajeOperativo
         && request.resource.data.get('nombreBodega', '') is string
-        && request.resource.data.nombreBodega.size() > 0;
+        && request.resource.data.nombreBodega.size() > 0
+        && (!('tarifaTurnoNoche' in request.resource.data)
+          || (request.resource.data.tarifaTurnoNoche is number && request.resource.data.tarifaTurnoNoche >= 0))
+        && (!('tarifaTurnoMadrugada' in request.resource.data)
+          || (request.resource.data.tarifaTurnoMadrugada is number && request.resource.data.tarifaTurnoMadrugada >= 0));
       allow delete: if false;
     }
 
@@ -327,7 +345,8 @@ service cloud.firestore {
         && request.resource.data.get('descuentoFijo', 0) >= 0
         && request.resource.data.get('descuentoFijo', 0) <= 100
         && request.resource.data.get('limiteCredito', 0) is number
-        && request.resource.data.get('limiteCredito', 0) >= 0;
+        && request.resource.data.get('limiteCredito', 0) >= 0
+        && isValidOptionalUrl(request.resource.data.get('ubicacionUrl', ''));
       allow update: if isAdmin()
         || dispatcherAddsClientCredit(clientId)
         || dispatcherAppliesClientPayment(clientId)
@@ -359,6 +378,65 @@ service cloud.firestore {
         || courierCanRecordDeliveryMovement(movementId);
       // Libro de auditoría inmutable desde el cliente.
       allow update, delete: if false;
+    }
+
+    match /courierLocations/{courierId} {
+      allow get: if isAdmin() || (isCourier() && request.auth.uid == courierId);
+      allow list: if isAdmin();
+      allow create, update: if isCourier()
+        && request.auth.uid == courierId
+        && request.resource.data.get('uid', '') == request.auth.uid
+        && request.resource.data.get('active', null) is bool
+        && (
+          request.resource.data.active == false
+          || (
+            request.resource.data.get('lat', null) is number
+            && request.resource.data.lat >= -90
+            && request.resource.data.lat <= 90
+            && request.resource.data.get('lng', null) is number
+            && request.resource.data.lng >= -180
+            && request.resource.data.lng <= 180
+          )
+        );
+      allow delete: if isAdmin();
+    }
+
+    match /shifts/{shiftId} {
+      allow get, list: if isAdmin()
+        || (isCourier() && resource.data.get('domiciliarioId', '') == request.auth.uid);
+      allow create: if isAdmin()
+        || (
+          isCourier()
+          && request.resource.data.get('domiciliarioId', '') == request.auth.uid
+          && request.resource.data.get('domiciliarioNombre', '') == get(staffDocPath(request.auth.uid)).data.nombre
+          && request.resource.data.get('tipoTurno', '') in ['NOCHE_18_24', 'MADRUGADA_00_06']
+          && request.resource.data.get('estado', '') == 'ACTIVO'
+          && request.resource.data.get('liquidacionId', null) == null
+          && request.resource.data.get('valorTurno', -1) == expectedShiftRate(request.resource.data.tipoTurno)
+        );
+      allow update: if isAdmin()
+        || (
+          isCourier()
+          && resource.data.get('domiciliarioId', '') == request.auth.uid
+          && resource.data.get('estado', '') == 'ACTIVO'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'finAt'])
+          && request.resource.data.get('estado', '') == 'FINALIZADO'
+          && request.resource.data.get('finAt', null) is string
+        );
+      allow delete: if isAdmin() && resource.data.get('estado', '') != 'LIQUIDADO';
+    }
+
+    match /settlements/{settlementId} {
+      allow get, list: if isAdmin()
+        || (isCourier() && resource.data.get('domiciliarioId', '') == request.auth.uid);
+      allow create: if isAdmin();
+      allow update, delete: if false;
+    }
+
+    match /schedules/{scheduleId} {
+      allow get, list: if isAdmin()
+        || ((isDispatcher() || isCourier()) && resource.data.get('uid', '') == request.auth.uid);
+      allow create, update, delete: if isAdmin();
     }
 
     // Toda ruta no declarada queda denegada por defecto.

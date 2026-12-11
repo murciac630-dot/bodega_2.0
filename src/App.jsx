@@ -8,9 +8,12 @@ import {
 import { onSnapshot, query, where } from 'firebase/firestore';
 import {
   ArrowLeftRight,
+  CalendarDays,
+  Coins,
   FileText,
   LayoutDashboard,
   LogOut,
+  MapPin,
   Menu,
   Package,
   RefreshCw,
@@ -30,6 +33,13 @@ import {
   formatFirestoreError,
   isWithinPeriod
 } from './utils';
+import {
+  getNotificationStatus,
+  notifyNewOrderAssigned,
+  registerServiceWorker,
+  requestNotificationPermission
+} from './utils/notifications';
+import { useCourierShiftAndLocation } from './hooks/useCourierShiftAndLocation';
 import { FercoLogo, Toast } from './components/ui';
 import LoginScreen from './views/LoginScreen';
 import DispatchPOSView from './views/DispatchPOSView';
@@ -40,8 +50,11 @@ import MastersView from './views/MastersView';
 import AuditLedgerView from './views/AuditLedgerView';
 import UsersManagementView from './views/UsersManagementView';
 import SettingsView from './views/SettingsView';
+import CourierPayrollView from './views/CourierPayrollView';
+import SchedulesView from './views/SchedulesView';
 
 const DashboardView = lazy(() => import('./views/DashboardView'));
+const LiveMapView = lazy(() => import('./views/LiveMapView'));
 
 const VALID_ROLES = ['Administrador', 'Despachador', 'Domiciliario'];
 
@@ -56,7 +69,13 @@ export default function App() {
   const [config, setConfig] = useState({
     nombreBodega: 'FERCO FARMA',
     porcentajeOperativo: 60,
-    porcentajeUtilidad: 40
+    porcentajeUtilidad: 40,
+    tarifaTurnoNoche: 50000,
+    tarifaTurnoMadrugada: 70000,
+    nitBodega: '',
+    telefonoBodega: '',
+    direccionBodega: '',
+    pieComprobante: ''
   });
   const [staffList, setStaffList] = useState([]);
   const [products, setProducts] = useState([]);
@@ -64,12 +83,18 @@ export default function App() {
   const [suppliers, setSuppliers] = useState([]);
   const [orders, setOrders] = useState([]);
   const [movements, setMovements] = useState([]);
+  const [courierLocations, setCourierLocations] = useState([]);
+  const [shifts, setShifts] = useState([]);
+  const [settlements, setSettlements] = useState([]);
+  const [schedules, setSchedules] = useState([]);
 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [periodFilter, setPeriodFilter] = useState('MONTH');
   const [toast, setToast] = useState(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [notificationState, setNotificationState] = useState(() => getNotificationStatus());
   const toastTimerRef = useRef(null);
+  const knownPendingOrderIdsRef = useRef(null);
 
   const showToast = useCallback((message, type = 'success') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -81,10 +106,21 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    registerServiceWorker();
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
   }, []);
+
+  const handleRequestNotifications = useCallback(async () => {
+    const result = await requestNotificationPermission();
+    setNotificationState(result);
+    if (result === 'granted') {
+      showToast('Notificaciones push activadas');
+    } else if (result === 'denied') {
+      showToast('Permiso de notificaciones bloqueado en el navegador', 'warning');
+    }
+  }, [showToast]);
 
   // 1. Sesión de Firebase Authentication
   useEffect(() => {
@@ -100,6 +136,7 @@ export default function App() {
       setOwnProfile(null);
       setProfileError(null);
       setStaffList([]);
+      knownPendingOrderIdsRef.current = null;
     });
     return () => unsubscribe();
   }, []);
@@ -155,6 +192,11 @@ export default function App() {
       setSuppliers([]);
       setOrders([]);
       setMovements([]);
+      setCourierLocations([]);
+      setShifts([]);
+      setSettlements([]);
+      setSchedules([]);
+      knownPendingOrderIdsRef.current = null;
       return undefined;
     }
 
@@ -173,6 +215,12 @@ export default function App() {
               nombreBodega: 'FERCO FARMA',
               porcentajeOperativo: 60,
               porcentajeUtilidad: 40,
+              tarifaTurnoNoche: 50000,
+              tarifaTurnoMadrugada: 70000,
+              nitBodega: '',
+              telefonoBodega: '',
+              direccionBodega: '',
+              pieComprobante: '',
               ...snap.data()
             });
           }
@@ -202,6 +250,7 @@ export default function App() {
     }
 
     if (isDomiciliario) {
+      knownPendingOrderIdsRef.current = null;
       unsubs.push(
         onSnapshot(
           query(getColRef('orders'), where('domiciliarioId', '==', user.uid)),
@@ -209,9 +258,40 @@ export default function App() {
             const assigned = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
+
+            if (knownPendingOrderIdsRef.current === null) {
+              knownPendingOrderIdsRef.current = new Set(assigned.map((o) => o.id));
+            } else {
+              for (const order of assigned) {
+                if (!knownPendingOrderIdsRef.current.has(order.id)) {
+                  knownPendingOrderIdsRef.current.add(order.id);
+                  if (order.estado === 'Pendiente') {
+                    notifyNewOrderAssigned(order);
+                    showToast(`Nuevo pedido asignado: ${order.consecutivo}`);
+                  }
+                }
+              }
+            }
             setOrders(assigned);
           },
           onErr('entregas asignadas')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('shifts'), where('domiciliarioId', '==', user.uid)),
+          (snap) =>
+            setShifts(
+              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+            ),
+          onErr('turnos')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('schedules'), where('uid', '==', user.uid)),
+          (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          onErr('horario semanal')
         )
       );
     } else {
@@ -225,6 +305,16 @@ export default function App() {
             setOrders(list);
           },
           onErr('pedidos')
+        )
+      );
+    }
+
+    if (isDespachador) {
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('schedules'), where('uid', '==', user.uid)),
+          (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          onErr('horario semanal')
         )
       );
     }
@@ -266,13 +356,59 @@ export default function App() {
           onErr('movimientos')
         )
       );
+      unsubs.push(
+        onSnapshot(
+          getColRef('courierLocations'),
+          (snap) => setCourierLocations(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          onErr('ubicaciones GPS')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          getColRef('shifts'),
+          (snap) =>
+            setShifts(
+              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+            ),
+          onErr('turnos')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          getColRef('settlements'),
+          (snap) =>
+            setSettlements(
+              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+            ),
+          onErr('liquidaciones')
+        )
+      );
+      unsubs.push(
+        onSnapshot(
+          getColRef('schedules'),
+          (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          onErr('malla de turnos')
+        )
+      );
     } else {
       setSuppliers([]);
       setMovements([]);
+      setCourierLocations([]);
+      setSettlements([]);
+      if (!isDomiciliario) setShifts([]);
     }
 
     return () => unsubs.forEach((unsubscribe) => unsubscribe());
   }, [user, activeOperator, isAdmin, isDespachador, isDomiciliario, showToast]);
+
+  const shiftControls = useCourierShiftAndLocation({
+    user,
+    activeOperator,
+    isDomiciliario,
+    shifts,
+    config,
+    showToast
+  });
 
   const handleLogin = useCallback(async (email, password) => {
     if (!isFirebaseConfigured || !auth) {
@@ -290,6 +426,7 @@ export default function App() {
 
   const handleLogout = useCallback(async () => {
     try {
+      await shiftControls.stopGpsAndMarkInactive();
       await signOut(auth);
       setMobileMenuOpen(false);
       showToast('Sesión cerrada correctamente', 'warning');
@@ -297,7 +434,7 @@ export default function App() {
       console.error('Error cerrando sesión:', err);
       showToast('No fue posible cerrar la sesión', 'error');
     }
-  }, [showToast]);
+  }, [shiftControls, showToast]);
 
   const filteredMovements = useMemo(
     () => movements.filter((m) => isWithinPeriod(m.fecha, periodFilter)),
@@ -371,6 +508,14 @@ export default function App() {
         icon: Truck,
         roles: ['Administrador', 'Despachador', 'Domiciliario']
       },
+      {
+        id: 'schedules',
+        label: isAdmin ? 'Malla de Turnos' : 'Mi Horario',
+        icon: CalendarDays,
+        roles: ['Administrador', 'Despachador', 'Domiciliario']
+      },
+      { id: 'livemap', label: 'Mapa en Vivo', icon: MapPin, roles: ['Administrador'] },
+      { id: 'payroll', label: 'Liquidación Domis', icon: Coins, roles: ['Administrador'] },
       { id: 'finance', label: 'Caja y Gastos', icon: Wallet, roles: ['Administrador'] },
       {
         id: 'credits',
@@ -606,6 +751,51 @@ export default function App() {
             movements={movements}
             config={config}
             activeOperator={activeOperator}
+            showToast={showToast}
+            activeShift={shiftControls.activeShift}
+            shiftControls={shiftControls}
+            courierShifts={shifts}
+            notificationState={notificationState}
+            onRequestNotifications={handleRequestNotifications}
+          />
+        )}
+
+        {activeTab === 'livemap' && isAdmin && (
+          <Suspense
+            fallback={
+              <div className="py-16 flex flex-col items-center justify-center text-slate-400">
+                <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
+                <span className="text-sm">Cargando mapa en vivo...</span>
+              </div>
+            }
+          >
+            <LiveMapView
+              courierLocations={courierLocations}
+              staff={effectiveStaff}
+              orders={orders}
+              showToast={showToast}
+            />
+          </Suspense>
+        )}
+
+        {activeTab === 'payroll' && isAdmin && (
+          <CourierPayrollView
+            staff={effectiveStaff}
+            shifts={shifts}
+            orders={orders}
+            settlements={settlements}
+            config={config}
+            activeOperator={activeOperator}
+            showToast={showToast}
+          />
+        )}
+
+        {activeTab === 'schedules' && (
+          <SchedulesView
+            staff={effectiveStaff}
+            schedules={schedules}
+            activeOperator={activeOperator}
+            isAdmin={isAdmin}
             showToast={showToast}
           />
         )}

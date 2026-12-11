@@ -1,13 +1,15 @@
 import React, { useMemo, useState } from 'react';
-import { Percent, Search, Trash2 } from 'lucide-react';
+import { FileText, MapPin, Percent, Search, Trash2 } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
+import ReceiptModal from '../components/ReceiptModal';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
   calculatePosTotals,
   formatCOP,
   formatFirestoreError,
-  nextConsecutivo
+  nextConsecutivo,
+  sanitizeLocationUrl
 } from '../utils';
 
 export default function DispatchPOSView({
@@ -22,6 +24,7 @@ export default function DispatchPOSView({
   const [cart, setCart] = useState([]);
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [domicilioCosto, setDomicilioCosto] = useState(0);
+  const [ubicacionUrl, setUbicacionUrl] = useState('');
   const [descuentoUnicoTipo, setDescuentoUnicoTipo] = useState('MONTO');
   const [descuentoUnicoValor, setDescuentoUnicoValor] = useState(0);
   const [motivoDescuento, setMotivoDescuento] = useState('');
@@ -30,6 +33,8 @@ export default function DispatchPOSView({
   const [observaciones, setObservaciones] = useState('');
   const [searchProd, setSearchProd] = useState('');
   const [saving, setSaving] = useState(false);
+  const [lastCreatedOrder, setLastCreatedOrder] = useState(null);
+  const [receiptOrder, setReceiptOrder] = useState(null);
 
   const productsById = useMemo(
     () => new Map(products.map((product) => [product.id, product])),
@@ -78,6 +83,12 @@ export default function DispatchPOSView({
       abonoInicial
     ]
   );
+
+  const handleClientChange = (nextId) => {
+    setSelectedClientId(nextId);
+    const client = clients.find((c) => c.id === nextId);
+    setUbicacionUrl(client?.ubicacionUrl || '');
+  };
 
   const addToCart = (prod) => {
     if (prod.activo === false) {
@@ -162,6 +173,14 @@ export default function DispatchPOSView({
       return showToast('Debes ingresar el motivo del descuento de única vez', 'warning');
     }
 
+    const cleanUbicacionUrl = sanitizeLocationUrl(ubicacionUrl);
+    if (cleanUbicacionUrl === null) {
+      return showToast(
+        'La URL de ubicación es inválida (debe iniciar con http:// o https://)',
+        'warning'
+      );
+    }
+
     const assignedCourier = domiciliarioId
       ? domiciliariosList.find((member) => member.id === domiciliarioId) || null
       : null;
@@ -199,6 +218,7 @@ export default function DispatchPOSView({
         clienteNombre: selectedClient?.nombre || 'Cliente Mostrador',
         clienteDireccion: selectedClient?.direccion || 'Retiro en Bodega',
         clienteTelefono: selectedClient?.telefono || '',
+        ubicacionUrl: cleanUbicacionUrl,
         items: cart,
         subtotal: totals.subtotal,
         descuentoTarifa: totals.descuentoTarifa,
@@ -300,9 +320,12 @@ export default function DispatchPOSView({
         });
       });
 
+      const createdOrder = { id: orderRef.id, ...orderPayload };
+      setLastCreatedOrder(createdOrder);
       setCart([]);
       setSelectedClientId('');
       setDomiciliarioId('');
+      setUbicacionUrl('');
       setDescuentoUnicoValor(0);
       setMotivoDescuento('');
       setObservaciones('');
@@ -335,6 +358,26 @@ export default function DispatchPOSView({
             />
           </div>
         </div>
+
+        {lastCreatedOrder && (
+          <div className="bg-emerald-500/15 border border-emerald-500/35 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div>
+              <p className="font-bold text-emerald-300">
+                Despacho registrado: <span className="font-mono">{lastCreatedOrder.consecutivo}</span>
+              </p>
+              <p className="text-emerald-100/80">
+                {lastCreatedOrder.clienteNombre} · {formatCOP(lastCreatedOrder.total)}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReceiptOrder(lastCreatedOrder)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition"
+            >
+              <FileText className="w-3.5 h-3.5" /> Comprobante / Factura
+            </button>
+          </div>
+        )}
 
         {cart.length > 0 && (
           <a
@@ -412,7 +455,7 @@ export default function DispatchPOSView({
             <label className="text-xs font-semibold text-slate-400 block mb-1">Cliente</label>
             <select
               value={selectedClientId}
-              onChange={(e) => setSelectedClientId(e.target.value)}
+              onChange={(e) => handleClientChange(e.target.value)}
               className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
             >
               <option value="">Cliente Mostrador (Tarifa Estándar)</option>
@@ -541,6 +584,23 @@ export default function DispatchPOSView({
           </div>
 
           <div>
+            <label
+              htmlFor="pos-ubicacion-url"
+              className="text-xs font-semibold text-slate-400 flex items-center gap-1 mb-1"
+            >
+              <MapPin className="w-3.5 h-3.5 text-orange-400" /> URL Ubicación Cliente (Maps / Waze)
+            </label>
+            <input
+              id="pos-ubicacion-url"
+              type="url"
+              value={ubicacionUrl}
+              onChange={(e) => setUbicacionUrl(e.target.value)}
+              placeholder="https://maps.app.goo.gl/... (opcional)"
+              className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500"
+            />
+          </div>
+
+          <div>
             <label className="text-xs font-semibold text-slate-400 block mb-1">
               Medio de Pago
             </label>
@@ -580,7 +640,10 @@ export default function DispatchPOSView({
           </div>
 
           <div>
-            <label htmlFor="pos-observaciones" className="text-xs font-semibold text-slate-400 block mb-1">
+            <label
+              htmlFor="pos-observaciones"
+              className="text-xs font-semibold text-slate-400 block mb-1"
+            >
               Observaciones (Opcional)
             </label>
             <textarea
@@ -639,6 +702,14 @@ export default function DispatchPOSView({
           </button>
         </div>
       </div>
+
+      <ReceiptModal
+        isOpen={!!receiptOrder}
+        onClose={() => setReceiptOrder(null)}
+        order={receiptOrder}
+        config={config}
+        showToast={showToast}
+      />
     </div>
   );
 }
