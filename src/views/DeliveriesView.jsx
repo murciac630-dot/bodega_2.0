@@ -43,6 +43,8 @@ export default function DeliveriesView({
   const isDom = activeOperator.rol === 'Domiciliario';
   const canConfirmDelivery = isDom || activeOperator.rol === 'Administrador';
   const isAdmin = activeOperator.rol === 'Administrador';
+  const canGenerateReceipt =
+    activeOperator.rol === 'Administrador' || activeOperator.rol === 'Despachador';
 
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
@@ -542,7 +544,7 @@ export default function DeliveriesView({
                   <p className="text-xs text-slate-400 mt-0.5">
                     Turnos: {formatCOP(courierSettlementPreview.totalTurnos)} · Domicilios:{' '}
                     {formatCOP(courierSettlementPreview.totalDomicilios)} (
-                    {courierSettlementPreview.deliveredOrders.length} entregas)
+                    {courierSettlementPreview.payableOrders.length} domicilios)
                   </p>
                 </div>
               </div>
@@ -659,13 +661,15 @@ export default function DeliveriesView({
                   </div>
 
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setReceiptOrder(o)}
-                      className="px-3 py-2 bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
-                    >
-                      <FileText className="w-3.5 h-3.5" /> Comprobante
-                    </button>
+                    {canGenerateReceipt && (
+                      <button
+                        type="button"
+                        onClick={() => setReceiptOrder(o)}
+                        className="px-3 py-2 bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                      >
+                        <FileText className="w-3.5 h-3.5" /> Comprobante
+                      </button>
+                    )}
                     {o.estado === 'Pendiente' && (
                       <button
                         type="button"
@@ -776,13 +780,15 @@ export default function DeliveriesView({
         </div>
       </Modal>
 
-      <ReceiptModal
-        isOpen={!!receiptOrder}
-        onClose={() => setReceiptOrder(null)}
-        order={receiptOrder}
-        config={config}
-        showToast={showToast}
-      />
+      {canGenerateReceipt && (
+        <ReceiptModal
+          isOpen={!!receiptOrder}
+          onClose={() => setReceiptOrder(null)}
+          order={receiptOrder}
+          config={config}
+          showToast={showToast}
+        />
+      )}
 
       <ConfirmModal
         isOpen={!!confirmCancelOrder}

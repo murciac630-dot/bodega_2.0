@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Download, Plus, Trash2, Truck, Wallet } from 'lucide-react';
+import { CheckCircle2, Clock, Download, Plus, RotateCcw, Trash2, Truck, Wallet } from 'lucide-react';
 import { addDoc, deleteDoc, doc, updateDoc, writeBatch } from 'firebase/firestore';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
@@ -30,11 +30,11 @@ export default function CourierPayrollView({
     String(config?.tarifaTurnoNoche ?? 50000)
   );
 
-  const [settleCourierData, setSettleCourierData] = useState(null);
+  const [settleCourierId, setSettleCourierId] = useState(null);
   const [settleMethod, setSettleMethod] = useState('Efectivo');
-  const [recordAsExpense, setRecordAsExpense] = useState(true);
   const [settleNotes, setSettleNotes] = useState('');
   const [confirmDeleteShift, setConfirmDeleteShift] = useState(null);
+  const [confirmExcludeOrder, setConfirmExcludeOrder] = useState(null);
   const [busy, setBusy] = useState(false);
 
   const couriers = useMemo(
@@ -58,6 +58,11 @@ export default function CourierPayrollView({
       };
     });
   }, [couriers, shifts, orders]);
+
+  const settleCourierData = useMemo(
+    () => courierSummaries.find((s) => s.courier.id === settleCourierId) || null,
+    [courierSummaries, settleCourierId]
+  );
 
   const totals = useMemo(() => {
     let totalPendientePagar = 0;
@@ -159,10 +164,45 @@ export default function CourierPayrollView({
     }
   };
 
+  const handleExcludeOrder = async () => {
+    if (!confirmExcludeOrder) return;
+    setBusy(true);
+    try {
+      await updateDoc(getDocRef('orders', confirmExcludeOrder.id), {
+        domicilioExcluido: true,
+        domicilioExcluidoPor: activeOperator.nombre,
+        domicilioExcluidoAt: new Date().toISOString()
+      });
+      setConfirmExcludeOrder(null);
+      showToast('Domicilio borrado de la liquidación del domiciliario', 'warning');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible borrar el domicilio'), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestoreOrder = async (order) => {
+    setBusy(true);
+    try {
+      await updateDoc(getDocRef('orders', order.id), {
+        domicilioExcluido: false,
+        domicilioExcluidoPor: null,
+        domicilioExcluidoAt: null
+      });
+      showToast('Domicilio restaurado en la liquidación');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible restaurar el domicilio'), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const openSettlementModal = (summary) => {
-    setSettleCourierData(summary);
+    setSettleCourierId(summary.courier.id);
     setSettleMethod('Efectivo');
-    setRecordAsExpense(true);
     setSettleNotes('');
   };
 
@@ -174,17 +214,18 @@ export default function CourierPayrollView({
       nocheCount,
       madrugadaCount,
       totalTurnos,
-      deliveredOrders,
+      payableOrders,
+      excludedOrders,
       totalDomicilios,
       totalPagar,
       efectivoRecaudadoReferencia
     } = settleCourierData;
 
-    if (unsettledShifts.length === 0 && deliveredOrders.length === 0) {
+    if (unsettledShifts.length === 0 && payableOrders.length === 0) {
       return showToast('No hay turnos ni domicilios pendientes por liquidar', 'warning');
     }
 
-    const totalOps = 2 + unsettledShifts.length + deliveredOrders.length;
+    const totalOps = 2 + unsettledShifts.length + payableOrders.length + excludedOrders.length;
     if (totalOps > 490) {
       return showToast(
         'Hay demasiados registros en una sola liquidación (>490). Contacta soporte para dividir el lote.',
@@ -197,7 +238,7 @@ export default function CourierPayrollView({
       const nowIso = new Date().toISOString();
       const settlementRef = doc(getColRef('settlements'));
       const consecutivo = nextConsecutivo('LIQ');
-      const movRef = recordAsExpense && totalPagar > 0 ? doc(getColRef('movements')) : null;
+      const movRef = totalPagar > 0 ? doc(getColRef('movements')) : null;
       const batch = writeBatch(db);
 
       batch.set(settlementRef, {
@@ -205,11 +246,12 @@ export default function CourierPayrollView({
         domiciliarioId: courier.id,
         domiciliarioNombre: courier.nombre,
         shiftIds: unsettledShifts.map((s) => s.id),
-        orderIds: deliveredOrders.map((o) => o.id),
+        orderIds: payableOrders.map((o) => o.id),
+        excludedOrderIds: excludedOrders.map((o) => o.id),
         nocheCount,
         madrugadaCount,
         totalTurnos,
-        entregasCount: deliveredOrders.length,
+        entregasCount: payableOrders.length,
         totalDomicilios,
         totalPagar,
         efectivoRecaudadoReferencia,
@@ -229,7 +271,7 @@ export default function CourierPayrollView({
         });
       }
 
-      for (const order of deliveredOrders) {
+      for (const order of [...payableOrders, ...excludedOrders]) {
         batch.update(getDocRef('orders', order.id), {
           liquidacionId: settlementRef.id
         });
@@ -239,7 +281,7 @@ export default function CourierPayrollView({
         batch.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: 'GASTO_OPERATIVO',
-          descripcion: `[Nómina / Domiciliarios] Liquidación ${consecutivo} - ${courier.nombre} (${unsettledShifts.length} turnos + ${deliveredOrders.length} domicilios)`,
+          descripcion: `[Nómina / Domiciliarios] Liquidación ${consecutivo} - ${courier.nombre} (${unsettledShifts.length} turnos + ${payableOrders.length} domicilios)`,
           observaciones: settleNotes.trim(),
           monto: totalPagar,
           costoReposicion: 0,
@@ -254,7 +296,7 @@ export default function CourierPayrollView({
       }
 
       await batch.commit();
-      setSettleCourierData(null);
+      setSettleCourierId(null);
       showToast(`Liquidación ${consecutivo} aplicada para ${courier.nombre}`);
     } catch (err) {
       console.error(err);
@@ -312,7 +354,7 @@ export default function CourierPayrollView({
         <h2 className="text-2xl font-extrabold text-white">Liquidación de Domiciliarios</h2>
         <p className="text-sm text-slate-400">
           Turnos 18:00–23:59 ({formatCOP(config?.tarifaTurnoNoche ?? 50000)}) · Turnos 00:00–06:00 (
-          {formatCOP(config?.tarifaTurnoMadrugada ?? 70000)}) + suma de domicilios entregados
+          {formatCOP(config?.tarifaTurnoMadrugada ?? 70000)}) + domicilios asignados (se descuentan automáticamente como Gasto Operativo)
         </p>
       </div>
 
@@ -334,7 +376,7 @@ export default function CourierPayrollView({
         <KpiCard
           title="Domicilios Pendientes"
           value={formatCOP(totals.totalDomiciliosPendientes)}
-          subtitle="Solo pedidos Entregados"
+          subtitle="Todos los asignados (salvo borrados o anulados)"
           icon={Truck}
           accent="indigo"
         />
@@ -361,13 +403,14 @@ export default function CourierPayrollView({
               nocheCount,
               madrugadaCount,
               totalTurnos,
-              deliveredOrders,
+              payableOrders,
               pendingOrders,
+              excludedOrders,
               totalDomicilios,
               totalPagar,
               efectivoRecaudadoReferencia
             } = summary;
-            const hasAnythingToSettle = unsettledShifts.length > 0 || deliveredOrders.length > 0;
+            const hasAnythingToSettle = unsettledShifts.length > 0 || payableOrders.length > 0;
 
             return (
               <div
@@ -417,10 +460,10 @@ export default function CourierPayrollView({
                     </p>
                   </div>
                   <div className="bg-[#161a38] rounded-xl p-2.5 border border-purple-500/15">
-                    <p className="text-slate-400">Domicilios ({deliveredOrders.length})</p>
+                    <p className="text-slate-400">Domicilios ({payableOrders.length})</p>
                     <p className="font-bold text-purple-300 mt-0.5">{formatCOP(totalDomicilios)}</p>
                     {pendingOrders.length > 0 && (
-                      <p className="text-[10px] text-amber-300">+{pendingOrders.length} en curso</p>
+                      <p className="text-[10px] text-amber-300">{pendingOrders.length} en curso</p>
                     )}
                   </div>
                   <div className="bg-[#161a38] rounded-xl p-2.5 border border-purple-500/15">
@@ -465,23 +508,65 @@ export default function CourierPayrollView({
                   </div>
                 )}
 
-                {deliveredOrders.length > 0 && (
-                  <div className="space-y-1 max-h-32 overflow-y-auto pr-1">
+                {payableOrders.length > 0 && (
+                  <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
                     <p className="text-[11px] font-bold text-slate-400 uppercase">
-                      Domicilios entregados por liquidar
+                      Domicilios por liquidar
                     </p>
-                    {deliveredOrders.map((o) => (
+                    {payableOrders.map((o) => (
                       <div
                         key={o.id}
-                        className="flex items-center justify-between bg-[#161a38]/50 px-3 py-1.5 rounded-lg text-xs"
+                        className="flex items-center justify-between gap-2 bg-[#161a38]/50 px-3 py-1.5 rounded-lg text-xs"
                       >
-                        <span className="text-slate-300 truncate">
-                          <span className="font-mono text-purple-300">{o.consecutivo}</span> ·{' '}
-                          {o.clienteNombre}
+                        <span className="text-slate-300 truncate flex items-center gap-1.5 min-w-0">
+                          <span className="font-mono text-purple-300 shrink-0">{o.consecutivo}</span>
+                          <span className="truncate">· {o.clienteNombre}</span>
+                          {o.estado !== 'Entregado' && (
+                            <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-semibold">
+                              {o.estado}
+                            </span>
+                          )}
                         </span>
-                        <span className="font-bold text-white shrink-0 ml-2">
-                          {formatCOP(o.domicilioCosto || 0)}
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-bold text-white">
+                            {formatCOP(o.domicilioCosto || 0)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmExcludeOrder(o)}
+                            title="Borrar domicilio del pago"
+                            className="text-rose-400 hover:text-rose-300 disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {excludedOrders.length > 0 && (
+                  <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                    <p className="text-[11px] font-bold text-slate-500 uppercase">
+                      Domicilios borrados (no se pagan)
+                    </p>
+                    {excludedOrders.map((o) => (
+                      <div
+                        key={o.id}
+                        className="flex items-center justify-between gap-2 bg-[#161a38]/30 border border-rose-500/15 px-3 py-1.5 rounded-lg text-xs text-slate-500"
+                      >
+                        <span className="truncate line-through">
+                          {o.consecutivo} · {o.clienteNombre} ({formatCOP(o.domicilioCosto || 0)})
                         </span>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => handleRestoreOrder(o)}
+                          className="inline-flex items-center gap-1 text-[11px] font-semibold text-purple-300 hover:text-purple-200 shrink-0"
+                        >
+                          <RotateCcw className="w-3 h-3" /> Restaurar
+                        </button>
                       </div>
                     ))}
                   </div>
@@ -624,7 +709,7 @@ export default function CourierPayrollView({
 
       <Modal
         isOpen={!!settleCourierData}
-        onClose={() => !busy && setSettleCourierData(null)}
+        onClose={() => !busy && setSettleCourierId(null)}
         title={`Confirmar Liquidación · ${settleCourierData?.courier?.nombre || ''}`}
       >
         {settleCourierData && (
@@ -639,9 +724,15 @@ export default function CourierPayrollView({
                 <span>{formatCOP(settleCourierData.unsettledShifts.filter((s) => s.tipoTurno === 'MADRUGADA_00_06').reduce((a, b) => a + (Number(b.valorTurno) || 0), 0))}</span>
               </div>
               <div className="flex justify-between text-slate-300">
-                <span>Domicilios entregados ({settleCourierData.deliveredOrders.length}):</span>
+                <span>Domicilios incluidos ({settleCourierData.payableOrders.length}):</span>
                 <span>{formatCOP(settleCourierData.totalDomicilios)}</span>
               </div>
+              {settleCourierData.excludedOrders.length > 0 && (
+                <div className="flex justify-between text-slate-400">
+                  <span>Domicilios borrados por administrador (excluidos):</span>
+                  <span>{settleCourierData.excludedOrders.length}</span>
+                </div>
+              )}
               <div className="flex justify-between text-base font-black text-orange-400 border-t border-purple-500/20 pt-2">
                 <span>TOTAL A PAGAR:</span>
                 <span>{formatCOP(settleCourierData.totalPagar)}</span>
@@ -660,18 +751,10 @@ export default function CourierPayrollView({
               </select>
             </div>
 
-            <label className="flex items-start gap-2.5 text-xs text-slate-200 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={recordAsExpense}
-                onChange={(e) => setRecordAsExpense(e.target.checked)}
-                className="accent-orange-500 mt-0.5"
-              />
-              <span>
-                Descontar automáticamente de la Bolsa Operativa como{' '}
-                <strong>Gasto Operativo (Nómina / Domiciliarios)</strong>
-              </span>
-            </label>
+            <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-xs text-slate-200">
+              Al confirmar, este pago se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
+              <strong>Gasto Operativo (Nómina / Domiciliarios)</strong>.
+            </div>
 
             <div>
               <label className="text-xs text-slate-400 block mb-1">Notas (Opcional)</label>
@@ -703,6 +786,16 @@ export default function CourierPayrollView({
         title="Eliminar turno"
         message={`¿Eliminar este turno de ${confirmDeleteShift?.domiciliarioNombre || ''}? Solo debe eliminarse si fue un registro duplicado o erróneo.`}
         confirmLabel="Sí, eliminar"
+        busy={busy}
+      />
+
+      <ConfirmModal
+        isOpen={!!confirmExcludeOrder}
+        onClose={() => setConfirmExcludeOrder(null)}
+        onConfirm={handleExcludeOrder}
+        title="Borrar domicilio del pago"
+        message={`¿Confirmas borrar el domicilio del pedido ${confirmExcludeOrder?.consecutivo || ''} (${confirmExcludeOrder?.clienteNombre || ''} · ${formatCOP(confirmExcludeOrder?.domicilioCosto || 0)}) del pago del domiciliario? No se pagará en la liquidación (la venta original no se anula).`}
+        confirmLabel="Sí, borrar domicilio"
         busy={busy}
       />
     </div>

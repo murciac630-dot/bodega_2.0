@@ -16,6 +16,8 @@ import {
   formatFirestoreError,
   getDefaultShiftType,
   getMondayOfWeek,
+  getScheduleDays,
+  getScheduleWeekStart,
   isWithinPeriod,
   nextConsecutivo,
   parseScheduleImportRows,
@@ -339,10 +341,34 @@ describe('URLs de ubicación, escape HTML y WhatsApp', () => {
 });
 
 describe('turnos, fechas semanales y liquidación de domiciliarios', () => {
-  it('calcula lunes de la semana y suma días correctamente', () => {
+  it('calcula inicio de semana operativa desde miércoles (Mié–Dom / Mié–Mar) y lunes estándar', () => {
     expect(getMondayOfWeek(new Date('2026-12-11T12:00:00-05:00'))).toBe('2026-12-07');
     expect(getMondayOfWeek(new Date('2026-12-13T12:00:00-05:00'))).toBe('2026-12-07');
     expect(addDaysToDateKey('2026-12-07', 6)).toBe('2026-12-13');
+
+    expect(getScheduleWeekStart(new Date('2026-12-09T12:00:00-05:00'))).toBe('2026-12-09');
+    expect(getScheduleWeekStart(new Date('2026-12-11T12:00:00-05:00'))).toBe('2026-12-09');
+    expect(getScheduleWeekStart(new Date('2026-12-13T12:00:00-05:00'))).toBe('2026-12-09');
+    expect(getScheduleWeekStart(new Date('2026-12-14T12:00:00-05:00'))).toBe('2026-12-09');
+    expect(getScheduleWeekStart(new Date('2026-12-15T12:00:00-05:00'))).toBe('2026-12-09');
+    expect(getScheduleWeekStart(new Date('2026-12-16T12:00:00-05:00'))).toBe('2026-12-16');
+
+    expect(getScheduleDays(false).map((d) => d.key)).toEqual([
+      'miercoles',
+      'jueves',
+      'viernes',
+      'sabado',
+      'domingo'
+    ]);
+    expect(getScheduleDays(true).map((d) => d.key)).toEqual([
+      'miercoles',
+      'jueves',
+      'viernes',
+      'sabado',
+      'domingo',
+      'lunes',
+      'martes'
+    ]);
   });
 
   it('sugiere turno según la hora en Colombia', () => {
@@ -350,7 +376,7 @@ describe('turnos, fechas semanales y liquidación de domiciliarios', () => {
     expect(getDefaultShiftType(new Date('2026-12-11T02:30:00-05:00'))).toBe('MADRUGADA_00_06');
   });
 
-  it('liquida turnos no liquidados y domicilios únicamente de pedidos Entregados', () => {
+  it('liquida turnos y todos los domicilios asignados excepto anulados, borrados por admin o ya liquidados', () => {
     const settlement = calculateCourierSettlement({
       courierId: 'dom1',
       shifts: [
@@ -362,17 +388,21 @@ describe('turnos, fechas semanales y liquidación de domiciliarios', () => {
         { id: 'o1', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 5000, recaudoEfectivoEntrega: 30000 },
         { id: 'o2', domiciliarioId: 'dom1', estado: 'En Ruta', domicilioCosto: 6000 },
         { id: 'o3', domiciliarioId: 'dom1', estado: 'Anulado', domicilioCosto: 8000 },
-        { id: 'o4', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 4000, liquidacionId: 'liq1' }
+        { id: 'o4', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 4000, liquidacionId: 'liq1' },
+        { id: 'o5', domiciliarioId: 'dom1', estado: 'Pendiente', domicilioCosto: 4500 },
+        { id: 'o6', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 7000, domicilioExcluido: true }
       ]
     });
 
     expect(settlement.nocheCount).toBe(1);
     expect(settlement.madrugadaCount).toBe(1);
     expect(settlement.totalTurnos).toBe(120000);
+    expect(settlement.payableOrders.map((o) => o.id)).toEqual(['o1', 'o2', 'o5']);
     expect(settlement.deliveredOrders.map((o) => o.id)).toEqual(['o1']);
-    expect(settlement.pendingOrders.map((o) => o.id)).toEqual(['o2']);
-    expect(settlement.totalDomicilios).toBe(5000);
-    expect(settlement.totalPagar).toBe(125000);
+    expect(settlement.pendingOrders.map((o) => o.id)).toEqual(['o2', 'o5']);
+    expect(settlement.excludedOrders.map((o) => o.id)).toEqual(['o6']);
+    expect(settlement.totalDomicilios).toBe(15500);
+    expect(settlement.totalPagar).toBe(135500);
     expect(settlement.efectivoRecaudadoReferencia).toBe(30000);
   });
 });
@@ -433,24 +463,52 @@ describe('importación masiva y malla de turnos', () => {
     expect(res.errors).toHaveLength(1);
   });
 
-  it('asocia filas de malla de turnos por UID o nombre sin distinguir mayúsculas/acentos', () => {
+  it('asocia filas de malla de turnos en modo regular (Mié–Dom) y festivo (Mié–Mar)', () => {
     const staff = [
       { uid: 'u1', nombre: 'Bodega Uno', rol: 'Despachador', activo: true },
       { uid: 'u2', nombre: 'Carlos Domi', rol: 'Domiciliario', activo: true },
       { uid: 'u0', nombre: 'Admin', rol: 'Administrador', activo: true }
     ];
-    const res = parseScheduleImportRows(
+
+    const regularRes = parseScheduleImportRows(
       [
-        { Usuario: 'bodega uno', Lunes: '18:00-00:00', Martes: 'Descanso', Notas: 'Turno A' },
-        { UID: 'u2', Usuario: 'Otro', Viernes: '00:00-06:00' },
-        { Usuario: 'Desconocido', Lunes: '18:00-23:59' }
+        {
+          Usuario: 'bodega uno',
+          Miércoles: '18:00-23:59',
+          Jueves: '18:00-23:59',
+          Domingo: '00:00-06:00',
+          Notas: 'Semana regular'
+        }
       ],
       staff
     );
-    expect(res.matched).toHaveLength(2);
-    expect(res.matched[0].uid).toBe('u1');
-    expect(res.matched[0].dias.lunes).toBe('18:00-00:00');
-    expect(res.matched[1].uid).toBe('u2');
-    expect(res.unmatched).toHaveLength(1);
+    expect(regularRes.hasExtendedDays).toBe(false);
+    expect(regularRes.matched).toHaveLength(1);
+    expect(regularRes.matched[0].dias.miercoles).toBe('18:00-23:59');
+    expect(regularRes.matched[0].dias.domingo).toBe('00:00-06:00');
+    expect(regularRes.matched[0].dias.lunes).toBe('');
+
+    const holidayRes = parseScheduleImportRows(
+      [
+        {
+          Usuario: 'bodega uno',
+          Miércoles: '18:00-23:59',
+          'Lunes (Festivo)': '18:00-00:00',
+          Martes: 'Descanso',
+          Notas: 'Turno A'
+        },
+        { UID: 'u2', Usuario: 'Otro', Viernes: '00:00-06:00' },
+        { Usuario: 'Desconocido', Miércoles: '18:00-23:59' }
+      ],
+      staff
+    );
+    expect(holidayRes.hasExtendedDays).toBe(true);
+    expect(holidayRes.matched).toHaveLength(2);
+    expect(holidayRes.matched[0].uid).toBe('u1');
+    expect(holidayRes.matched[0].dias.lunes).toBe('18:00-00:00');
+    expect(holidayRes.matched[0].dias.martes).toBe('Descanso');
+    expect(holidayRes.matched[1].uid).toBe('u2');
+    expect(holidayRes.matched[1].dias.viernes).toBe('00:00-06:00');
+    expect(holidayRes.unmatched).toHaveLength(1);
   });
 });

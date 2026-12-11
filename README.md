@@ -33,12 +33,12 @@ Aplicación web **React + Vite** conectada directamente al proyecto de producci�
   - Los despachos incluyen un campo opcional de **Observaciones** visible para el domiciliario en entregas y exportado en CSV.
 - **Nuevas capacidades operativas y logísticas**:
   - **Carga masiva y plantillas Excel/CSV** (`BulkImportModal`): plantillas descargables en `.xlsx` y `.csv` con vista previa y validación por lotes para productos/stock, clientes y proveedores (proveedores solo Administrador; despachadores pueden crear productos nuevos con costo inicial `0`).
-  - **Comprobante de compra** (`ReceiptModal`): generación e impresión/PDF (vía iframe oculto) y envío por WhatsApp desde Despacho POS y Entregas, con datos fiscales y pie configurables en Configuración.
+  - **Comprobante de compra** (`ReceiptModal`): generación e impresión/PDF (vía iframe oculto) y envío por WhatsApp habilitados únicamente para **Administrador** y **Despachador** desde Despacho POS y Entregas, con datos fiscales y pie configurables en Configuración.
   - **Notificaciones PWA de pedidos** (`public/manifest.webmanifest`, `public/sw.js`): alerta sonora, vibración y notificación del navegador para `Domiciliario` al llegar nuevos pedidos pendientes.
   - **Enlace de ubicación del cliente (`ubicacionUrl`)**: campo `http(s)://` guardado en clientes y editable por pedido con acceso directo a Google Maps o Waze en tarjetas de entregas y maestros.
   - **Mapa en tiempo real de domiciliarios** (`LiveMapView`): seguimiento GPS durante el turno (`courierLocations/{uid}`) visible para el `Administrador` sobre OpenStreetMap (Leaflet).
-  - **Turnos y liquidación de domiciliarios** (`CourierPayrollView`): cálculo automático por turno (`18:00–23:59` `$50.000 COP`, `00:00–06:00` `$70.000 COP`, configurables en `config/settings`) más domicilios de pedidos en estado `Entregado`, con cierre atómico en `shifts`, `settlements` y `GASTO_OPERATIVO`.
-  - **Malla semanal de turnos** (`SchedulesView`): plantilla semanal descargable/importable y editor en línea (`schedules/{weekStart}_{uid}`) visible para `Despachador` y `Domiciliario` en **Mi Horario Semanal**.
+  - **Turnos y liquidación de domiciliarios** (`CourierPayrollView`): cálculo automático por turno (`18:00–23:59` `$50.000 COP`, `00:00–06:00` `$70.000 COP`, configurables en `config/settings`) más todos los domicilios asignados que no hayan sido anulados ni borrados por el Administrador, con descuento automático y obligatorio como `GASTO_OPERATIVO`.
+  - **Malla semanal de turnos** (`SchedulesView`): plantilla semanal Excel/CSV de **Miércoles a Domingo** (extensible hasta **Martes** cuando el lunes sea festivo) y editor en línea (`schedules/{weekStart}_{uid}`) visible para `Despachador` y `Domiciliario` en **Mi Horario Semanal**.
   - **Reglas de Firestore** (`firestore.rules`): validación de `ubicacionUrl`, tarifas de turno y permisos por rol para las colecciones `courierLocations`, `shifts`, `settlements` y `schedules`.
 
 ### Matriz de permisos por rol

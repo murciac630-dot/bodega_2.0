@@ -7,7 +7,8 @@ import {
   addDaysToDateKey,
   formatFirestoreError,
   getBogotaWeekdayKey,
-  getMondayOfWeek,
+  getScheduleDays,
+  getScheduleWeekStart,
   parseScheduleImportRows
 } from '../utils';
 import { downloadSpreadsheet, parseSpreadsheetFile } from '../utils/spreadsheet';
@@ -24,9 +25,10 @@ export default function SchedulesView({
   isAdmin,
   showToast
 }) {
-  const currentWeekStart = useMemo(() => getMondayOfWeek(), []);
+  const currentWeekStart = useMemo(() => getScheduleWeekStart(), []);
   const todayWeekday = useMemo(() => getBogotaWeekdayKey(), []);
   const [weekStart, setWeekStart] = useState(currentWeekStart);
+  const [incluyeLunesFestivo, setIncluyeLunesFestivo] = useState(false);
   const [draftRows, setDraftRows] = useState({});
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -49,11 +51,16 @@ export default function SchedulesView({
 
   useEffect(() => {
     setDirty(false);
+    setIncluyeLunesFestivo(false);
   }, [weekStart]);
 
   useEffect(() => {
     if (!isAdmin || dirty) return;
     const byUid = new Map(weekSchedules.map((s) => [s.uid, s]));
+    const savedHasHoliday = weekSchedules.some(
+      (s) => Boolean(s.incluyeLunesFestivo || s.dias?.lunes || s.dias?.martes)
+    );
+    setIncluyeLunesFestivo(savedHasHoliday);
     const next = {};
     for (const member of operativeStaff) {
       const saved = byUid.get(member.uid);
@@ -72,7 +79,17 @@ export default function SchedulesView({
     setDraftRows(next);
   }, [isAdmin, dirty, weekSchedules, operativeStaff]);
 
-  const weekEnd = addDaysToDateKey(weekStart, 6);
+  const mySchedule = useMemo(
+    () => weekSchedules.find((s) => s.uid === activeOperator.id) || null,
+    [weekSchedules, activeOperator.id]
+  );
+
+  const employeeHolidayWeek = Boolean(
+    mySchedule?.incluyeLunesFestivo || mySchedule?.dias?.lunes || mySchedule?.dias?.martes
+  );
+  const effectiveHolidayWeek = isAdmin ? incluyeLunesFestivo : employeeHolidayWeek;
+  const visibleDays = useMemo(() => getScheduleDays(effectiveHolidayWeek), [effectiveHolidayWeek]);
+  const weekEnd = addDaysToDateKey(weekStart, effectiveHolidayWeek ? 6 : 4);
 
   const handleCellChange = (uid, field, value, isDay = true) => {
     setDirty(true);
@@ -99,12 +116,13 @@ export default function SchedulesView({
   };
 
   const handleDownloadTemplate = async (format) => {
+    const templateDays = getScheduleDays(incluyeLunesFestivo);
     const headers = [
       'uid',
       'usuario',
       'rol',
-      ...WEEK_DAYS.map((d) => d.key),
-      'notas'
+      ...templateDays.map((d) => (d.key === 'lunes' ? 'Lunes (Festivo)' : d.label)),
+      'Notas'
     ];
     const rows = operativeStaff.map((member) => {
       const row = draftRows[member.uid];
@@ -112,14 +130,14 @@ export default function SchedulesView({
         member.uid,
         member.nombre,
         member.rol,
-        ...WEEK_DAYS.map((d) => row?.dias?.[d.key] || '18:00 - 23:59'),
+        ...templateDays.map((d) => row?.dias?.[d.key] || '18:00 - 23:59'),
         row?.notas || ''
       ];
     });
     try {
       await downloadSpreadsheet({
-        filename: `Malla_Turnos_${weekStart}`,
-        sheetName: `Semana_${weekStart}`,
+        filename: `Malla_Turnos_${weekStart}_${incluyeLunesFestivo ? 'Mie-Mar_Festivo' : 'Mie-Dom'}`,
+        sheetName: `Malla_${weekStart}`,
         headers,
         rows,
         format
@@ -140,9 +158,15 @@ export default function SchedulesView({
       if (rawRows.length === 0) {
         return showToast('El archivo no tiene filas con horarios', 'warning');
       }
-      const { matched, unmatched } = parseScheduleImportRows(rawRows, operativeStaff);
+      const { matched, unmatched, hasExtendedDays } = parseScheduleImportRows(
+        rawRows,
+        operativeStaff
+      );
       if (matched.length === 0) {
         return showToast('No se pudo asociar ningún usuario de la plantilla', 'warning');
+      }
+      if (hasExtendedDays) {
+        setIncluyeLunesFestivo(true);
       }
       setDraftRows((prev) => {
         const next = { ...prev };
@@ -152,13 +176,16 @@ export default function SchedulesView({
         return next;
       });
       setDirty(true);
+      const holidaySuffix = hasExtendedDays
+        ? ' (semana extendida hasta Martes por lunes festivo)'
+        : '';
       if (unmatched.length > 0) {
         showToast(
-          `Cargados ${matched.length} horarios (${unmatched.length} filas sin coincidencia). Revisa y pulsa Guardar.`,
+          `Cargados ${matched.length} horarios${holidaySuffix} (${unmatched.length} filas sin coincidencia). Revisa y pulsa Guardar.`,
           'warning'
         );
       } else {
-        showToast(`Cargados ${matched.length} horarios. Pulsa "Guardar Malla" para publicar.`);
+        showToast(`Cargados ${matched.length} horarios${holidaySuffix}. Pulsa "Guardar Malla" para publicar.`);
       }
     } catch (err) {
       console.error(err);
@@ -173,15 +200,21 @@ export default function SchedulesView({
       const batch = writeBatch(db);
       for (const row of Object.values(draftRows)) {
         const docId = `${weekStart}_${row.uid}`;
+        const cleanDias = { ...(row.dias || {}) };
+        if (!incluyeLunesFestivo) {
+          cleanDias.lunes = '';
+          cleanDias.martes = '';
+        }
         batch.set(
           getDocRef('schedules', docId),
           {
             weekStart,
             weekEnd,
+            incluyeLunesFestivo: Boolean(incluyeLunesFestivo),
             uid: row.uid,
             nombre: row.nombre,
             rol: row.rol,
-            dias: row.dias,
+            dias: cleanDias,
             notas: row.notas || '',
             updatedAt: nowIso,
             updatedBy: activeOperator.nombre
@@ -200,11 +233,6 @@ export default function SchedulesView({
     }
   };
 
-  const mySchedule = useMemo(
-    () => weekSchedules.find((s) => s.uid === activeOperator.id) || null,
-    [weekSchedules, activeOperator.id]
-  );
-
   return (
     <div className="space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -214,8 +242,11 @@ export default function SchedulesView({
             {isAdmin ? 'Malla de Turnos Semanal' : 'Mi Horario Semanal'}
           </h2>
           <p className="text-sm text-slate-400">
-            Semana del <strong className="text-white">{formatDayLabel(weekStart)}</strong> al{' '}
-            <strong className="text-white">{formatDayLabel(weekEnd)}</strong>
+            Semana operativa del <strong className="text-white">Mié {formatDayLabel(weekStart)}</strong> al{' '}
+            <strong className="text-white">
+              {effectiveHolidayWeek ? 'Mar' : 'Dom'} {formatDayLabel(weekEnd)}
+            </strong>
+            {effectiveHolidayWeek ? ' · Con lunes festivo' : ''}
           </p>
         </div>
 
@@ -249,7 +280,7 @@ export default function SchedulesView({
       </div>
 
       {isAdmin ? (
-        <div className="space-y-4">
+        <div className="space-y-3">
           <div className="flex flex-wrap items-center gap-2 bg-[#0f1229] p-4 rounded-2xl border border-purple-500/20">
             <button
               type="button"
@@ -274,6 +305,18 @@ export default function SchedulesView({
                 className="hidden"
               />
             </label>
+            <label className="inline-flex items-center gap-2 px-3 py-2 rounded-xl bg-[#161a38] border border-purple-500/25 text-xs font-bold text-slate-200 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={incluyeLunesFestivo}
+                onChange={(e) => {
+                  setIncluyeLunesFestivo(e.target.checked);
+                  setDirty(true);
+                }}
+                className="accent-orange-500"
+              />
+              <span>Lunes festivo (extender Mié → Mar)</span>
+            </label>
             <button
               type="button"
               disabled={saving || Object.keys(draftRows).length === 0}
@@ -285,14 +328,22 @@ export default function SchedulesView({
             </button>
           </div>
 
+          <p className="text-xs text-slate-400 px-1">
+            Operación regular: Miércoles a Domingo. Activa{' '}
+            <strong className="text-slate-200">&quot;Lunes festivo&quot;</strong> cuando el lunes sea festivo para extender la plantilla y los horarios hasta el Martes.
+          </p>
+
           <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 overflow-x-auto">
             <table className="w-full text-left text-xs">
               <thead className="bg-[#161a38] text-slate-300 uppercase border-b border-purple-500/20">
                 <tr>
                   <th className="p-3 min-w-[150px]">Colaborador</th>
-                  {WEEK_DAYS.map((d, idx) => (
+                  {visibleDays.map((d, idx) => (
                     <th key={d.key} className="p-3 min-w-[115px]">
-                      <span className="block">{d.short}</span>
+                      <span className="block">
+                        {d.short}
+                        {d.key === 'lunes' ? ' (Festivo)' : ''}
+                      </span>
                       <span className="text-[10px] text-slate-400 font-normal">
                         {formatDayLabel(addDaysToDateKey(weekStart, idx))}
                       </span>
@@ -304,7 +355,7 @@ export default function SchedulesView({
               <tbody className="divide-y divide-purple-500/10">
                 {operativeStaff.length === 0 ? (
                   <tr>
-                    <td colSpan={9} className="p-8 text-center text-slate-500">
+                    <td colSpan={visibleDays.length + 2} className="p-8 text-center text-slate-500">
                       No hay despachadores ni domiciliarios activos.
                     </td>
                   </tr>
@@ -317,7 +368,7 @@ export default function SchedulesView({
                           <p className="font-bold text-white">{member.nombre}</p>
                           <p className="text-[10px] text-orange-300 uppercase">{member.rol}</p>
                         </td>
-                        {WEEK_DAYS.map((d) => (
+                        {visibleDays.map((d) => (
                           <td key={d.key} className="p-2">
                             <input
                               type="text"
@@ -353,7 +404,9 @@ export default function SchedulesView({
                 Tu turno asignado para hoy ({WEEK_DAYS.find((d) => d.key === todayWeekday)?.label})
               </p>
               <p className="text-2xl font-black mt-1">
-                {mySchedule?.dias?.[todayWeekday] || 'Sin turno asignado'}
+                {!employeeHolidayWeek && (todayWeekday === 'lunes' || todayWeekday === 'martes')
+                  ? 'Descanso / Sin operación (lunes no festivo)'
+                  : mySchedule?.dias?.[todayWeekday] || 'Sin turno asignado'}
               </p>
             </div>
           )}
@@ -365,7 +418,7 @@ export default function SchedulesView({
           ) : (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                {WEEK_DAYS.map((d, idx) => {
+                {visibleDays.map((d, idx) => {
                   const isToday = weekStart === currentWeekStart && d.key === todayWeekday;
                   const shiftText = mySchedule.dias?.[d.key] || '';
                   return (
@@ -377,8 +430,15 @@ export default function SchedulesView({
                           : 'bg-[#0f1229] border-purple-500/20'
                       }`}
                     >
-                      <div className="flex items-center justify-between">
-                        <span className="font-bold text-white text-sm">{d.label}</span>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-bold text-white text-sm flex items-center gap-1.5">
+                          {d.label}
+                          {d.key === 'lunes' && (
+                            <span className="text-[10px] px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-300 font-semibold">
+                              Festivo
+                            </span>
+                          )}
+                        </span>
                         <span className="text-xs text-purple-300 font-mono">
                           {formatDayLabel(addDaysToDateKey(weekStart, idx))}
                         </span>

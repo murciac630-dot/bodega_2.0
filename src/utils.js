@@ -43,14 +43,17 @@ export const SHIFT_TYPES = {
 };
 
 export const WEEK_DAYS = [
-  { key: 'lunes', label: 'Lunes', short: 'Lun' },
-  { key: 'martes', label: 'Martes', short: 'Mar' },
-  { key: 'miercoles', label: 'Miércoles', short: 'Mié' },
-  { key: 'jueves', label: 'Jueves', short: 'Jue' },
-  { key: 'viernes', label: 'Viernes', short: 'Vie' },
-  { key: 'sabado', label: 'Sábado', short: 'Sáb' },
-  { key: 'domingo', label: 'Domingo', short: 'Dom' }
+  { key: 'miercoles', label: 'Miércoles', short: 'Mié', extendedOnly: false },
+  { key: 'jueves', label: 'Jueves', short: 'Jue', extendedOnly: false },
+  { key: 'viernes', label: 'Viernes', short: 'Vie', extendedOnly: false },
+  { key: 'sabado', label: 'Sábado', short: 'Sáb', extendedOnly: false },
+  { key: 'domingo', label: 'Domingo', short: 'Dom', extendedOnly: false },
+  { key: 'lunes', label: 'Lunes', short: 'Lun', extendedOnly: true },
+  { key: 'martes', label: 'Martes', short: 'Mar', extendedOnly: true }
 ];
+
+export const getScheduleDays = (incluyeLunesFestivo = false) =>
+  incluyeLunesFestivo ? WEEK_DAYS : WEEK_DAYS.filter((d) => !d.extendedOnly);
 
 const datePartsInBogota = (date) => {
   const parts = BOGOTA_DATE_PARTS_FORMATTER.formatToParts(date);
@@ -354,6 +357,14 @@ export const getMondayOfWeek = (date = new Date()) => {
   return addDaysToDateKey(dateKey, offset);
 };
 
+export const getScheduleWeekStart = (date = new Date()) => {
+  const dateKey = getBogotaDateKey(date);
+  const noonUtc = new Date(`${dateKey}T12:00:00Z`);
+  const utcDay = noonUtc.getUTCDay();
+  const offsetFromWednesday = (utcDay - 3 + 7) % 7;
+  return addDaysToDateKey(dateKey, -offsetFromWednesday);
+};
+
 export const getDefaultShiftType = (date = new Date()) => {
   const hour = Number(BOGOTA_HOUR_FORMATTER.format(date));
   if (Number.isFinite(hour) && hour >= 0 && hour < 6) {
@@ -371,14 +382,16 @@ export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId
   const totalTurnos = unsettledShifts.reduce((sum, s) => sum + (Number(s.valorTurno) || 0), 0);
 
   const courierUnsettledOrders = orders.filter(
-    (o) => o.domiciliarioId === courierId && !o.liquidacionId
+    (o) => o.domiciliarioId === courierId && !o.liquidacionId && o.estado !== 'Anulado'
   );
-  const deliveredOrders = courierUnsettledOrders.filter((o) => o.estado === 'Entregado');
-  const pendingOrders = courierUnsettledOrders.filter(
+  const excludedOrders = courierUnsettledOrders.filter((o) => o.domicilioExcluido === true);
+  const payableOrders = courierUnsettledOrders.filter((o) => o.domicilioExcluido !== true);
+  const deliveredOrders = payableOrders.filter((o) => o.estado === 'Entregado');
+  const pendingOrders = payableOrders.filter(
     (o) => o.estado === 'Pendiente' || o.estado === 'En Ruta'
   );
 
-  const totalDomicilios = deliveredOrders.reduce(
+  const totalDomicilios = payableOrders.reduce(
     (sum, o) => sum + Math.max(0, Number(o.domicilioCosto) || 0),
     0
   );
@@ -393,8 +406,10 @@ export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId
     nocheCount,
     madrugadaCount,
     totalTurnos,
+    payableOrders,
     deliveredOrders,
     pendingOrders,
+    excludedOrders,
     totalDomicilios,
     totalPagar,
     efectivoRecaudadoReferencia
@@ -735,6 +750,16 @@ export const validateBulkImportRows = (
   return { toCreate, toUpdate, errors };
 };
 
+const DAY_HEADER_ALIASES = {
+  miercoles: ['miercoles', 'mie'],
+  jueves: ['jueves', 'jue'],
+  viernes: ['viernes', 'vie'],
+  sabado: ['sabado', 'sab'],
+  domingo: ['domingo', 'dom'],
+  lunes: ['lunes', 'lunesfestivo', 'lun', 'lunfestivo'],
+  martes: ['martes', 'mar']
+};
+
 export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
   const activeStaff = staffList.filter(
     (member) =>
@@ -772,7 +797,9 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
 
     const dias = {};
     for (const day of WEEK_DAYS) {
-      dias[day.key] = String(row[day.key] ?? '').trim();
+      dias[day.key] = String(
+        pickField(row, DAY_HEADER_ALIASES[day.key] || [day.key])
+      ).trim();
     }
     const notas = String(pickField(row, ['notas', 'nota', 'observaciones'])).trim();
 
@@ -785,5 +812,9 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
     });
   });
 
-  return { matched, unmatched };
+  const hasExtendedDays = matched.some(
+    (entry) => Boolean(entry.dias.lunes) || Boolean(entry.dias.martes)
+  );
+
+  return { matched, unmatched, hasExtendedDays };
 };
