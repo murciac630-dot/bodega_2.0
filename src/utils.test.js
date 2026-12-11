@@ -1,21 +1,57 @@
 import { describe, expect, it } from 'vitest';
-import { calcularRepartoFinanciero, formatCOP, formatDateTime, isWithinPeriod } from './utils';
+import {
+  buildCsvContent,
+  calcularRepartoFinanciero,
+  calculatePosTotals,
+  compareByDateDesc,
+  computeFinancialKpis,
+  formatCOP,
+  formatDateTime,
+  formatFirestoreError,
+  isWithinPeriod,
+  nextConsecutivo
+} from './utils';
 
 describe('calcularRepartoFinanciero', () => {
   it('separa reposición, operación y utilidad y conserva el total', () => {
     const result = calcularRepartoFinanciero(216000, 144000, 60);
-    expect(result).toEqual({ costoReposicion: 144000, margenBruto: 72000, montoOperativo: 43200, montoUtilidad: 28800 });
+    expect(result).toEqual({
+      costoReposicion: 144000,
+      margenBruto: 72000,
+      montoOperativo: 43200,
+      montoUtilidad: 28800
+    });
     expect(result.costoReposicion + result.montoOperativo + result.montoUtilidad).toBe(216000);
   });
   it('limita la reposición al ingreso recaudado', () => {
-    expect(calcularRepartoFinanciero(100, 500, 60)).toEqual({ costoReposicion: 100, margenBruto: 0, montoOperativo: 0, montoUtilidad: 0 });
+    expect(calcularRepartoFinanciero(100, 500, 60)).toEqual({
+      costoReposicion: 100,
+      margenBruto: 0,
+      montoOperativo: 0,
+      montoUtilidad: 0
+    });
   });
   it('recorta valores negativos y porcentajes fuera de rango', () => {
-    expect(calcularRepartoFinanciero(-10, -5, 130)).toEqual({ costoReposicion: 0, margenBruto: 0, montoOperativo: 0, montoUtilidad: 0 });
-    expect(calcularRepartoFinanciero(100, 20, 150)).toEqual({ costoReposicion: 20, margenBruto: 80, montoOperativo: 80, montoUtilidad: 0 });
+    expect(calcularRepartoFinanciero(-10, -5, 130)).toEqual({
+      costoReposicion: 0,
+      margenBruto: 0,
+      montoOperativo: 0,
+      montoUtilidad: 0
+    });
+    expect(calcularRepartoFinanciero(100, 20, 150)).toEqual({
+      costoReposicion: 20,
+      margenBruto: 80,
+      montoOperativo: 80,
+      montoUtilidad: 0
+    });
   });
   it('tolera entradas no numéricas', () => {
-    expect(calcularRepartoFinanciero('x', undefined, NaN)).toEqual({ costoReposicion: 0, margenBruto: 0, montoOperativo: 0, montoUtilidad: 0 });
+    expect(calcularRepartoFinanciero('x', undefined, NaN)).toEqual({
+      costoReposicion: 0,
+      margenBruto: 0,
+      montoOperativo: 0,
+      montoUtilidad: 0
+    });
   });
 });
 
@@ -52,13 +88,22 @@ describe('formatters', () => {
 describe('casos límite y regresiones de fecha / reparto', () => {
   it('mantiene el reparto cuando el margen es cero y acepta porcentajes extremos', () => {
     expect(calcularRepartoFinanciero(0, 0, 0)).toEqual({
-      costoReposicion: 0, margenBruto: 0, montoOperativo: 0, montoUtilidad: 0
+      costoReposicion: 0,
+      margenBruto: 0,
+      montoOperativo: 0,
+      montoUtilidad: 0
     });
     expect(calcularRepartoFinanciero(1000, 200, 0)).toEqual({
-      costoReposicion: 200, margenBruto: 800, montoOperativo: 0, montoUtilidad: 800
+      costoReposicion: 200,
+      margenBruto: 800,
+      montoOperativo: 0,
+      montoUtilidad: 800
     });
     expect(calcularRepartoFinanciero(1000, 200, 100)).toEqual({
-      costoReposicion: 200, margenBruto: 800, montoOperativo: 800, montoUtilidad: 0
+      costoReposicion: 200,
+      margenBruto: 800,
+      montoOperativo: 800,
+      montoUtilidad: 0
     });
   });
 
@@ -84,5 +129,145 @@ describe('casos límite y regresiones de fecha / reparto', () => {
     const now = new Date('2027-01-01T00:15:00-05:00');
     expect(isWithinPeriod('2027-01-31T23:59:59-05:00', 'MONTH', now)).toBe(true);
     expect(isWithinPeriod('2026-12-31T23:59:59-05:00', 'MONTH', now)).toBe(false);
+  });
+});
+
+describe('calculatePosTotals', () => {
+  const sampleCart = [
+    { precioUnitario: 10000, costoUnitario: 6000, cantidad: 2 },
+    { precioUnitario: 5000, costoUnitario: 3000, cantidad: 1 }
+  ];
+
+  it('calcula tarifa especial, descuento único y costo de domicilio correctamente', () => {
+    const res = calculatePosTotals({
+      cart: sampleCart,
+      client: { tarifaTipo: 'Especial', descuentoFijo: 10 },
+      descuentoUnicoTipo: 'MONTO',
+      descuentoUnicoValor: 2500,
+      domicilioCosto: 3000,
+      medioPago: 'Mixto',
+      abonoInicial: 10000
+    });
+    expect(res).toEqual({
+      subtotal: 25000,
+      costoTotalMercancia: 15000,
+      descuentoTarifa: 2500,
+      baseTrasTarifa: 22500,
+      descuentoUnico: 2500,
+      domicilioCosto: 3000,
+      totalFinal: 23000,
+      montoPagadoHoy: 10000,
+      saldoCredito: 13000
+    });
+  });
+
+  it('recorta valores negativos de domicilio, descuento y abono inicial', () => {
+    const res = calculatePosTotals({
+      cart: sampleCart,
+      descuentoUnicoTipo: 'PCT',
+      descuentoUnicoValor: -50,
+      domicilioCosto: -4000,
+      medioPago: 'Mixto',
+      abonoInicial: -1000
+    });
+    expect(res.descuentoUnico).toBe(0);
+    expect(res.domicilioCosto).toBe(0);
+    expect(res.totalFinal).toBe(25000);
+    expect(res.montoPagadoHoy).toBe(0);
+    expect(res.saldoCredito).toBe(25000);
+  });
+
+  it('asigna pago cero en crédito y total en contado', () => {
+    const credito = calculatePosTotals({ cart: sampleCart, medioPago: 'Crédito', abonoInicial: 99999 });
+    expect(credito.montoPagadoHoy).toBe(0);
+    expect(credito.saldoCredito).toBe(25000);
+
+    const efectivo = calculatePosTotals({ cart: sampleCart, medioPago: 'Efectivo' });
+    expect(efectivo.montoPagadoHoy).toBe(25000);
+    expect(efectivo.saldoCredito).toBe(0);
+  });
+});
+
+describe('computeFinancialKpis', () => {
+  it('agrega ingresos, gastos, compras, anulaciones y saldos CxC/CxP', () => {
+    const movements = [
+      {
+        tipo: 'VENTA',
+        monto: 100000,
+        costoReposicion: 60000,
+        montoOperativo: 24000,
+        montoUtilidad: 16000,
+        medioPago: 'Efectivo'
+      },
+      {
+        tipo: 'ABONO_CLIENTE',
+        monto: 50000,
+        costoReposicion: 35000,
+        montoOperativo: 9000,
+        montoUtilidad: 6000,
+        medioPago: 'Transferencia'
+      },
+      { tipo: 'GASTO_OPERATIVO', monto: 10000 },
+      { tipo: 'COMPRA_PROVEEDOR', monto: 20000 },
+      {
+        tipo: 'ANULACION',
+        monto: 20000,
+        costoReposicion: 12000,
+        montoOperativo: 4800,
+        montoUtilidad: 3200,
+        medioPago: 'Efectivo'
+      }
+    ];
+    const clients = [{ saldoCxC: 30000 }, { saldoCxC: 15000 }];
+    const suppliers = [{ saldoCxP: 45000 }];
+
+    expect(computeFinancialKpis(movements, clients, suppliers)).toEqual({
+      ingresosRecaudados: 130000,
+      fondoReposicion: 63000,
+      bolsaOperativa: 18200,
+      bolsaUtilidades: 18800,
+      gastosOperativos: 10000,
+      recaudoEfectivo: 80000,
+      recaudoTransferencia: 50000,
+      totalCxC: 45000,
+      totalCxP: 45000
+    });
+  });
+});
+
+describe('buildCsvContent, compareByDateDesc, nextConsecutivo y formatFirestoreError', () => {
+  it('genera CSV seguro con BOM, comillas escapadas y protección contra fórmulas', () => {
+    const csv = buildCsvContent(['Nombre', 'Detalle', 'Monto'], [
+      ['=CMD()', 'Nota "especial"', 15000],
+      ['+SUM(A1)', 'Cliente normal', -500]
+    ]);
+    expect(csv.startsWith('\uFEFF')).toBe(true);
+    expect(csv).toContain('"\'=CMD()"');
+    expect(csv).toContain('"Nota ""especial"""');
+    expect(csv).toContain('"\'+SUM(A1)"');
+    expect(csv).toContain('"-500"');
+  });
+
+  it('ordena fechas de más reciente a más antigua tolerando fechas faltantes', () => {
+    const items = [
+      { id: 'old', fecha: '2026-01-01T10:00:00Z' },
+      { id: 'missing' },
+      { id: 'new', fecha: '2026-12-10T10:00:00Z' }
+    ];
+    expect(items.sort(compareByDateDesc).map((i) => i.id)).toEqual(['new', 'old', 'missing']);
+  });
+
+  it('genera consecutivos únicos con el prefijo esperado', () => {
+    const a = nextConsecutivo('des');
+    const b = nextConsecutivo('des');
+    expect(a).toMatch(/^DES-\d{14}-[A-Z0-9]{12}$/);
+    expect(a).not.toBe(b);
+  });
+
+  it('traduce códigos comunes de Firebase Auth y Firestore', () => {
+    expect(formatFirestoreError({ code: 'auth/invalid-credential' })).toContain('Correo o contraseña');
+    expect(formatFirestoreError({ code: 'permission-denied' })).toContain('permisos');
+    expect(formatFirestoreError({ message: 'Error personalizado' })).toBe('Error personalizado');
+    expect(formatFirestoreError(null, 'Fallo genérico')).toBe('Fallo genérico');
   });
 });

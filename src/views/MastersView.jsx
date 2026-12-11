@@ -1,0 +1,785 @@
+import React, { useMemo, useState } from 'react';
+import { Delete, Edit3, Plus, Search, UserCheck, UserX } from 'lucide-react';
+import { addDoc, doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
+import { ConfirmModal, Modal } from '../components/ui';
+import { db, getColRef, getDocRef } from '../firebase';
+import { formatCOP, formatFirestoreError, nextConsecutivo } from '../utils';
+
+export default function MastersView({
+  products,
+  clients,
+  suppliers,
+  orders,
+  movements,
+  isAdmin,
+  activeOperator,
+  showToast
+}) {
+  const [tab, setTab] = useState('products');
+  const [searchTerm, setSearchTerm] = useState('');
+  const [modalOpen, setModalOpen] = useState(false);
+  const [form, setForm] = useState({});
+  const [saving, setSaving] = useState(false);
+  const [busyId, setBusyId] = useState(null);
+  const [confirmDeleteRecord, setConfirmDeleteRecord] = useState(null);
+
+  const queryText = searchTerm.trim().toLowerCase();
+
+  const filteredProducts = useMemo(
+    () =>
+      products.filter(
+        (p) =>
+          !queryText ||
+          (p.nombre || '').toLowerCase().includes(queryText) ||
+          (p.sku || '').toLowerCase().includes(queryText)
+      ),
+    [products, queryText]
+  );
+
+  const filteredClients = useMemo(
+    () =>
+      clients.filter(
+        (c) =>
+          !queryText ||
+          (c.nombre || '').toLowerCase().includes(queryText) ||
+          (c.telefono || '').toLowerCase().includes(queryText) ||
+          (c.direccion || '').toLowerCase().includes(queryText)
+      ),
+    [clients, queryText]
+  );
+
+  const filteredSuppliers = useMemo(
+    () =>
+      suppliers.filter(
+        (s) =>
+          !queryText ||
+          (s.nombre || '').toLowerCase().includes(queryText) ||
+          (s.contacto || '').toLowerCase().includes(queryText) ||
+          (s.telefono || '').toLowerCase().includes(queryText)
+      ),
+    [suppliers, queryText]
+  );
+
+  const openNew = () => {
+    if (tab === 'products') {
+      setForm({ sku: '', nombre: '', costo: 0, precio: 0, stock: 0, minStock: 5, activo: true });
+    } else if (tab === 'clients') {
+      setForm({
+        nombre: '',
+        telefono: '',
+        direccion: '',
+        tarifaTipo: 'Estándar',
+        descuentoFijo: 0,
+        limiteCredito: 500000,
+        saldoCxC: 0
+      });
+    } else if (tab === 'suppliers') {
+      setForm({ nombre: '', contacto: '', telefono: '', saldoCxP: 0 });
+    }
+    setModalOpen(true);
+  };
+
+  const requestDelete = (record) => {
+    if (!isAdmin) return showToast('Solo el administrador puede eliminar registros', 'warning');
+
+    if (tab === 'products') {
+      if (Number(record.stock || 0) !== 0) {
+        return showToast(
+          'Ajusta primero el stock a cero; no se elimina un producto con existencias',
+          'warning'
+        );
+      }
+      if (orders.some((order) => (order.items || []).some((item) => item.productId === record.id))) {
+        return showToast(
+          'No se puede eliminar: el producto está referenciado por pedidos. Archívalo para proteger el historial.',
+          'warning'
+        );
+      }
+      if (
+        movements.some(
+          (movement) =>
+            movement.referenciaId === record.id &&
+            ['INVENTARIO_ALTA', 'AJUSTE_INVENTARIO', 'COMPRA_PROVEEDOR', 'COMPRA_CREDITO'].includes(
+              movement.tipo
+            )
+        )
+      ) {
+        return showToast(
+          'No se puede eliminar: el producto tiene movimientos históricos. Archívalo para conservar la trazabilidad.',
+          'warning'
+        );
+      }
+    }
+
+    if (tab === 'clients') {
+      if (Number(record.saldoCxC || 0) > 0) {
+        return showToast('No se puede eliminar un cliente con cartera pendiente', 'warning');
+      }
+      if (orders.some((order) => order.clienteId === record.id)) {
+        return showToast(
+          'No se puede eliminar: el cliente tiene historial de pedidos. Conserva el registro para proteger la trazabilidad.',
+          'warning'
+        );
+      }
+      if (
+        movements.some(
+          (movement) =>
+            (movement.referenciaId === record.id && movement.tipo === 'ABONO_CLIENTE') ||
+            movement.clienteId === record.id
+        )
+      ) {
+        return showToast(
+          'No se puede eliminar: el cliente tiene movimientos históricos de cartera o cruces.',
+          'warning'
+        );
+      }
+    }
+
+    if (tab === 'suppliers') {
+      if (Number(record.saldoCxP || 0) > 0) {
+        return showToast('No se puede eliminar un proveedor con deuda pendiente', 'warning');
+      }
+      if (
+        movements.some(
+          (movement) =>
+            movement.proveedorId === record.id || movement.referenciaProveedorId === record.id
+        )
+      ) {
+        return showToast(
+          'No se puede eliminar: el proveedor tiene movimientos históricos. Conserva el registro para proteger la trazabilidad.',
+          'warning'
+        );
+      }
+    }
+
+    setConfirmDeleteRecord(record);
+  };
+
+  const confirmDelete = async () => {
+    const record = confirmDeleteRecord;
+    if (!record) return;
+    setSaving(true);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(getDocRef(tab, record.id));
+      const auditRef = doc(getColRef('movements'));
+      batch.set(auditRef, {
+        consecutivo: nextConsecutivo('MOV'),
+        tipo: 'ELIMINACION_MAESTRO',
+        descripcion: `Eliminación de ${tab}: ${record.nombre}`,
+        referenciaId: record.id,
+        monto: 0,
+        costoReposicion: 0,
+        montoOperativo: 0,
+        montoUtilidad: 0,
+        medioPago: 'Sistema',
+        usuario: activeOperator?.nombre || 'Administrador',
+        rol: 'Administrador',
+        fecha: new Date().toISOString()
+      });
+      await batch.commit();
+      setConfirmDeleteRecord(null);
+      showToast('Registro eliminado y acción auditada', 'warning');
+    } catch (err) {
+      console.error(err);
+      showToast(
+        formatFirestoreError(err, 'Error eliminando registro. Verifica permisos de Firestore.'),
+        'error'
+      );
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleProductActive = async (product) => {
+    if (!isAdmin) {
+      return showToast('Solo el administrador puede cambiar el estado de productos', 'warning');
+    }
+    const nextActive = product.activo === false;
+    setBusyId(product.id);
+    try {
+      const batch = writeBatch(db);
+      batch.update(getDocRef('products', product.id), { activo: nextActive });
+      const auditRef = doc(getColRef('movements'));
+      batch.set(auditRef, {
+        consecutivo: nextConsecutivo('MOV'),
+        tipo: nextActive ? 'PRODUCTO_REACTIVADO' : 'PRODUCTO_ARCHIVADO',
+        descripcion: `${nextActive ? 'Reactivación' : 'Archivado'} de producto: ${product.nombre}`,
+        referenciaId: product.id,
+        monto: 0,
+        costoReposicion: 0,
+        montoOperativo: 0,
+        montoUtilidad: 0,
+        medioPago: 'Sistema',
+        usuario: activeOperator?.nombre || '',
+        rol: 'Administrador',
+        fecha: new Date().toISOString()
+      });
+      await batch.commit();
+      showToast(nextActive ? 'Producto reactivado' : 'Producto archivado');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible cambiar el estado del producto'), 'error');
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleSave = async (event) => {
+    event.preventDefault();
+    if (!form.nombre?.trim()) return showToast('El nombre es obligatorio', 'warning');
+
+    const payload = { ...form, nombre: form.nombre.trim() };
+    if (tab === 'products') {
+      payload.sku = (payload.sku || '').trim();
+      payload.costo = Number(payload.costo);
+      payload.precio = Number(payload.precio);
+      payload.stock = Number(payload.stock);
+      payload.minStock = Number(payload.minStock);
+      payload.activo = payload.activo !== false;
+      if (
+        ![payload.costo, payload.precio, payload.stock, payload.minStock].every(Number.isFinite) ||
+        payload.costo < 0 ||
+        payload.precio < 0 ||
+        payload.stock < 0 ||
+        payload.minStock < 0
+      ) {
+        return showToast('Costo, precio y existencias deben ser valores válidos no negativos', 'warning');
+      }
+      if (!Number.isInteger(payload.stock) || !Number.isInteger(payload.minStock)) {
+        return showToast('Las existencias deben ser números enteros', 'warning');
+      }
+    }
+
+    if (tab === 'clients') {
+      payload.tarifaTipo = payload.tarifaTipo === 'Especial' ? 'Especial' : 'Estándar';
+      payload.descuentoFijo =
+        payload.tarifaTipo === 'Especial' ? Number(payload.descuentoFijo) || 0 : 0;
+      payload.limiteCredito = Number(payload.limiteCredito) || 0;
+      if (payload.descuentoFijo < 0 || payload.descuentoFijo > 100 || payload.limiteCredito < 0) {
+        return showToast('Descuento o cupo de crédito inválido', 'warning');
+      }
+      if (!form.id) payload.saldoCxC = 0;
+      else delete payload.saldoCxC;
+    }
+
+    if (tab === 'suppliers') {
+      if (!form.id) payload.saldoCxP = 0;
+      else delete payload.saldoCxP;
+    }
+
+    setSaving(true);
+    try {
+      if (form.id) {
+        const { id, ...rest } = payload;
+        if (tab === 'products') {
+          const productRef = getDocRef('products', id);
+          const auditRef = doc(getColRef('movements'));
+          await runTransaction(db, async (tx) => {
+            const currentSnap = await tx.get(productRef);
+            if (!currentSnap.exists()) throw new Error('El producto ya no existe');
+            const currentStock = Number(currentSnap.data().stock) || 0;
+            tx.update(productRef, rest);
+            if (payload.stock !== currentStock) {
+              tx.set(auditRef, {
+                consecutivo: nextConsecutivo('MOV'),
+                tipo: 'AJUSTE_INVENTARIO',
+                descripcion: `Ajuste manual de inventario: ${payload.nombre}`,
+                referenciaId: id,
+                productoId: id,
+                stockAnterior: currentStock,
+                stockNuevo: payload.stock,
+                diferencia: payload.stock - currentStock,
+                monto: 0,
+                costoReposicion: 0,
+                montoOperativo: 0,
+                montoUtilidad: 0,
+                medioPago: 'Sistema',
+                usuario: activeOperator?.nombre || '',
+                rol: activeOperator?.rol || '',
+                fecha: new Date().toISOString()
+              });
+            }
+          });
+        } else {
+          await updateDoc(getDocRef(tab, id), rest);
+        }
+      } else if (tab === 'products') {
+        delete payload.id;
+        const batch = writeBatch(db);
+        const productRef = doc(getColRef('products'));
+        batch.set(productRef, payload);
+        if (payload.stock > 0) {
+          const auditRef = doc(getColRef('movements'));
+          batch.set(auditRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'INVENTARIO_ALTA',
+            descripcion: `Inventario inicial: ${payload.nombre}`,
+            referenciaId: productRef.id,
+            stockAnterior: 0,
+            stockNuevo: payload.stock,
+            diferencia: payload.stock,
+            monto: 0,
+            costoReposicion: 0,
+            montoOperativo: 0,
+            montoUtilidad: 0,
+            medioPago: 'Sistema',
+            usuario: activeOperator?.nombre || '',
+            rol: activeOperator?.rol || '',
+            fecha: new Date().toISOString()
+          });
+        }
+        await batch.commit();
+      } else {
+        delete payload.id;
+        await addDoc(getColRef(tab), payload);
+      }
+
+      setModalOpen(false);
+      showToast('Registro guardado');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'Error guardando registro'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex bg-[#0f1229] p-1 rounded-xl border border-purple-500/25 text-xs font-bold w-fit">
+          <button
+            type="button"
+            onClick={() => setTab('products')}
+            className={`px-3 py-2 rounded-lg ${
+              tab === 'products' ? 'bg-purple-600 text-white' : 'text-slate-400'
+            }`}
+          >
+            Inventario ({products.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setTab('clients')}
+            className={`px-3 py-2 rounded-lg ${
+              tab === 'clients' ? 'bg-purple-600 text-white' : 'text-slate-400'
+            }`}
+          >
+            Clientes ({clients.length})
+          </button>
+          {isAdmin && (
+            <button
+              type="button"
+              onClick={() => setTab('suppliers')}
+              className={`px-3 py-2 rounded-lg ${
+                tab === 'suppliers' ? 'bg-purple-600 text-white' : 'text-slate-400'
+              }`}
+            >
+              Proveedores ({suppliers.length})
+            </button>
+          )}
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+              placeholder="Buscar en la lista..."
+              className="pl-9 pr-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500"
+            />
+          </div>
+          {(isAdmin || tab === 'clients') && (
+            <button
+              type="button"
+              onClick={openNew}
+              className="flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-orange-500 text-white text-xs font-bold rounded-xl shadow-sm"
+            >
+              <Plus className="w-4 h-4" /> Nuevo Registro
+            </button>
+          )}
+        </div>
+      </div>
+
+      <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 overflow-x-auto">
+        <table className="w-full text-left text-sm">
+          <thead className="bg-[#161a38] text-slate-400 text-xs uppercase border-b border-purple-500/20">
+            {tab === 'products' && (
+              <tr>
+                <th className="p-3.5">Producto</th>
+                {isAdmin && <th className="p-3.5">Costo Compra</th>}
+                <th className="p-3.5">Precio Venta</th>
+                <th className="p-3.5">Stock</th>
+                {isAdmin && <th className="p-3.5"></th>}
+              </tr>
+            )}
+            {tab === 'clients' && (
+              <tr>
+                <th className="p-3.5">Cliente</th>
+                <th className="p-3.5">Tarifa</th>
+                <th className="p-3.5">CxC Actual</th>
+                <th className="p-3.5"></th>
+              </tr>
+            )}
+            {tab === 'suppliers' && isAdmin && (
+              <tr>
+                <th className="p-3.5">Proveedor</th>
+                <th className="p-3.5">Contacto</th>
+                <th className="p-3.5">CxP Actual</th>
+                <th className="p-3.5"></th>
+              </tr>
+            )}
+          </thead>
+          <tbody className="divide-y divide-purple-500/10">
+            {tab === 'products' &&
+              (filteredProducts.length === 0 ? (
+                <tr>
+                  <td colSpan={isAdmin ? 5 : 3} className="p-8 text-center text-slate-500 text-sm">
+                    No hay productos registrados.
+                  </td>
+                </tr>
+              ) : (
+                filteredProducts.map((p) => (
+                  <tr key={p.id} className="hover:bg-[#161a38]/60">
+                    <td className="p-3.5">
+                      <p className="font-bold text-white">{p.nombre}</p>
+                      <p className="text-xs text-purple-300 font-mono">{p.sku}</p>
+                      {p.activo === false && (
+                        <span className="inline-block mt-1 text-[10px] rounded bg-slate-700 px-2 py-0.5 text-slate-300">
+                          Archivado
+                        </span>
+                      )}
+                    </td>
+                    {isAdmin && <td className="p-3.5 text-slate-300">{formatCOP(p.costo)}</td>}
+                    <td className="p-3.5 font-bold text-orange-400">{formatCOP(p.precio)}</td>
+                    <td className="p-3.5">
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                          p.stock <= (p.minStock || 5)
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {p.stock}
+                      </span>
+                    </td>
+                    {isAdmin && (
+                      <td className="p-3.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForm(p);
+                            setModalOpen(true);
+                          }}
+                          className="p-1.5 text-slate-400 hover:text-orange-400"
+                          title="Editar producto / inventario"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === p.id}
+                          onClick={() => handleToggleProductActive(p)}
+                          className="p-1.5 text-amber-300 hover:text-amber-200 disabled:opacity-40"
+                          title={p.activo === false ? 'Reactivar producto' : 'Archivar producto'}
+                        >
+                          {p.activo === false ? (
+                            <UserCheck className="w-4 h-4" />
+                          ) : (
+                            <UserX className="w-4 h-4" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => requestDelete(p)}
+                          className="p-1.5 text-rose-400 hover:text-rose-300"
+                          title="Eliminar producto"
+                        >
+                          <Delete className="w-4 h-4" />
+                        </button>
+                      </td>
+                    )}
+                  </tr>
+                ))
+              ))}
+
+            {tab === 'clients' &&
+              (filteredClients.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="p-8 text-center text-slate-500 text-sm">
+                    No hay clientes registrados.
+                  </td>
+                </tr>
+              ) : (
+                filteredClients.map((c) => (
+                  <tr key={c.id} className="hover:bg-[#161a38]/60">
+                    <td className="p-3.5">
+                      <p className="font-bold text-white">{c.nombre}</p>
+                      <p className="text-xs text-slate-400">
+                        {c.telefono} {c.direccion ? `· ${c.direccion}` : ''}
+                      </p>
+                    </td>
+                    <td className="p-3.5">
+                      {c.tarifaTipo === 'Especial' ? (
+                        <span className="bg-emerald-500/20 text-emerald-300 text-xs font-bold px-2.5 py-0.5 rounded-full">
+                          Especial (-{c.descuentoFijo}%)
+                        </span>
+                      ) : (
+                        <span className="text-xs text-slate-400">Estándar</span>
+                      )}
+                    </td>
+                    <td className="p-3.5 font-bold text-purple-300">{formatCOP(c.saldoCxC)}</td>
+                    <td className="p-3.5 text-right whitespace-nowrap">
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setForm(c);
+                            setModalOpen(true);
+                          }}
+                          className="p-1.5 text-slate-400 hover:text-orange-400"
+                          title="Editar cliente"
+                        >
+                          <Edit3 className="w-4 h-4" />
+                        </button>
+                      )}
+                      {isAdmin && (
+                        <button
+                          type="button"
+                          onClick={() => requestDelete(c)}
+                          className="p-1.5 text-rose-400 hover:text-rose-300"
+                          title="Eliminar cliente"
+                        >
+                          <Delete className="w-4 h-4" />
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))
+              ))}
+
+            {tab === 'suppliers' &&
+              isAdmin &&
+              (filteredSuppliers.length === 0 ? (
+                <tr>
+                  <td colSpan={4} className="p-8 text-center text-slate-500 text-sm">
+                    No hay proveedores registrados.
+                  </td>
+                </tr>
+              ) : (
+                filteredSuppliers.map((s) => (
+                  <tr key={s.id} className="hover:bg-[#161a38]/60">
+                    <td className="p-3.5 font-bold text-white">{s.nombre}</td>
+                    <td className="p-3.5 text-xs text-slate-400">
+                      {s.contacto} · {s.telefono}
+                    </td>
+                    <td className="p-3.5 font-bold text-rose-400">{formatCOP(s.saldoCxP)}</td>
+                    <td className="p-3.5 text-right whitespace-nowrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setForm(s);
+                          setModalOpen(true);
+                        }}
+                        className="p-1.5 text-slate-400 hover:text-orange-400"
+                        title="Editar proveedor"
+                      >
+                        <Edit3 className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => requestDelete(s)}
+                        className="p-1.5 text-rose-400 hover:text-rose-300"
+                        title="Eliminar proveedor"
+                      >
+                        <Delete className="w-4 h-4" />
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              ))}
+          </tbody>
+        </table>
+      </div>
+
+      <Modal
+        isOpen={modalOpen}
+        onClose={() => !saving && setModalOpen(false)}
+        title={form.id ? 'Editar Registro' : 'Nuevo Registro'}
+      >
+        <form onSubmit={handleSave} className="space-y-3">
+          {tab === 'products' && isAdmin && (
+            <>
+              <input
+                placeholder="SKU (ej: FER-006)"
+                value={form.sku ?? ''}
+                onChange={(e) => setForm({ ...form, sku: e.target.value })}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <input
+                placeholder="Nombre del producto"
+                value={form.nombre ?? ''}
+                onChange={(e) => setForm({ ...form, nombre: e.target.value })}
+                required
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Costo unitario ($)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="Costo"
+                    value={form.costo ?? ''}
+                    onChange={(e) => setForm({ ...form, costo: e.target.value })}
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Precio venta ($)</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="Precio"
+                    value={form.precio ?? ''}
+                    onChange={(e) => setForm({ ...form, precio: e.target.value })}
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Stock actual</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="Stock"
+                    value={form.stock ?? ''}
+                    onChange={(e) => setForm({ ...form, stock: e.target.value })}
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] text-slate-400 block mb-1">Stock mínimo</label>
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="Mínimo"
+                    value={form.minStock ?? ''}
+                    onChange={(e) => setForm({ ...form, minStock: e.target.value })}
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                  />
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === 'clients' && (
+            <>
+              <input
+                placeholder="Nombre del cliente / negocio"
+                value={form.nombre ?? ''}
+                onChange={(e) => setForm({ ...form, nombre: e.target.value })}
+                required
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <input
+                placeholder="Teléfono"
+                value={form.telefono ?? ''}
+                onChange={(e) => setForm({ ...form, telefono: e.target.value })}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <input
+                placeholder="Dirección de entrega"
+                value={form.direccion ?? ''}
+                onChange={(e) => setForm({ ...form, direccion: e.target.value })}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <div className="grid grid-cols-2 gap-3">
+                <select
+                  value={form.tarifaTipo || 'Estándar'}
+                  onChange={(e) => setForm({ ...form, tarifaTipo: e.target.value })}
+                  className="p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                >
+                  <option value="Estándar">Tarifa Estándar</option>
+                  <option value="Especial">Tarifa Especial</option>
+                </select>
+                {form.tarifaTipo === 'Especial' && (
+                  <input
+                    type="number"
+                    min="0"
+                    max="100"
+                    step="1"
+                    placeholder="% Descuento fijo"
+                    value={form.descuentoFijo ?? ''}
+                    onChange={(e) => setForm({ ...form, descuentoFijo: e.target.value })}
+                    className="p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                  />
+                )}
+              </div>
+              <div>
+                <label className="text-[11px] text-slate-400 block mb-1">Límite de crédito ($)</label>
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  placeholder="Límite de crédito"
+                  value={form.limiteCredito ?? ''}
+                  onChange={(e) => setForm({ ...form, limiteCredito: e.target.value })}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                />
+              </div>
+            </>
+          )}
+
+          {tab === 'suppliers' && isAdmin && (
+            <>
+              <input
+                placeholder="Nombre del proveedor"
+                value={form.nombre ?? ''}
+                onChange={(e) => setForm({ ...form, nombre: e.target.value })}
+                required
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <input
+                placeholder="Persona de contacto"
+                value={form.contacto ?? ''}
+                onChange={(e) => setForm({ ...form, contacto: e.target.value })}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+              <input
+                placeholder="Teléfono"
+                value={form.telefono ?? ''}
+                onChange={(e) => setForm({ ...form, telefono: e.target.value })}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+            </>
+          )}
+
+          <button
+            type="submit"
+            disabled={saving}
+            className="w-full py-3 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold rounded-xl"
+          >
+            {saving ? 'Guardando...' : 'Guardar'}
+          </button>
+        </form>
+      </Modal>
+
+      <ConfirmModal
+        isOpen={!!confirmDeleteRecord}
+        onClose={() => setConfirmDeleteRecord(null)}
+        onConfirm={confirmDelete}
+        title="Eliminar registro"
+        message={`¿Eliminar definitivamente "${confirmDeleteRecord?.nombre || ''}"? Esta acción quedará registrada en el libro de auditoría.`}
+        confirmLabel="Sí, eliminar"
+        busy={saving}
+      />
+    </div>
+  );
+}

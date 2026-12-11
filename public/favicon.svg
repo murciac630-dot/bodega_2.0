@@ -1,0 +1,31 @@
+<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="fercoFavGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1e1b4b" />
+      <stop offset="45%" stop-color="#7c3aed" />
+      <stop offset="100%" stop-color="#f97316" />
+    </linearGradient>
+  </defs>
+  <path
+    d="M50 6 C72 6 88 14 90 28 C92 56 76 80 50 94 C24 80 8 56 10 28 C12 14 28 6 50 6 Z"
+    fill="url(#fercoFavGrad)"
+    stroke="#a855f7"
+    stroke-width="2.5"
+  />
+  <circle cx="26" cy="30" r="1.5" fill="#fff" opacity="0.85" />
+  <circle cx="76" cy="26" r="1.2" fill="#fbbf24" opacity="0.9" />
+  <circle cx="22" cy="54" r="1" fill="#e9d5ff" opacity="0.7" />
+  <path
+    d="M41 22 H59 V27 H56 V40 C65 44 70 53 68 63 C66 72 58 78 50 78 C42 78 34 72 32 63 C30 53 35 44 44 40 V27 H41 Z"
+    fill="none"
+    stroke="#ffffff"
+    stroke-width="4"
+    stroke-linejoin="round"
+  />
+  <path
+    d="M38 59 C43 55 53 63 62 58 C61 67 56 72 50 72 C44 72 39 67 38 59 Z"
+    fill="#ffffff"
+  />
+  <circle cx="48" cy="48" r="2.2" fill="#ffffff" />
+  <circle cx="54" cy="43" r="1.5" fill="#ffffff" />
+</svg>

@@ -1,14 +1,15 @@
 {
-  "name": "ferco-farma-wms",
+  "name": "bodega-2-0",
   "private": true,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite --host 0.0.0.0",
     "build": "vite build",
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "check:firebase": "node scripts/check-firebase-env.mjs"
   },
   "dependencies": {
     "firebase": "^10.14.1",

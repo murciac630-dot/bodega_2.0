@@ -1,8 +1,20 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const envFile = new URL('../.env.production', import.meta.url);
+const rootDir = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const firebaseJsPath = join(rootDir, 'src', 'firebase.js');
+const firebaseSource = readFileSync(firebaseJsPath, 'utf8');
+
+const extractDefault = (key) => {
+  const regex = new RegExp(`${key}:\\s*env\\.VITE_FIREBASE_[A-Z_]+\\s*\\|\\|\\s*'([^']*)'`);
+  const match = firebaseSource.match(regex);
+  return match ? match[1] : '';
+};
+
+const envFile = join(rootDir, '.env.production');
 let fileEnv = {};
-try {
+if (existsSync(envFile)) {
   fileEnv = Object.fromEntries(
     readFileSync(envFile, 'utf8')
       .split(/\r?\n/)
@@ -13,23 +25,56 @@ try {
         return [line.slice(0, index).trim(), line.slice(index + 1).trim()];
       })
   );
-} catch {
-  // In CI, variables can also be supplied through the environment.
 }
 
-const getValue = (key) => process.env[key] || fileEnv[key] || '';
-const required = ['VITE_FIREBASE_API_KEY', 'VITE_FIREBASE_AUTH_DOMAIN', 'VITE_FIREBASE_PROJECT_ID', 'VITE_FIREBASE_APP_ID', 'VITE_FIRESTORE_APP_ID'];
-const missing = required.filter((key) => !getValue(key));
-if (missing.length) {
-  console.error(`Faltan variables de Firebase para despliegue: ${missing.join(', ')}`);
+const resolveValue = (envKey, configKey) =>
+  process.env[envKey] || fileEnv[envKey] || extractDefault(configKey);
+
+const requiredKeys = [
+  ['VITE_FIREBASE_API_KEY', 'apiKey'],
+  ['VITE_FIREBASE_AUTH_DOMAIN', 'authDomain'],
+  ['VITE_FIREBASE_PROJECT_ID', 'projectId'],
+  ['VITE_FIREBASE_STORAGE_BUCKET', 'storageBucket'],
+  ['VITE_FIREBASE_MESSAGING_SENDER_ID', 'messagingSenderId'],
+  ['VITE_FIREBASE_APP_ID', 'appId']
+];
+
+const missing = requiredKeys.filter(([envKey, configKey]) => !resolveValue(envKey, configKey));
+if (missing.length > 0) {
+  console.error(`Faltan valores Firebase obligatorios: ${missing.map(([k]) => k).join(', ')}`);
   process.exit(1);
 }
-if (getValue('VITE_FIREBASE_PROJECT_ID') !== 'bodega-2-6e45e') {
-  console.error('VITE_FIREBASE_PROJECT_ID no coincide con bodega-2-6e45e.');
+
+const projectId = resolveValue('VITE_FIREBASE_PROJECT_ID', 'projectId');
+if (projectId !== 'bodega-2-6e45e') {
+  console.error(`El projectId configurado (${projectId}) no coincide con bodega-2-6e45e.`);
   process.exit(1);
 }
-if (getValue('VITE_FIRESTORE_APP_ID') !== 'fercofarma-erp-staging') {
-  console.error('El despliegue de prueba debe usar VITE_FIRESTORE_APP_ID=fercofarma-erp-staging.');
-  process.exit(1);
+
+const walkFiles = (dir) => {
+  const results = [];
+  for (const entry of readdirSync(dir)) {
+    const fullPath = join(dir, entry);
+    if (statSync(fullPath).isDirectory()) {
+      results.push(...walkFiles(fullPath));
+    } else {
+      results.push(fullPath);
+    }
+  }
+  return results;
+};
+
+const filesToScan = [...walkFiles(join(rootDir, 'src')), join(rootDir, 'firestore.rules')];
+const forbiddenPatterns = ['fercofarma-erp-staging', 'logo.jpg'];
+
+for (const filePath of filesToScan) {
+  const content = readFileSync(filePath, 'utf8');
+  for (const pattern of forbiddenPatterns) {
+    if (content.includes(pattern)) {
+      console.error(`Referencia heredada no permitida (${pattern}) encontrada en ${filePath}`);
+      process.exit(1);
+    }
+  }
 }
-console.log('Configuracion Firebase valida: proyecto bodega-2-6e45e; namespace fercofarma-erp-staging.');
+
+console.log(`Configuración Firebase verificada para producción: proyecto ${projectId} (colecciones raíz de Firestore).`);
