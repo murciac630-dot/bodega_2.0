@@ -208,13 +208,17 @@ export const calculatePosTotals = ({
   medioPago = 'Efectivo',
   abonoInicial = 0
 } = {}) => {
-  const subtotal = cart.reduce(
-    (sum, item) => sum + (Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0),
-    0
+  const subtotal = Math.round(
+    cart.reduce(
+      (sum, item) => sum + (Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0),
+      0
+    )
   );
-  const costoTotalMercancia = cart.reduce(
-    (sum, item) => sum + (Number(item.costoUnitario) || 0) * (Number(item.cantidad) || 0),
-    0
+  const costoTotalMercancia = Math.round(
+    cart.reduce(
+      (sum, item) => sum + (Number(item.costoUnitario) || 0) * (Number(item.cantidad) || 0),
+      0
+    )
   );
 
   const descuentoTarifa =

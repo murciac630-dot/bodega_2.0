@@ -227,16 +227,19 @@ export default function MastersView({
 
   const handleSave = async (event) => {
     event.preventDefault();
+    if (form.id && !isAdmin) {
+      return showToast('Solo el administrador puede editar registros existentes', 'warning');
+    }
     if (!form.nombre?.trim()) return showToast('El nombre es obligatorio', 'warning');
 
     const payload = { ...form, nombre: form.nombre.trim() };
     if (tab === 'products') {
       payload.sku = (payload.sku || '').trim();
-      payload.costo = Number(payload.costo);
-      payload.precio = Number(payload.precio);
+      payload.costo = isAdmin ? Math.round(Number(payload.costo)) : 0;
+      payload.precio = Math.round(Number(payload.precio));
       payload.stock = Number(payload.stock);
       payload.minStock = Number(payload.minStock);
-      payload.activo = payload.activo !== false;
+      payload.activo = isAdmin ? payload.activo !== false : true;
       if (
         ![payload.costo, payload.precio, payload.stock, payload.minStock].every(Number.isFinite) ||
         payload.costo < 0 ||
@@ -308,14 +311,20 @@ export default function MastersView({
         delete payload.id;
         const batch = writeBatch(db);
         const productRef = doc(getColRef('products'));
-        batch.set(productRef, payload);
-        if (payload.stock > 0) {
-          const auditRef = doc(getColRef('movements'));
+        const auditRef = payload.stock > 0 ? doc(getColRef('movements')) : null;
+        batch.set(productRef, {
+          ...payload,
+          creadoPor: activeOperator?.nombre || '',
+          creadoPorId: activeOperator?.id || '',
+          ...(auditRef ? { ultimoMovimientoAltaId: auditRef.id } : {})
+        });
+        if (auditRef) {
           batch.set(auditRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'INVENTARIO_ALTA',
             descripcion: `Inventario inicial: ${payload.nombre}`,
             referenciaId: productRef.id,
+            productoId: productRef.id,
             stockAnterior: 0,
             stockNuevo: payload.stock,
             diferencia: payload.stock,
@@ -344,6 +353,13 @@ export default function MastersView({
       setSaving(false);
     }
   };
+
+  const newButtonLabel =
+    tab === 'products'
+      ? 'Nuevo Producto'
+      : tab === 'clients'
+        ? 'Nuevo Cliente'
+        : 'Nuevo Proveedor';
 
   return (
     <div className="space-y-5">
@@ -379,7 +395,7 @@ export default function MastersView({
             </button>
           )}
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2">
           <div className="relative">
             <Search className="w-4 h-4 text-slate-400 absolute left-3 top-2.5" />
             <input
@@ -387,20 +403,26 @@ export default function MastersView({
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="Buscar en la lista..."
-              className="pl-9 pr-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500"
+              className="w-full sm:w-auto pl-9 pr-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500"
             />
           </div>
-          {(isAdmin || tab === 'clients') && (
+          {(isAdmin || tab === 'products' || tab === 'clients') && (
             <button
               type="button"
               onClick={openNew}
-              className="flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-orange-500 text-white text-xs font-bold rounded-xl shadow-sm"
+              className="w-full sm:w-auto flex items-center justify-center gap-1.5 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-orange-500 text-white text-xs font-bold rounded-xl shadow-sm"
             >
-              <Plus className="w-4 h-4" /> Nuevo Registro
+              <Plus className="w-4 h-4" /> {newButtonLabel}
             </button>
           )}
         </div>
       </div>
+
+      {!isAdmin && tab === 'products' && (
+        <div className="bg-purple-500/10 border border-purple-500/25 rounded-xl px-4 py-2.5 text-xs text-purple-200">
+          Como Despachador puedes consultar existencias y crear nuevos productos. Solo el Administrador puede modificar costos, precios o archivar productos.
+        </div>
+      )}
 
       <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 overflow-x-auto">
         <table className="w-full text-left text-sm">
@@ -609,7 +631,7 @@ export default function MastersView({
         title={form.id ? 'Editar Registro' : 'Nuevo Registro'}
       >
         <form onSubmit={handleSave} className="space-y-3">
-          {tab === 'products' && isAdmin && (
+          {tab === 'products' && (isAdmin || !form.id) && (
             <>
               <input
                 placeholder="SKU (ej: FER-006)"
@@ -624,23 +646,27 @@ export default function MastersView({
                 required
                 className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
               />
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Costo unitario ($)</label>
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    placeholder="Costo"
-                    value={form.costo ?? ''}
-                    onChange={(e) => setForm({ ...form, costo: e.target.value })}
-                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-                  />
-                </div>
+              <div className={`grid ${isAdmin ? 'grid-cols-2' : 'grid-cols-1'} gap-3`}>
+                {isAdmin && (
+                  <div>
+                    <label className="text-[11px] text-slate-400 block mb-1">Costo unitario ($)</label>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min="0"
+                      step="1"
+                      placeholder="Costo"
+                      value={form.costo ?? ''}
+                      onChange={(e) => setForm({ ...form, costo: e.target.value })}
+                      className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                    />
+                  </div>
+                )}
                 <div>
                   <label className="text-[11px] text-slate-400 block mb-1">Precio venta ($)</label>
                   <input
                     type="number"
+                    inputMode="numeric"
                     min="0"
                     step="1"
                     placeholder="Precio"
@@ -650,11 +676,17 @@ export default function MastersView({
                   />
                 </div>
               </div>
+              {!isAdmin && (
+                <p className="text-[11px] text-slate-400">
+                  El costo de compra inicia en $0; el Administrador podrá actualizarlo después.
+                </p>
+              )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Stock actual</label>
+                  <label className="text-[11px] text-slate-400 block mb-1">Stock inicial</label>
                   <input
                     type="number"
+                    inputMode="numeric"
                     min="0"
                     step="1"
                     placeholder="Stock"
@@ -667,6 +699,7 @@ export default function MastersView({
                   <label className="text-[11px] text-slate-400 block mb-1">Stock mínimo</label>
                   <input
                     type="number"
+                    inputMode="numeric"
                     min="0"
                     step="1"
                     placeholder="Mínimo"
@@ -712,6 +745,7 @@ export default function MastersView({
                 {form.tarifaTipo === 'Especial' && (
                   <input
                     type="number"
+                    inputMode="numeric"
                     min="0"
                     max="100"
                     step="1"
@@ -726,6 +760,7 @@ export default function MastersView({
                 <label className="text-[11px] text-slate-400 block mb-1">Límite de crédito ($)</label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min="0"
                   step="1"
                   placeholder="Límite de crédito"

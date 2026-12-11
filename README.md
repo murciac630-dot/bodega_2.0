@@ -30,6 +30,15 @@ Aplicación web **React + Vite** conectada directamente al proyecto de producci�
   - Descuentos negativos, costos de domicilio negativos, pagos mixtos inconsistentes y clics dobles quedan bloqueados.
   - La exportación CSV utiliza `Blob` + `URL.createObjectURL` con zona horaria `America/Bogota`, BOM UTF-8 para Excel y protección contra inyección de fórmulas.
   - Se eliminaron referencias rotas (`logo.jpg`, `backdrop-blur-xs`, tipos de evento inexistentes en auditoría) y se agregó un favicon SVG vectorial (`public/favicon.svg`).
+  - Los despachos incluyen un campo opcional de **Observaciones** visible para el domiciliario en entregas y exportado en CSV.
+
+### Matriz de permisos por rol
+
+| Rol | Inventario / Productos | Clientes / CxC | Despachos y Entregas | Finanzas / Proveedores / Usuarios / Auditoría |
+| :--- | :--- | :--- | :--- | :--- |
+| **Administrador** | Ver, crear, editar costos/precios/stock, archivar y eliminar | Ver, crear, editar, eliminar y cobrar abonos | Ver todo, despachar con observaciones, marcar en ruta, confirmar y anular | Acceso completo |
+| **Despachador** | Ver stock y crear productos nuevos (costo inicial `$0`, sin editar precios/costos ni eliminar) | Ver, crear clientes nuevos y registrar abonos a CxC | Despachar con observaciones, asignar domiciliario y marcar `En Ruta` | Sin acceso |
+| **Domiciliario** | Sin acceso | Sin acceso directo (solo abono atómico al entregar) | Ver solo pedidos asignados a su `UID` (incluidas observaciones), pasar a `En Ruta` y confirmar entrega | Sin acceso |
 
 ---
 

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { MapPin, Phone, Truck } from 'lucide-react';
+import { MapPin, MessageSquareText, Phone, Truck } from 'lucide-react';
 import { doc, increment, runTransaction } from 'firebase/firestore';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
@@ -436,6 +436,13 @@ export default function DeliveriesView({
                       </div>
                     ))}
                   </div>
+
+                  {o.observaciones && (
+                    <div className="mt-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
+                      <MessageSquareText className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                      <p className="break-words">{o.observaciones}</p>
+                    </div>
+                  )}
                 </div>
 
                 <div className="border-t border-purple-500/15 pt-3 flex flex-wrap items-center justify-between gap-2">
@@ -520,6 +527,12 @@ export default function DeliveriesView({
               {formatCOP(deliverModalOrder?.saldoPendiente || 0)}
             </strong>
           </p>
+          {deliverModalOrder?.observaciones && (
+            <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
+              <MessageSquareText className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+              <p className="break-words">{deliverModalOrder.observaciones}</p>
+            </div>
+          )}
           {(Number(deliverModalOrder?.saldoPendiente) || 0) > 0 ? (
             <div>
               <label className="text-xs font-semibold text-slate-400 block mb-2">

@@ -186,6 +186,20 @@ describe('calculatePosTotals', () => {
     expect(efectivo.montoPagadoHoy).toBe(25000);
     expect(efectivo.saldoCredito).toBe(0);
   });
+
+  it('redondea precios fraccionarios a enteros exactos compatibles con calcularRepartoFinanciero', () => {
+    const res = calculatePosTotals({
+      cart: [{ precioUnitario: 100.4, costoUnitario: 50.6, cantidad: 3 }],
+      medioPago: 'Efectivo'
+    });
+    expect(Number.isInteger(res.subtotal)).toBe(true);
+    expect(Number.isInteger(res.costoTotalMercancia)).toBe(true);
+    expect(Number.isInteger(res.totalFinal)).toBe(true);
+    const split = calcularRepartoFinanciero(res.montoPagadoHoy, res.costoTotalMercancia, 60);
+    expect(split.costoReposicion + split.montoOperativo + split.montoUtilidad).toBe(
+      res.montoPagadoHoy
+    );
+  });
 });
 
 describe('computeFinancialKpis', () => {

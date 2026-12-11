@@ -27,6 +27,7 @@ export default function DispatchPOSView({
   const [motivoDescuento, setMotivoDescuento] = useState('');
   const [medioPago, setMedioPago] = useState('Efectivo');
   const [abonoInicial, setAbonoInicial] = useState(0);
+  const [observaciones, setObservaciones] = useState('');
   const [searchProd, setSearchProd] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -190,6 +191,7 @@ export default function DispatchPOSView({
       );
       const domiciliarioNombre = assignedCourier ? assignedCourier.nombre : 'Retiro en Bodega';
       const estadoInicial = assignedCourier ? 'Pendiente' : 'Entregado';
+      const cleanObservaciones = observaciones.trim().slice(0, 500);
 
       const orderPayload = {
         consecutivo: orderConsecutivo,
@@ -202,6 +204,7 @@ export default function DispatchPOSView({
         descuentoTarifa: totals.descuentoTarifa,
         descuentoUnico: totals.descuentoUnico,
         motivoDescuento: motivoDescuento.trim(),
+        observaciones: cleanObservaciones,
         domicilioCosto: totals.domicilioCosto,
         total: totals.totalFinal,
         costoTotalMercancia: totals.costoTotalMercancia,
@@ -283,7 +286,8 @@ export default function DispatchPOSView({
         tx.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: totals.montoPagadoHoy > 0 ? 'VENTA' : 'VENTA_CREDITO',
-          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago})${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}`,
+          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago})${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
+          observaciones: cleanObservaciones,
           monto: totals.montoPagadoHoy,
           costoReposicion: reparto.costoReposicion,
           montoOperativo: reparto.montoOperativo,
@@ -301,6 +305,7 @@ export default function DispatchPOSView({
       setDomiciliarioId('');
       setDescuentoUnicoValor(0);
       setMotivoDescuento('');
+      setObservaciones('');
       setDomicilioCosto(0);
       setAbonoInicial(0);
       showToast(`Despacho ${orderConsecutivo} registrado con éxito`);
@@ -311,6 +316,8 @@ export default function DispatchPOSView({
       setSaving(false);
     }
   };
+
+  const totalUnitsInCart = cart.reduce((sum, item) => sum + item.cantidad, 0);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -328,6 +335,18 @@ export default function DispatchPOSView({
             />
           </div>
         </div>
+
+        {cart.length > 0 && (
+          <a
+            href="#detalle-despacho"
+            className="lg:hidden flex items-center justify-between px-4 py-2.5 rounded-xl bg-gradient-to-r from-purple-600/30 to-orange-500/25 border border-purple-400/40 text-xs font-bold text-white"
+          >
+            <span>
+              {totalUnitsInCart} {totalUnitsInCart === 1 ? 'unidad' : 'unidades'} en despacho
+            </span>
+            <span className="text-orange-300">Ir a confirmar ({formatCOP(totals.totalFinal)}) ↓</span>
+          </a>
+        )}
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {filteredProducts.length === 0 ? (
@@ -374,7 +393,7 @@ export default function DispatchPOSView({
         </div>
       </div>
 
-      <div className="lg:col-span-5">
+      <div id="detalle-despacho" className="lg:col-span-5 scroll-mt-20">
         <div className="bg-[#0f1229] rounded-2xl border border-purple-500/25 shadow-xl p-5 space-y-4 sticky top-6">
           <div className="flex items-center justify-between border-b border-purple-500/15 pb-3">
             <h3 className="font-bold text-lg text-white">Detalle del Despacho</h3>
@@ -467,6 +486,7 @@ export default function DispatchPOSView({
               </select>
               <input
                 type="number"
+                inputMode="numeric"
                 min="0"
                 step="1"
                 value={descuentoUnicoValor}
@@ -510,6 +530,7 @@ export default function DispatchPOSView({
               </label>
               <input
                 type="number"
+                inputMode="numeric"
                 min="0"
                 step="1"
                 value={domicilioCosto}
@@ -546,6 +567,7 @@ export default function DispatchPOSView({
                 </label>
                 <input
                   type="number"
+                  inputMode="numeric"
                   min="0"
                   max={totals.totalFinal}
                   step="1"
@@ -555,6 +577,21 @@ export default function DispatchPOSView({
                 />
               </div>
             )}
+          </div>
+
+          <div>
+            <label htmlFor="pos-observaciones" className="text-xs font-semibold text-slate-400 block mb-1">
+              Observaciones (Opcional)
+            </label>
+            <textarea
+              id="pos-observaciones"
+              rows={2}
+              maxLength={500}
+              value={observaciones}
+              onChange={(e) => setObservaciones(e.target.value)}
+              placeholder="Ej: Entregar en portería, llamar al llegar, indicaciones especiales..."
+              className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500 resize-y focus:outline-none focus:border-purple-400"
+            />
           </div>
 
           <div className="border-t border-purple-500/15 pt-3 space-y-1 text-sm">

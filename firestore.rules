@@ -63,10 +63,63 @@ service cloud.firestore {
         && request.resource.data.montoPagado >= 0
         && request.resource.data.get('saldoPendiente', -1) is number
         && request.resource.data.saldoPendiente >= 0
+        && request.resource.data.get('observaciones', '') is string
+        && request.resource.data.get('observaciones', '').size() <= 500
         && request.resource.data.get('movimientoId', null) is string
         && existsAfter(movementPath)
         && getAfter(movementPath).data.get('referenciaId', '') == orderId
         && getAfter(movementPath).data.get('tipo', '') in ['VENTA', 'VENTA_CREDITO'];
+    }
+
+    // Un despachador puede registrar nuevos productos en inventario (sin fijar costo de compra ni archivar),
+    // acompañados de su movimiento INVENTARIO_ALTA cuando inicia con stock positivo.
+    function dispatcherCanCreateProduct(productId) {
+      let movementId = request.resource.data.get('ultimoMovimientoAltaId', '__missing__');
+      let movementPath = /databases/$(database)/documents/movements/$(movementId);
+      return isDispatcher()
+        && request.resource.data.get('nombre', '') is string
+        && request.resource.data.nombre.size() > 0
+        && request.resource.data.get('costo', -1) == 0
+        && request.resource.data.get('precio', -1) is number
+        && request.resource.data.precio >= 0
+        && request.resource.data.get('stock', -1) is int
+        && request.resource.data.stock >= 0
+        && request.resource.data.get('minStock', -1) is int
+        && request.resource.data.minStock >= 0
+        && request.resource.data.get('activo', false) == true
+        && request.resource.data.get('creadoPorId', '') == request.auth.uid
+        && (
+          request.resource.data.stock == 0
+          || (
+            request.resource.data.get('ultimoMovimientoAltaId', null) is string
+            && existsAfter(movementPath)
+            && getAfter(movementPath).data.get('tipo', '') == 'INVENTARIO_ALTA'
+            && getAfter(movementPath).data.get('referenciaId', '') == productId
+            && getAfter(movementPath).data.get('stockNuevo', -1) == request.resource.data.stock
+          )
+        );
+    }
+
+    function dispatcherRecordsInventoryInit(movementId) {
+      let productId = request.resource.data.get('referenciaId', '__missing__');
+      let productPath = /databases/$(database)/documents/products/$(productId);
+      return isDispatcher()
+        && request.resource.data.get('tipo', '') == 'INVENTARIO_ALTA'
+        && request.resource.data.get('referenciaId', null) is string
+        && request.resource.data.get('monto', -1) == 0
+        && request.resource.data.get('costoReposicion', -1) == 0
+        && request.resource.data.get('montoOperativo', -1) == 0
+        && request.resource.data.get('montoUtilidad', -1) == 0
+        && request.resource.data.get('stockAnterior', -1) == 0
+        && request.resource.data.get('stockNuevo', 0) is int
+        && request.resource.data.stockNuevo > 0
+        && request.resource.data.get('diferencia', 0) == request.resource.data.stockNuevo
+        && existsAfter(productPath)
+        && getAfter(productPath).data.get('ultimoMovimientoAltaId', '') == movementId
+        && getAfter(productPath).data.get('creadoPorId', '') == request.auth.uid
+        && getAfter(productPath).data.get('stock', -1) == request.resource.data.stockNuevo
+        && request.resource.data.get('usuario', '') == get(staffDocPath(request.auth.uid)).data.nombre
+        && request.resource.data.get('rol', '') == 'Despachador';
     }
 
     // Un despachador puede disminuir existencias solo dentro de una transacción de venta vinculada.
@@ -229,7 +282,8 @@ service cloud.firestore {
         && getAfter(orderPath).data.get('movimientoEntregaId', '') == movementId
         && getAfter(orderPath).data.get('domiciliarioId', '') == request.auth.uid
         && request.resource.data.monto == getAfter(orderPath).data.montoPagado - get(orderPath).data.get('montoPagado', 0)
-        && request.resource.data.get('tipo', '') in ['ABONO_CLIENTE', 'ENTREGA_CONFIRMADA']
+        && ((request.resource.data.monto > 0 && request.resource.data.get('tipo', '') == 'ABONO_CLIENTE')
+          || (request.resource.data.monto == 0 && request.resource.data.get('tipo', '') == 'ENTREGA_CONFIRMADA'))
         && request.resource.data.get('usuario', '') == get(staffDocPath(request.auth.uid)).data.nombre
         && request.resource.data.get('rol', '') == 'Domiciliario';
     }
@@ -257,7 +311,7 @@ service cloud.firestore {
 
     match /products/{productId} {
       allow read: if isAdmin() || isDispatcher();
-      allow create: if isAdmin();
+      allow create: if isAdmin() || dispatcherCanCreateProduct(productId);
       allow update: if isAdmin() || dispatcherDecreasesProductStock(productId);
       allow delete: if isAdmin() && resource.data.get('stock', 0) == 0;
     }
@@ -265,7 +319,15 @@ service cloud.firestore {
     match /clients/{clientId} {
       allow get, list: if isAdmin() || isDispatcher();
       allow create: if (isAdmin() || isDispatcher())
-        && request.resource.data.get('saldoCxC', 0) == 0;
+        && request.resource.data.get('saldoCxC', 0) == 0
+        && request.resource.data.get('nombre', '') is string
+        && request.resource.data.nombre.size() > 0
+        && request.resource.data.get('tarifaTipo', 'Estándar') in ['Estándar', 'Especial']
+        && request.resource.data.get('descuentoFijo', 0) is number
+        && request.resource.data.get('descuentoFijo', 0) >= 0
+        && request.resource.data.get('descuentoFijo', 0) <= 100
+        && request.resource.data.get('limiteCredito', 0) is number
+        && request.resource.data.get('limiteCredito', 0) >= 0;
       allow update: if isAdmin()
         || dispatcherAddsClientCredit(clientId)
         || dispatcherAppliesClientPayment(clientId)
@@ -293,6 +355,7 @@ service cloud.firestore {
       allow create: if isAdmin()
         || dispatcherRecordsSaleMovement(movementId)
         || dispatcherRecordsClientAbono(movementId)
+        || dispatcherRecordsInventoryInit(movementId)
         || courierCanRecordDeliveryMovement(movementId);
       // Libro de auditoría inmutable desde el cliente.
       allow update, delete: if false;

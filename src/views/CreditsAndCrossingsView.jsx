@@ -76,6 +76,9 @@ export default function CreditsAndCrossingsView({
     if (!entity) return;
 
     const isClient = abonoModal.type === 'client';
+    if (!isClient && !isAdmin) {
+      return showToast('Solo el administrador puede registrar abonos a proveedores', 'warning');
+    }
     const entityRef = getDocRef(isClient ? 'clients' : 'suppliers', entity.id);
     const movementRef = doc(getColRef('movements'));
 
@@ -147,6 +150,9 @@ export default function CreditsAndCrossingsView({
 
   const handleRegisterPurchase = async (event) => {
     event.preventDefault();
+    if (!isAdmin) {
+      return showToast('Solo el administrador puede registrar compras a proveedores', 'warning');
+    }
     const qty = Number(buyQty);
     const sup = suppliers.find((s) => s.id === buySupplierId);
     const prod = products.find((p) => p.id === buyProductId);
@@ -210,6 +216,9 @@ export default function CreditsAndCrossingsView({
 
   const handleCrossing = async (event) => {
     event.preventDefault();
+    if (!isAdmin) {
+      return showToast('Solo el administrador puede ejecutar cruces de cuentas', 'warning');
+    }
     const sup = suppliers.find((s) => s.id === crossSupplierId);
     const cli = clients.find((c) => c.id === crossClientId);
     const val = Math.round(Number(crossMonto) || 0);
