@@ -39,6 +39,9 @@ jobs:
       - name: Validate Firebase configuration
         run: npm run check:firebase
 
+      - name: Validate Firestore security rules
+        run: npm run check:rules
+
       - name: Run unit tests
         run: npm test
 

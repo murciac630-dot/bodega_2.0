@@ -9,7 +9,8 @@
     "preview": "vite preview --host 0.0.0.0",
     "test": "vitest run",
     "test:watch": "vitest",
-    "check:firebase": "node scripts/check-firebase-env.mjs"
+    "check:firebase": "node scripts/check-firebase-env.mjs",
+    "check:rules": "node scripts/check-firestore-rules.mjs"
   },
   "dependencies": {
     "firebase": "^10.14.1",

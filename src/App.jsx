@@ -708,7 +708,7 @@ export default function App() {
         <div className="p-4 border-t border-purple-500/15 text-xs text-slate-400 flex items-center justify-between">
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            En línea · {config.nombreBodega || 'FERCO FARMA'} · v2.4
+            En línea · {config.nombreBodega || 'FERCO FARMA'} · v2.5
           </span>
           {isAdmin && (
             <span className="text-orange-300/90 font-semibold">

@@ -801,20 +801,30 @@ export default function DeliveriesView({
         const deltaAFavor = excedenteNew - prevExcedente;
 
         const nextCovered = targetPaidAppliedToOrder + saldoAFavorAplicado;
-        const prevReparto = liveOrder.reparto || {
-          costoReposicion: 0,
-          montoOperativo: 0,
-          montoUtilidad: 0
-        };
         const prop = nextTotal > 0 ? Math.min(1, nextCovered / nextTotal) : 0;
         const nextReparto = calcularRepartoFinanciero(
           nextCovered,
           Math.round((Number(liveOrder.costoTotalMercancia) || 0) * prop),
           config.porcentajeOperativo
         );
-        const deltaReposicion = nextReparto.costoReposicion - (Number(prevReparto.costoReposicion) || 0);
-        const deltaOperativo = nextReparto.montoOperativo - (Number(prevReparto.montoOperativo) || 0);
-        const deltaUtilidad = nextReparto.montoUtilidad - (Number(prevReparto.montoUtilidad) || 0);
+
+        let deltaReposicion = 0;
+        let deltaOperativo = 0;
+        let deltaUtilidad = 0;
+        if (deltaMonto !== 0) {
+          const absDelta = Math.abs(deltaMonto);
+          const costRatio =
+            nextTotal > 0 ? Math.min(1, (Number(liveOrder.costoTotalMercancia) || 0) / nextTotal) : 0;
+          const deltaSplit = calcularRepartoFinanciero(
+            absDelta,
+            Math.round(absDelta * costRatio),
+            config.porcentajeOperativo
+          );
+          const sign = deltaMonto > 0 ? 1 : -1;
+          deltaReposicion = sign * deltaSplit.costoReposicion || 0;
+          deltaOperativo = sign * deltaSplit.montoOperativo || 0;
+          deltaUtilidad = sign * deltaSplit.montoUtilidad || 0;
+        }
 
         if (targetClientRef) {
           const liveClient = targetClientSnap.data();
