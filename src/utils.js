@@ -385,25 +385,128 @@ export const computeCourierRouteMap = (orders = []) => {
   return routeMap;
 };
 
-export const getOrderExpectedDeliveryCollection = (order) => {
-  if (!order) return { valorEsperado: 0, medioEsperado: 'Efectivo' };
-  if (Number.isFinite(Number(order.valorEsperadoEntrega))) {
+export const getCourierDeliveryInstruction = (order) => {
+  if (!order) {
     return {
-      valorEsperado: Math.max(0, Math.round(Number(order.valorEsperadoEntrega))),
-      medioEsperado: order.medioEsperadoEntrega || order.medioPago || 'Efectivo'
+      type: 'COBRAR_TOTAL',
+      label: 'COBRAR EN ENTREGA',
+      amount: 0,
+      medioEsperado: 'Efectivo',
+      description: ''
     };
   }
+
   const pending = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
   const paid = Math.max(0, Math.round(Number(order.montoPagado) || 0));
-  if (pending > 0) {
-    if (order.medioPago === 'Crédito' && paid === 0) {
-      return { valorEsperado: 0, medioEsperado: 'Crédito' };
+  const totalACobrar = Math.max(0, Math.round(Number(order.totalACobrar ?? order.total) || 0));
+  const hasExplicitExpected =
+    order.valorEsperadoEntrega !== null &&
+    order.valorEsperadoEntrega !== undefined &&
+    Number.isFinite(Number(order.valorEsperadoEntrega));
+  const explicitExpected = hasExplicitExpected
+    ? Math.max(0, Math.round(Number(order.valorEsperadoEntrega)))
+    : null;
+  const proofUploadedByBodega = Boolean(
+    order.tieneSoportePago &&
+      (order.soporteCargadoEnBodega === true ||
+        order.soportePagoSubidoRol === 'Administrador' ||
+        order.soportePagoSubidoRol === 'Despachador' ||
+        (order.soporteCargadoEnBodega === undefined &&
+          order.soportePagoSubidoRol !== 'Domiciliario' &&
+          order.estado !== 'Entregado'))
+  );
+  const normalizedMedio =
+    order.medioEsperadoEntrega && order.medioEsperadoEntrega !== 'Crédito'
+      ? order.medioEsperadoEntrega
+      : order.tipoPagoDetalle === 'Mixto' || proofUploadedByBodega
+        ? 'Efectivo'
+        : order.medioPago && order.medioPago !== 'Crédito'
+          ? order.medioPago
+          : 'Efectivo';
+
+  if (proofUploadedByBodega) {
+    if (pending > 0) {
+      return {
+        type: 'COBRAR_EXCEDENTE',
+        label: 'COBRAR EXCEDENTE',
+        amount: pending,
+        medioEsperado: normalizedMedio,
+        description: `Soporte parcial cargado en bodega. Debes cobrar el saldo excedente de ${formatCOP(pending)}.`
+      };
     }
-    return { valorEsperado: pending, medioEsperado: order.medioPago || 'Efectivo' };
+    return {
+      type: 'SOLO_ENTREGAR',
+      label: 'SOLO ENTREGAR',
+      amount: 0,
+      medioEsperado: 'Transferencia',
+      description: 'Soporte de pago cargado en bodega. No debes cobrar dinero al cliente.'
+    };
   }
+
+  if (totalACobrar === 0 && pending === 0) {
+    return {
+      type: 'SOLO_ENTREGAR',
+      label: 'SOLO ENTREGAR',
+      amount: 0,
+      medioEsperado: order.medioPago || 'Efectivo',
+      description: 'Pedido cubierto 100% con saldo a favor. No debes cobrar dinero al cliente.'
+    };
+  }
+
+  if (explicitExpected === 0 && pending === 0 && paid > 0) {
+    return {
+      type: 'SOLO_ENTREGAR',
+      label: 'SOLO ENTREGAR',
+      amount: 0,
+      medioEsperado: order.medioEsperadoEntrega || order.medioPago || 'Transferencia',
+      description: 'Pago ya confirmado en bodega. Solo entregar el pedido al cliente.'
+    };
+  }
+
+  if (
+    pending > 0 &&
+    paid === 0 &&
+    (order.medioPago === 'Crédito' || order.tipoPagoDetalle === 'Crédito')
+  ) {
+    return {
+      type: 'CREDITO',
+      label: 'SOLO ENTREGAR (A CRÉDITO)',
+      amount: 0,
+      medioEsperado: 'Crédito',
+      description: `Venta a crédito (${formatCOP(pending)} en cartera). No cobrar en la entrega.`
+    };
+  }
+
+  if (pending > 0 && paid > 0) {
+    return {
+      type: 'COBRAR_EXCEDENTE',
+      label: 'COBRAR EXCEDENTE',
+      amount: pending,
+      medioEsperado: normalizedMedio,
+      description: `Cliente abonó ${formatCOP(paid)}. Cobrar saldo restante de ${formatCOP(pending)} en la entrega.`
+    };
+  }
+
+  const amount = explicitExpected !== null ? explicitExpected : pending > 0 ? pending : totalACobrar;
+  const medioEsperado = order.medioEsperadoEntrega || order.medioPago || 'Efectivo';
   return {
-    valorEsperado: Math.max(0, Math.round(Number(order.totalACobrar ?? order.total) || 0)),
-    medioEsperado: order.medioPago || 'Efectivo'
+    type: 'COBRAR_TOTAL',
+    label: medioEsperado === 'Transferencia' ? 'COBRAR TRANSFERENCIA' : 'COBRAR EN ENTREGA',
+    amount,
+    medioEsperado,
+    description:
+      medioEsperado === 'Transferencia'
+        ? `Cobrar ${formatCOP(amount)} por transferencia y adjuntar foto del soporte.`
+        : `Cobrar ${formatCOP(amount)} (${medioEsperado}) al entregar.`
+  };
+};
+
+export const getOrderExpectedDeliveryCollection = (order) => {
+  if (!order) return { valorEsperado: 0, medioEsperado: 'Efectivo' };
+  const instruction = getCourierDeliveryInstruction(order);
+  return {
+    valorEsperado: instruction.amount,
+    medioEsperado: instruction.medioEsperado
   };
 };
 

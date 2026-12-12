@@ -1,3 +1,5 @@
+import { formatCOP } from '../utils';
+
 export const registerServiceWorker = async () => {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return null;
   try {
@@ -153,6 +155,15 @@ export const notifyCourierOrderEvent = async (order, kind) => {
   } else if (kind === 'PRIORIDAD_1') {
     title = 'Ruta actualizada · Parada #1';
     body = `Entregar primero: ${order.clienteNombre || 'Cliente'} (${order.consecutivo || ''}).`;
+  } else if (kind === 'SOPORTE_BODEGA') {
+    const pending = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
+    if (pending > 0) {
+      title = `Soporte parcial cargado: ${order.consecutivo || ''}`.trim();
+      body = `COBRAR EXCEDENTE de ${formatCOP(pending)} · ${order.clienteNombre || 'Cliente'}`;
+    } else {
+      title = `Pago verificado en bodega: ${order.consecutivo || ''}`.trim();
+      body = `SOLO ENTREGAR · ${order.clienteNombre || 'Cliente'} (no cobrar dinero)`;
+    }
   }
 
   await showBrowserNotification(title, {
@@ -190,6 +201,9 @@ export const notifyStaffOrderUpdate = async (order, kind = 'ESTADO') => {
   } else if (kind === 'SALDO_A_FAVOR') {
     title = `Entrega con Saldo a Favor: ${order.consecutivo || ''}`.trim();
     body = `${order.clienteNombre || 'Cliente'} · Excedente abonado a saldo a favor`;
+  } else if (kind === 'ENTREGADO') {
+    title = `✅ Pedido Entregado: ${order.consecutivo || ''}`.trim();
+    body = `${order.domiciliario || 'Domiciliario'} entregó a ${order.clienteNombre || 'Cliente'} · Recibido: ${formatCOP(order.valorRecibidoEntrega ?? 0)} (${order.medioRecibidoEntrega || order.medioPago || 'Efectivo'})`;
   }
 
   await showBrowserNotification(title, {

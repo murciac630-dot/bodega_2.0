@@ -144,8 +144,9 @@ export default function BulkImportModal({
     setImporting(true);
     try {
       const nowIso = new Date().toISOString();
-      for (let i = 0; i < operations.length; i += BATCH_ITEM_LIMIT) {
-        const slice = operations.slice(i, i + BATCH_ITEM_LIMIT);
+      const effectiveBatchLimit = !isAdmin && tab === 'products' ? 8 : BATCH_ITEM_LIMIT;
+      for (let i = 0; i < operations.length; i += effectiveBatchLimit) {
+        const slice = operations.slice(i, i + effectiveBatchLimit);
         const batch = writeBatch(db);
 
         for (const op of slice) {

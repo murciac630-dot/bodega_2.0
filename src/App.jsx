@@ -8,6 +8,7 @@ import {
 import { onSnapshot, query, where } from 'firebase/firestore';
 import {
   ArrowLeftRight,
+  Bell,
   CalendarDays,
   Coins,
   FileText,
@@ -209,7 +210,7 @@ export default function App() {
     const unsubs = [];
     const onErr = (name) => (err) => {
       console.error(`Error leyendo ${name}:`, err);
-      showToast(formatFirestoreError(err, `Error sincronizando ${name}`), 'error');
+      showToast(`${formatFirestoreError(err, `Error sincronizando ${name}`)} (${name})`, 'error');
     };
 
     unsubs.push(
@@ -270,7 +271,8 @@ export default function App() {
             for (const order of assigned) {
               nextMap.set(order.id, {
                 estado: order.estado,
-                ordenRuta: Number(order.ordenRuta) || 0
+                ordenRuta: Number(order.ordenRuta) || 0,
+                soporteCargadoEnBodega: Boolean(order.soporteCargadoEnBodega)
               });
               if (!prevMap) continue;
               const prev = prevMap.get(order.id);
@@ -282,6 +284,18 @@ export default function App() {
               } else if (prev.estado !== 'Anulado' && order.estado === 'Anulado') {
                 notifyCourierOrderEvent(order, 'ANULADO');
                 showToast(`El pedido ${order.consecutivo} fue anulado`, 'warning');
+              } else if (
+                (order.estado === 'Pendiente' || order.estado === 'En Ruta') &&
+                order.soporteCargadoEnBodega &&
+                !prev.soporteCargadoEnBodega
+              ) {
+                notifyCourierOrderEvent(order, 'SOPORTE_BODEGA');
+                const pending = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
+                showToast(
+                  pending > 0
+                    ? `Soporte parcial cargado (${order.consecutivo}): COBRAR EXCEDENTE de ${formatCOP(pending)}`
+                    : `Pago verificado en bodega (${order.consecutivo}): SOLO ENTREGAR`
+                );
               } else if (
                 (order.estado === 'Pendiente' || order.estado === 'En Ruta') &&
                 Number(order.ordenRuta) === 1 &&
@@ -349,6 +363,11 @@ export default function App() {
                 notifyStaffOrderUpdate(order, 'SALDO_A_FAVOR');
                 showToast(
                   `Entrega ${order.consecutivo}: +${formatCOP(order.excedenteSaldoAFavor)} en saldo a favor de ${order.clienteNombre}`
+                );
+              } else if (order.estado !== prev.estado && order.estado === 'Entregado') {
+                notifyStaffOrderUpdate(order, 'ENTREGADO');
+                showToast(
+                  `✅ Pedido Entregado: ${order.consecutivo} (${order.clienteNombre}) · ${order.domiciliario || 'Entrega'}`
                 );
               } else if (order.estado !== prev.estado) {
                 notifyStaffOrderUpdate(order, 'ESTADO');
@@ -785,6 +804,28 @@ export default function App() {
       )}
 
       <main className="flex-1 p-4 md:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl w-full mx-auto overflow-x-hidden">
+        {notificationState && notificationState !== 'granted' && notificationState !== 'unsupported' && (
+          <div className="mb-5 bg-purple-500/15 border border-purple-500/35 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-purple-100 flex items-center gap-2">
+              <Bell className="w-4 h-4 text-orange-400 shrink-0" />
+              {notificationState === 'denied'
+                ? 'Las notificaciones del navegador están bloqueadas; habilítalas en el candado de la barra de dirección para recibir alertas en tiempo real.'
+                : isDomiciliario
+                  ? 'Activa las notificaciones push para enterarte al instante cuando te asignen pedidos o carguen soportes de pago.'
+                  : 'Activa las notificaciones push para recibir alertas inmediatas cuando un pedido sea Entregado o reporte novedades.'}
+            </span>
+            {notificationState !== 'denied' && (
+              <button
+                type="button"
+                onClick={handleRequestNotifications}
+                className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold shrink-0"
+              >
+                Activar Alertas
+              </button>
+            )}
+          </div>
+        )}
+
         {activeTab === 'dashboard' && isAdmin && (
           <Suspense
             fallback={
@@ -830,8 +871,6 @@ export default function App() {
             activeShift={shiftControls.activeShift}
             shiftControls={shiftControls}
             courierShifts={shifts}
-            notificationState={notificationState}
-            onRequestNotifications={handleRequestNotifications}
           />
         )}
 

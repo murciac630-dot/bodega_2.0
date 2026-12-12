@@ -38,6 +38,7 @@ export default function DispatchPOSView({
   const [motivoDescuento, setMotivoDescuento] = useState('');
   const [medioPago, setMedioPago] = useState('Efectivo');
   const [abonoInicial, setAbonoInicial] = useState(0);
+  const [abonoInicialMedio, setAbonoInicialMedio] = useState('Efectivo');
   const [usarSaldoAFavor, setUsarSaldoAFavor] = useState(true);
   const [transferProofDataUrl, setTransferProofDataUrl] = useState('');
   const [compressingProof, setCompressingProof] = useState(false);
@@ -260,9 +261,14 @@ export default function DispatchPOSView({
         : 'Retiro en Bodega';
     const estadoInicial = isDeliveryApp || assignedCourier ? 'Pendiente' : 'Entregado';
 
+    const effectiveInitialMethod = medioPago === 'Mixto' ? abonoInicialMedio : medioPago;
+    const hasBodegaProof = Boolean(
+      transferProofDataUrl && effectiveInitialMethod === 'Transferencia' && totals.montoPagadoHoy > 0
+    );
+
     if (
       estadoInicial === 'Entregado' &&
-      medioPago === 'Transferencia' &&
+      effectiveInitialMethod === 'Transferencia' &&
       totals.montoPagadoHoy > 0 &&
       !transferProofDataUrl
     ) {
@@ -305,9 +311,11 @@ export default function DispatchPOSView({
           ? 0
           : medioPago === 'Mixto'
             ? totals.saldoCredito
-            : totals.montoPagadoHoy;
+            : hasBodegaProof
+              ? 0
+              : totals.montoPagadoHoy;
       const medioEsperadoEntrega =
-        medioPago === 'Crédito' || medioPago === 'Mixto' ? 'Crédito' : medioPago;
+        medioPago === 'Crédito' ? 'Crédito' : medioPago === 'Mixto' ? 'Efectivo' : medioPago;
 
       let createdOrderPayload = null;
 
@@ -420,13 +428,13 @@ export default function DispatchPOSView({
           costoTotalMercancia: totals.costoTotalMercancia,
           montoPagado: totals.montoPagadoHoy,
           saldoPendiente: totals.saldoCredito,
-          montoPagadoEfectivo:
-            medioPago === 'Efectivo' || medioPago === 'Mixto' ? totals.montoPagadoHoy : 0,
-          montoPagadoTransferencia: medioPago === 'Transferencia' ? totals.montoPagadoHoy : 0,
+          montoPagadoEfectivo: effectiveInitialMethod === 'Efectivo' ? totals.montoPagadoHoy : 0,
+          montoPagadoTransferencia:
+            effectiveInitialMethod === 'Transferencia' ? totals.montoPagadoHoy : 0,
           recaudoEfectivoEntrega: 0,
           valorEsperadoEntrega,
           medioEsperadoEntrega,
-          medioPago: medioPago === 'Mixto' ? 'Efectivo' : medioPago,
+          medioPago: medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
           tipoPagoDetalle: medioPago,
           estado: estadoInicial,
           despachador: activeOperator.nombre,
@@ -436,9 +444,11 @@ export default function DispatchPOSView({
           movimientoId: movRef.id,
           productIds: cart.map((item) => item.productId),
           stockReductions: Object.fromEntries(cart.map((item) => [item.productId, item.cantidad])),
-          tieneSoportePago: Boolean(transferProofDataUrl),
-          soportePagoSubidoAt: transferProofDataUrl ? nowIso : null,
-          soportePagoSubidoPor: transferProofDataUrl ? activeOperator.nombre : null,
+          tieneSoportePago: hasBodegaProof,
+          soporteCargadoEnBodega: hasBodegaProof,
+          soportePagoSubidoAt: hasBodegaProof ? nowIso : null,
+          soportePagoSubidoPor: hasBodegaProof ? activeOperator.nombre : null,
+          soportePagoSubidoRol: hasBodegaProof ? activeOperator.rol : null,
           novedadPendiente: false,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id,
@@ -452,7 +462,9 @@ export default function DispatchPOSView({
         for (const upd of routeUpdates) {
           tx.update(upd.ref, {
             ordenRuta: upd.pos,
-            ordenRutaActualizadoAt: nowIso
+            ordenRutaActualizadoAt: nowIso,
+            ultimoCambioPor: activeOperator.nombre,
+            ultimoCambioPorId: activeOperator.id
           });
         }
 
@@ -471,7 +483,7 @@ export default function DispatchPOSView({
           tx.update(clientRef, clientPatch);
         }
 
-        if (transferProofDataUrl) {
+        if (hasBodegaProof) {
           tx.set(getDocRef('paymentProofs', orderRef.id), {
             orderId: orderRef.id,
             dataUrl: transferProofDataUrl,
@@ -486,14 +498,14 @@ export default function DispatchPOSView({
         tx.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: montoCubiertoHoy > 0 ? 'VENTA' : 'VENTA_CREDITO',
-          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
+          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago === 'Mixto' ? `Mixto · ${effectiveInitialMethod}` : medioPago})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
           observaciones: cleanObservaciones,
           monto: totals.montoPagadoHoy,
           saldoAFavorAplicado: totals.saldoAFavorAplicado,
           costoReposicion: reparto.costoReposicion,
           montoOperativo: reparto.montoOperativo,
           montoUtilidad: reparto.montoUtilidad,
-          medioPago: medioPago === 'Mixto' ? 'Efectivo' : medioPago,
+          medioPago: medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
           usuario: activeOperator.nombre,
           rol: activeOperator.rol,
           fecha: nowIso,
@@ -533,6 +545,7 @@ export default function DispatchPOSView({
       setObservaciones('');
       setDomicilioCosto(0);
       setAbonoInicial(0);
+      setAbonoInicialMedio('Efectivo');
       setUsarSaldoAFavor(true);
       setTransferProofDataUrl('');
       showToast(`Despacho ${orderConsecutivo} registrado con éxito`);
@@ -964,7 +977,11 @@ export default function DispatchPOSView({
                 <button
                   key={m}
                   type="button"
-                  onClick={() => setMedioPago(m)}
+                  onClick={() => {
+                    setMedioPago(m);
+                    if (m !== 'Mixto') setAbonoInicialMedio('Efectivo');
+                    if (m !== 'Transferencia' && m !== 'Mixto') setTransferProofDataUrl('');
+                  }}
                   className={`py-2 px-2 rounded-xl text-xs font-bold border transition ${
                     medioPago === m
                       ? 'bg-purple-600 text-white border-purple-400'
@@ -976,63 +993,106 @@ export default function DispatchPOSView({
               ))}
             </div>
             {medioPago === 'Mixto' && (
-              <div className="mt-2">
-                <label className="text-xs text-slate-400 block mb-1">
-                  Abono inicial hoy (Efectivo):
-                </label>
-                <input
-                  type="number"
-                  inputMode="numeric"
-                  min="0"
-                  max={totals.totalACobrar}
-                  step="1"
-                  value={abonoInicial}
-                  onChange={(e) => setAbonoInicial(e.target.value)}
-                  className="w-full p-2 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-                />
+              <div className="mt-2.5 space-y-2 bg-[#161a38]/60 border border-purple-500/20 rounded-xl p-2.5">
+                <div>
+                  <label className="text-[11px] font-semibold text-slate-400 block mb-1">
+                    Medio del abono inicial en bodega:
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {['Efectivo', 'Transferencia'].map((method) => (
+                      <button
+                        key={method}
+                        type="button"
+                        onClick={() => {
+                          setAbonoInicialMedio(method);
+                          if (method !== 'Transferencia') setTransferProofDataUrl('');
+                        }}
+                        className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition ${
+                          abonoInicialMedio === method
+                            ? 'bg-orange-500 text-white border-orange-400'
+                            : 'bg-[#0f1229] text-slate-300 border-purple-500/20'
+                        }`}
+                      >
+                        {method}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div>
+                  <label className="text-xs text-slate-400 block mb-1">
+                    Abono inicial hoy ({abonoInicialMedio}):
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    max={totals.totalACobrar}
+                    step="1"
+                    value={abonoInicial}
+                    onChange={(e) => setAbonoInicial(e.target.value)}
+                    className="w-full p-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm text-white"
+                  />
+                </div>
               </div>
             )}
-            {medioPago === 'Transferencia' && totals.montoPagadoHoy > 0 && (
-              <div className="mt-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-bold text-purple-200 flex items-center gap-1.5">
-                    <Camera className="w-3.5 h-3.5 text-orange-400" />
-                    Soporte fotográfico de transferencia
-                    {deliveryMode === 'RETIRO' ? ' *' : ' (Opcional en bodega)'}
-                  </span>
+            {(medioPago === 'Transferencia' ||
+              (medioPago === 'Mixto' && abonoInicialMedio === 'Transferencia')) &&
+              totals.montoPagadoHoy > 0 && (
+                <div className="mt-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-purple-200 flex items-center gap-1.5">
+                      <Camera className="w-3.5 h-3.5 text-orange-400" />
+                      Soporte fotográfico de transferencia
+                      {deliveryMode === 'RETIRO' ? ' *' : ' (Opcional en bodega)'}
+                    </span>
+                    {transferProofDataUrl && (
+                      <button
+                        type="button"
+                        onClick={() => setTransferProofDataUrl('')}
+                        className="text-rose-300 hover:text-rose-200 inline-flex items-center gap-0.5 font-semibold"
+                      >
+                        <X className="w-3.5 h-3.5" /> Quitar
+                      </button>
+                    )}
+                  </div>
+                  <label className="block w-full text-center py-2 px-3 rounded-lg bg-[#0f1229] hover:bg-purple-600/20 border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
+                    {compressingProof
+                      ? 'Procesando fotografía...'
+                      : transferProofDataUrl
+                        ? 'Cambiar fotografía de soporte'
+                        : 'Tomar o adjuntar fotografía del comprobante'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={handleProofFileChange}
+                      disabled={compressingProof}
+                      className="hidden"
+                    />
+                  </label>
                   {transferProofDataUrl && (
-                    <button
-                      type="button"
-                      onClick={() => setTransferProofDataUrl('')}
-                      className="text-rose-300 hover:text-rose-200 inline-flex items-center gap-0.5 font-semibold"
-                    >
-                      <X className="w-3.5 h-3.5" /> Quitar
-                    </button>
+                    <>
+                      <img
+                        src={transferProofDataUrl}
+                        alt="Soporte de transferencia"
+                        className="max-h-32 mx-auto rounded-lg border border-purple-500/25 object-contain"
+                      />
+                      {deliveryMode !== 'RETIRO' && (
+                        <p
+                          className={`text-[11px] font-bold px-2.5 py-1.5 rounded-lg border ${
+                            totals.saldoCredito > 0
+                              ? 'bg-amber-500/15 border-amber-500/35 text-amber-200'
+                              : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-200'
+                          }`}
+                        >
+                          {totals.saldoCredito > 0
+                            ? `El domiciliario verá: COBRAR EXCEDENTE (${formatCOP(totals.saldoCredito)})`
+                            : 'El domiciliario verá: SOLO ENTREGAR ($0 por cobrar)'}
+                        </p>
+                      )}
+                    </>
                   )}
                 </div>
-                <label className="block w-full text-center py-2 px-3 rounded-lg bg-[#0f1229] hover:bg-purple-600/20 border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
-                  {compressingProof
-                    ? 'Procesando fotografía...'
-                    : transferProofDataUrl
-                      ? 'Cambiar fotografía de soporte'
-                      : 'Tomar o adjuntar fotografía del comprobante'}
-                  <input
-                    type="file"
-                    accept="image/*"
-                    onChange={handleProofFileChange}
-                    disabled={compressingProof}
-                    className="hidden"
-                  />
-                </label>
-                {transferProofDataUrl && (
-                  <img
-                    src={transferProofDataUrl}
-                    alt="Soporte de transferencia"
-                    className="max-h-32 mx-auto rounded-lg border border-purple-500/25 object-contain"
-                  />
-                )}
-              </div>
-            )}
+              )}
           </div>
 
           <div>

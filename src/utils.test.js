@@ -16,6 +16,7 @@ import {
   formatCOP,
   formatDateTime,
   formatFirestoreError,
+  getCourierDeliveryInstruction,
   getDefaultShiftType,
   getMondayOfWeek,
   getOrderExpectedDeliveryCollection,
@@ -729,7 +730,72 @@ describe('rutas de entrega, recaudo esperado y soportes de pago', () => {
         valorEsperadoEntrega: 30000,
         medioEsperadoEntrega: 'Crédito'
       })
-    ).toEqual({ valorEsperado: 30000, medioEsperado: 'Crédito' });
+    ).toEqual({ valorEsperado: 30000, medioEsperado: 'Efectivo' });
+  });
+
+  it('muestra SOLO ENTREGAR o COBRAR EXCEDENTE según soporte cargado y saldo pendiente', () => {
+    const soloEntregarBodega = getCourierDeliveryInstruction({
+      total: 45000,
+      montoPagado: 45000,
+      saldoPendiente: 0,
+      medioPago: 'Transferencia',
+      tieneSoportePago: true,
+      soporteCargadoEnBodega: true,
+      soportePagoSubidoRol: 'Despachador',
+      valorEsperadoEntrega: 0
+    });
+    expect(soloEntregarBodega.type).toBe('SOLO_ENTREGAR');
+    expect(soloEntregarBodega.label).toBe('SOLO ENTREGAR');
+    expect(soloEntregarBodega.amount).toBe(0);
+
+    const cobrarExcedenteConSoporte = getCourierDeliveryInstruction({
+      total: 50000,
+      montoPagado: 20000,
+      saldoPendiente: 30000,
+      medioPago: 'Transferencia',
+      tipoPagoDetalle: 'Mixto',
+      tieneSoportePago: true,
+      soporteCargadoEnBodega: true,
+      soportePagoSubidoRol: 'Despachador',
+      valorEsperadoEntrega: 30000
+    });
+    expect(cobrarExcedenteConSoporte.type).toBe('COBRAR_EXCEDENTE');
+    expect(cobrarExcedenteConSoporte.label).toBe('COBRAR EXCEDENTE');
+    expect(cobrarExcedenteConSoporte.amount).toBe(30000);
+    expect(cobrarExcedenteConSoporte.medioEsperado).toBe('Efectivo');
+
+    const soloEntregarSaldoFavor = getCourierDeliveryInstruction({
+      total: 25000,
+      saldoAFavorAplicado: 25000,
+      totalACobrar: 0,
+      montoPagado: 0,
+      saldoPendiente: 0,
+      medioPago: 'Efectivo'
+    });
+    expect(soloEntregarSaldoFavor.type).toBe('SOLO_ENTREGAR');
+    expect(soloEntregarSaldoFavor.amount).toBe(0);
+
+    const creditoPuro = getCourierDeliveryInstruction({
+      total: 50000,
+      montoPagado: 0,
+      saldoPendiente: 50000,
+      medioPago: 'Crédito'
+    });
+    expect(creditoPuro.type).toBe('CREDITO');
+    expect(creditoPuro.amount).toBe(0);
+    expect(creditoPuro.medioEsperado).toBe('Crédito');
+
+    const cobrarSinSoporte = getCourierDeliveryInstruction({
+      total: 50000,
+      montoPagado: 50000,
+      saldoPendiente: 0,
+      medioPago: 'Transferencia',
+      tieneSoportePago: false,
+      valorEsperadoEntrega: 50000
+    });
+    expect(cobrarSinSoporte.type).toBe('COBRAR_TOTAL');
+    expect(cobrarSinSoporte.amount).toBe(50000);
+    expect(cobrarSinSoporte.medioEsperado).toBe('Transferencia');
   });
 
   it('valida data URLs de fotografías de soporte de transferencia y rechaza formatos inseguros', () => {

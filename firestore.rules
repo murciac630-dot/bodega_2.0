@@ -1,8 +1,92 @@
 rules_version = '2';
+
+// Assumed Data Model (FERCO FARMA ERP - Project bodega-2-6e45e):
+//
+// 1. staff/{staffId}: User RBAC profile document (staffId == Firebase Auth uid)
+//    - uid: string (required, == staffId)
+//    - nombre: string (required, 1..120 chars)
+//    - rol: string (required, 'Administrador' | 'Despachador' | 'Domiciliario')
+//    - activo: bool (required)
+//
+// 2. config/{configId}: Global ERP settings (only configId == 'settings')
+//    - nombreBodega: string (required, 1..120 chars)
+//    - porcentajeOperativo: number (required, 0..100)
+//    - porcentajeUtilidad: number (required, == 100 - porcentajeOperativo)
+//    - tarifaTurnoNoche?: number (>= 0)
+//    - tarifaTurnoMadrugada?: number (>= 0)
+//    - nitBodega?, telefonoBodega?, direccionBodega?, pieComprobante?: string
+//
+// 3. products/{productId}: Inventory catalog items
+//    - sku?: string, nombre: string (required, 1..200)
+//    - costo: number (>= 0, Despachador create fixed to 0)
+//    - precio: number (>= 0)
+//    - stock: number (>= 0), minStock?: number (>= 0)
+//    - activo?: bool, creadoPor?: string, creadoPorId?: string, ultimoMovimientoAltaId?: string, ultimoPedidoId?: string
+//
+// 4. clients/{clientId}: Customers & receivables/advance balances (PII restricted to Admin/Despachador)
+//    - nombre: string (required, 1..200), telefono?, direccion?, ubicacionUrl?: string (<= 500, empty or http(s))
+//    - tarifaTipo?: 'Estándar' | 'Especial', descuentoFijo?: number (0..100), limiteCredito?: number (>= 0)
+//    - saldoCxC: number (>= 0), saldoAFavor: number (>= 0)
+//    - ultimoCreditoPedidoId?, ultimoAbonoMovimientoId?, ultimoAbonoPedidoId?, ultimoAjustePedidoId?: string
+//
+// 5. suppliers/{supplierId}: Vendors & payables (Admin only)
+//    - nombre: string (required, 1..200), contacto?, telefono?: string
+//    - saldoCxP: number (>= 0)
+//
+// 6. orders/{orderId}: Sales dispatches, delivery route order, and payment collection state
+//    - consecutivo: string, estado: 'Pendiente' | 'En Ruta' | 'Entregado' | 'Anulado'
+//    - clienteId?: string|null, clienteNombre?: string, clienteDireccion?: string, clienteTelefono?: string
+//    - ubicacionUrl?: string, observaciones?: string (<= 500), notasEntrega?: string (<= 500)
+//    - domiciliario?: string, domiciliarioId?: string|null, despachadorId?: string, ordenRuta?: int|null
+//    - tipoEntrega?: 'RETIRO_BODEGA' | 'DOMICILIARIO' | 'DELIVERY_APP', deliveryAppPago?: 'CLIENTE' | 'DESPACHO' | null
+//    - total: number (>= 0), totalACobrar?: number (>= 0), saldoAFavorAplicado?: number (>= 0), excedenteSaldoAFavor?: number (>= 0)
+//    - montoPagado: number (>= 0), montoPagadoEfectivo?: number (>= 0), montoPagadoTransferencia?: number (>= 0)
+//    - saldoPendiente: number (>= 0), recaudoEfectivoEntrega?: number (>= 0)
+//    - valorEsperadoEntrega?: number (>= 0), medioEsperadoEntrega?: string
+//    - medioPago?: string, tipoPagoDetalle?: string
+//    - tieneSoportePago?: bool, soporteCargadoEnBodega?: bool, soportePagoSubidoRol?: string|null
+//    - novedadPendiente?: bool, novedadEntrega?: map
+//    - movimientoId?: string, movimientoEntregaId?: string, liquidacionId?: string
+//    - ultimoCambioPor?: string, ultimoCambioPorId?: string
+//
+// 7. paymentProofs/{orderId}: Compressed transfer proof image (jpeg/png/webp data URL <= 450KB)
+//    - orderId: string (required, == document id), dataUrl: string (required), mimeType?, subidoPor?, subidoPorId?, rol?, fecha?
+//
+// 8. movements/{movementId}: Immutable financial & inventory audit ledger (no client update/delete)
+//    - consecutivo?: string, tipo: string (required), monto: number (required)
+//    - costoReposicion?: number, montoOperativo?: number, montoUtilidad?: number
+//    - medioPago?: string, descripcion?: string (<= 1000), observaciones?: string|null (<= 500)
+//    - referenciaId?: string, usuario?: string, rol?: string, fecha?: string
+//
+// 9. courierLocations/{courierId}: Real-time GPS position per courier (courierId == auth.uid)
+//    - uid: string (== courierId), active: bool (required), lat?: number (-90..90), lng?: number (-180..180)
+//    - accuracy?, speed?, heading?: number|null, shiftId?, tipoTurno?, updatedAt?: string
+//
+// 10. shifts/{shiftId}: Courier duty shifts
+//     - domiciliarioId: string (required), domiciliarioNombre?: string
+//     - tipoTurno: 'NOCHE_18_24' | 'MADRUGADA_00_06', estado: 'ACTIVO' | 'FINALIZADO' | 'LIQUIDADO'
+//     - valorTurno: number (>= 0), inicioAt?: string, finAt?: string|null, liquidacionId?: string|null, fechaClave?: string
+//
+// 11. settlements/{settlementId}: Immutable courier payroll settlements (Admin create only; no update/delete)
+//     - consecutivo?: string, domiciliarioId: string (required), domiciliarioNombre?: string
+//     - totalTurnos: number (>= 0), totalDomicilios: number (>= 0), totalPagar: number (>= 0)
+//
+// 12. schedules/{scheduleId}: Weekly shift rosters per employee (uid == employee auth.uid)
+//     - uid: string (required), weekStart: string (YYYY-MM-DD, 10 chars), weekEnd?: string, incluyeLunesFestivo?: bool
+//     - nombre?: string, rol?: string, dias: map (required), notas?: string (<= 500)
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    function signedIn() {
+
+    // =========================================================================
+    // Core Auth & Role Helpers
+    // =========================================================================
+    function isAuthenticated() {
       return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
     }
 
     function staffDocPath(uid) {
@@ -10,7 +94,7 @@ service cloud.firestore {
     }
 
     function hasActiveProfile() {
-      return signedIn()
+      return isAuthenticated()
         && exists(staffDocPath(request.auth.uid))
         && get(staffDocPath(request.auth.uid)).data.get('activo', false) != false
         && get(staffDocPath(request.auth.uid)).data.get('uid', '') == request.auth.uid;
@@ -28,19 +112,197 @@ service cloud.firestore {
       return isAdmin() || isDispatcher() || isCourier();
     }
 
-    function isAssignedCourier() {
-      return isCourier()
-        && resource.data.get('domiciliarioId', '') == request.auth.uid;
+    // =========================================================================
+    // Primitive & Domain Validation Helpers
+    // =========================================================================
+    function numOrZero(val) {
+      return val is number ? val : 0;
     }
 
+    function validStringLength(text, minLen, maxLen) {
+      return text is string && text.size() >= minLen && text.size() <= maxLen;
+    }
+
+    function isValidOptionalUrl(url) {
+      return url is string
+        && url.size() <= 500
+        && (
+          url == ''
+          || (
+            url.size() >= 8
+            && (url[0:7] == 'http://' || url[0:8] == 'https://')
+          )
+        );
+    }
+
+    // O(1) prefix validation (avoids RE2 complexity limits over 450KB base64 strings).
+    function isValidImageDataUrl(val) {
+      return val is string
+        && val.size() > 30
+        && val.size() <= 450000
+        && (
+          val[0:23] == 'data:image/jpeg;base64,'
+          || val[0:22] == 'data:image/png;base64,'
+          || val[0:23] == 'data:image/webp;base64,'
+        );
+    }
+
+    function expectedShiftRate(shiftType) {
+      let configPath = /databases/$(database)/documents/config/settings;
+      let nocheRaw = exists(configPath) ? get(configPath).data.get('tarifaTurnoNoche', 50000) : 50000;
+      let madRaw = exists(configPath) ? get(configPath).data.get('tarifaTurnoMadrugada', 70000) : 70000;
+      return shiftType == 'NOCHE_18_24'
+        ? (nocheRaw is number ? nocheRaw : 50000)
+        : (shiftType == 'MADRUGADA_00_06' ? (madRaw is number ? madRaw : 70000) : -1);
+    }
+
+    function hasPaymentProof(orderId) {
+      return existsAfter(/databases/$(database)/documents/paymentProofs/$(orderId));
+    }
+
+    // =========================================================================
+    // Collection Document Shape Validators (enforced on both create and update)
+    // =========================================================================
     function isValidStaffPayload(staffId) {
-      return request.resource.data.get('uid', '') == staffId
-        && request.resource.data.get('rol', '') in ['Administrador', 'Despachador', 'Domiciliario']
-        && request.resource.data.get('nombre', '') is string
-        && request.resource.data.nombre.size() > 0
-        && request.resource.data.get('activo', null) is bool;
+      let d = request.resource.data;
+      return d.get('uid', '') == staffId
+        && d.get('rol', '') in ['Administrador', 'Despachador', 'Domiciliario']
+        && validStringLength(d.get('nombre', ''), 1, 120)
+        && d.get('activo', null) is bool;
     }
 
+    function isValidConfigPayload(configId) {
+      let d = request.resource.data;
+      return configId == 'settings'
+        && d.get('porcentajeOperativo', -1) is number
+        && d.porcentajeOperativo >= 0
+        && d.porcentajeOperativo <= 100
+        && d.get('porcentajeUtilidad', -1) == 100 - d.porcentajeOperativo
+        && validStringLength(d.get('nombreBodega', ''), 1, 120)
+        && (!('tarifaTurnoNoche' in d)
+          || d.tarifaTurnoNoche == null
+          || (d.tarifaTurnoNoche is number && d.tarifaTurnoNoche >= 0))
+        && (!('tarifaTurnoMadrugada' in d)
+          || d.tarifaTurnoMadrugada == null
+          || (d.tarifaTurnoMadrugada is number && d.tarifaTurnoMadrugada >= 0));
+    }
+
+    function isValidProductPayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('nombre', ''), 1, 200)
+        && (!('costo' in d) || d.costo == null || (d.costo is number && d.costo >= 0))
+        && (!('precio' in d) || d.precio == null || (d.precio is number && d.precio >= 0))
+        && d.get('stock', null) is number
+        && d.stock >= 0
+        && (!('minStock' in d) || d.minStock == null || (d.minStock is number && d.minStock >= 0))
+        && (!('activo' in d) || d.activo == null || d.activo is bool);
+    }
+
+    function isValidClientPayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('nombre', ''), 1, 200)
+        && (!('saldoCxC' in d) || d.saldoCxC == null || (d.saldoCxC is number && d.saldoCxC >= 0))
+        && (!('saldoAFavor' in d) || d.saldoAFavor == null || (d.saldoAFavor is number && d.saldoAFavor >= 0))
+        && (!('tarifaTipo' in d) || d.tarifaTipo == null || d.tarifaTipo in ['Estándar', 'Especial'])
+        && (!('descuentoFijo' in d) || d.descuentoFijo == null || (d.descuentoFijo is number && d.descuentoFijo >= 0 && d.descuentoFijo <= 100))
+        && (!('limiteCredito' in d) || d.limiteCredito == null || (d.limiteCredito is number && d.limiteCredito >= 0))
+        && (!('ubicacionUrl' in d) || d.ubicacionUrl == null || isValidOptionalUrl(d.ubicacionUrl));
+    }
+
+    function isValidClientCreatePayload() {
+      let d = request.resource.data;
+      return isValidClientPayload()
+        && numOrZero(d.get('saldoCxC', 0)) == 0
+        && numOrZero(d.get('saldoAFavor', 0)) == 0
+        && d.get('tarifaTipo', 'Estándar') in ['Estándar', 'Especial']
+        && numOrZero(d.get('descuentoFijo', 0)) >= 0
+        && numOrZero(d.get('descuentoFijo', 0)) <= 100
+        && numOrZero(d.get('limiteCredito', 0)) >= 0
+        && isValidOptionalUrl(d.get('ubicacionUrl', ''));
+    }
+
+    function isValidSupplierPayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('nombre', ''), 1, 200)
+        && numOrZero(d.get('saldoCxP', 0)) >= 0;
+    }
+
+    function isValidOrderPayload() {
+      let d = request.resource.data;
+      return d.get('estado', '') in ['Pendiente', 'En Ruta', 'Entregado', 'Anulado']
+        && numOrZero(d.get('total', 0)) >= 0
+        && numOrZero(d.get('montoPagado', 0)) >= 0
+        && numOrZero(d.get('saldoPendiente', 0)) >= 0
+        && numOrZero(d.get('saldoAFavorAplicado', 0)) >= 0
+        && numOrZero(d.get('excedenteSaldoAFavor', 0)) >= 0
+        && (!('observaciones' in d) || d.observaciones == null || (d.observaciones is string && d.observaciones.size() <= 500))
+        && (!('notasEntrega' in d) || d.notasEntrega == null || (d.notasEntrega is string && d.notasEntrega.size() <= 500))
+        && (!('ubicacionUrl' in d) || d.ubicacionUrl == null || isValidOptionalUrl(d.ubicacionUrl));
+    }
+
+    function isValidPaymentProofPayload(orderId) {
+      let d = request.resource.data;
+      return d.get('orderId', '') == orderId
+        && isValidImageDataUrl(d.get('dataUrl', ''));
+    }
+
+    function isValidMovementPayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('tipo', ''), 1, 60)
+        && d.get('monto', null) is number
+        && (!('observaciones' in d) || d.observaciones == null || (d.observaciones is string && d.observaciones.size() <= 500))
+        && (!('descripcion' in d) || d.descripcion == null || (d.descripcion is string && d.descripcion.size() <= 1000));
+    }
+
+    function isValidCourierLocationPayload(courierId) {
+      let d = request.resource.data;
+      return d.get('uid', '') == courierId
+        && d.get('active', null) is bool
+        && (
+          d.active == false
+          || (
+            d.get('lat', null) is number
+            && d.lat >= -90
+            && d.lat <= 90
+            && d.get('lng', null) is number
+            && d.lng >= -180
+            && d.lng <= 180
+          )
+        );
+    }
+
+    function isValidShiftPayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('domiciliarioId', ''), 1, 128)
+        && d.get('tipoTurno', '') in ['NOCHE_18_24', 'MADRUGADA_00_06']
+        && d.get('estado', '') in ['ACTIVO', 'FINALIZADO', 'LIQUIDADO']
+        && d.get('valorTurno', -1) is number
+        && d.valorTurno >= 0;
+    }
+
+    function isValidSettlementPayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('domiciliarioId', ''), 1, 128)
+        && d.get('totalTurnos', -1) is number
+        && d.totalTurnos >= 0
+        && d.get('totalDomicilios', -1) is number
+        && d.totalDomicilios >= 0
+        && d.get('totalPagar', -1) is number
+        && d.totalPagar >= 0;
+    }
+
+    function isValidSchedulePayload() {
+      let d = request.resource.data;
+      return validStringLength(d.get('uid', ''), 1, 128)
+        && d.get('weekStart', '') is string
+        && d.weekStart.size() == 10
+        && d.get('dias', null) is map
+        && (!('notas' in d) || d.notas == null || (d.notas is string && d.notas.size() <= 500));
+    }
+
+    // =========================================================================
+    // Transactional Financial Split Validators
+    // =========================================================================
     function isValidFinancialSplit(data) {
       return data.get('monto', -1) is number
         && data.monto >= 0
@@ -54,73 +316,54 @@ service cloud.firestore {
     }
 
     function isValidFinancialSplitWithCredit(data) {
+      let favor = numOrZero(data.get('saldoAFavorAplicado', 0));
       return data.get('monto', -1) is number
         && data.monto >= 0
-        && data.get('saldoAFavorAplicado', 0) is number
-        && data.get('saldoAFavorAplicado', 0) >= 0
+        && favor >= 0
         && data.get('costoReposicion', -1) is number
         && data.costoReposicion >= 0
         && data.get('montoOperativo', -1) is number
         && data.montoOperativo >= 0
         && data.get('montoUtilidad', -1) is number
         && data.montoUtilidad >= 0
-        && data.costoReposicion + data.montoOperativo + data.montoUtilidad
-          == data.monto + data.get('saldoAFavorAplicado', 0);
+        && data.costoReposicion + data.montoOperativo + data.montoUtilidad == data.monto + favor;
     }
 
-    function isValidOptionalUrl(url) {
-      return url is string && url.size() <= 500 && (url == '' || url.matches('^https?://.+'));
-    }
-
-    function expectedShiftRate(shiftType) {
-      let configPath = /databases/$(database)/documents/config/settings;
-      return shiftType == 'NOCHE_18_24'
-        ? (exists(configPath) ? get(configPath).data.get('tarifaTurnoNoche', 50000) : 50000)
-        : (shiftType == 'MADRUGADA_00_06'
-          ? (exists(configPath) ? get(configPath).data.get('tarifaTurnoMadrugada', 70000) : 70000)
-          : -1);
-    }
-
-    function hasPaymentProof(orderId) {
-      let proofPath = /databases/$(database)/documents/paymentProofs/$(orderId);
-      return existsAfter(proofPath) || exists(proofPath);
-    }
-
-    // Un despachador solo puede crear un pedido junto con su movimiento de venta vinculado.
+    // =========================================================================
+    // Dispatcher Business Workflow Rules
+    // =========================================================================
     function dispatcherCanCreateOrder(orderId) {
       let movementPath = /databases/$(database)/documents/movements/$(request.resource.data.get('movimientoId', '__missing__'));
+      let d = request.resource.data;
+      let paid = numOrZero(d.get('montoPagado', -1));
+      let transferPaid = numOrZero(d.get('montoPagadoTransferencia', 0));
       return isDispatcher()
-        && request.resource.data.get('despachadorId', '') == request.auth.uid
-        && request.resource.data.get('estado', '') in ['Pendiente', 'Entregado']
-        && request.resource.data.get('montoPagado', -1) is number
-        && request.resource.data.montoPagado >= 0
-        && request.resource.data.get('saldoPendiente', -1) is number
-        && request.resource.data.saldoPendiente >= 0
-        && request.resource.data.get('saldoAFavorAplicado', 0) is number
-        && request.resource.data.get('saldoAFavorAplicado', 0) >= 0
-        && request.resource.data.get('observaciones', '') is string
-        && request.resource.data.get('observaciones', '').size() <= 500
-        && isValidOptionalUrl(request.resource.data.get('ubicacionUrl', ''))
+        && d.get('despachadorId', '') == request.auth.uid
+        && d.get('estado', '') in ['Pendiente', 'Entregado']
+        && d.get('montoPagado', -1) is number
+        && paid >= 0
+        && d.get('saldoPendiente', -1) is number
+        && d.saldoPendiente >= 0
         && (
-          request.resource.data.get('estado', '') != 'Entregado'
-          || request.resource.data.get('medioPago', '') != 'Transferencia'
-          || request.resource.data.get('montoPagado', 0) == 0
-          || existsAfter(/databases/$(database)/documents/paymentProofs/$(orderId))
+          d.get('tieneSoportePago', false) != true
+          || hasPaymentProof(orderId)
         )
-        && request.resource.data.get('movimientoId', null) is string
+        && (
+          d.get('estado', '') != 'Entregado'
+          || (d.get('medioPago', '') != 'Transferencia' && transferPaid == 0)
+          || paid == 0
+          || hasPaymentProof(orderId)
+        )
+        && d.get('movimientoId', null) is string
         && existsAfter(movementPath)
         && getAfter(movementPath).data.get('referenciaId', '') == orderId
         && getAfter(movementPath).data.get('tipo', '') in ['VENTA', 'VENTA_CREDITO'];
     }
 
-    // Un despachador puede registrar nuevos productos en inventario (sin fijar costo de compra ni archivar),
-    // acompañados de su movimiento INVENTARIO_ALTA cuando inicia con stock positivo.
     function dispatcherCanCreateProduct(productId) {
       let movementId = request.resource.data.get('ultimoMovimientoAltaId', '__missing__');
       let movementPath = /databases/$(database)/documents/movements/$(movementId);
       return isDispatcher()
-        && request.resource.data.get('nombre', '') is string
-        && request.resource.data.nombre.size() > 0
         && request.resource.data.get('costo', -1) == 0
         && request.resource.data.get('precio', -1) is number
         && request.resource.data.precio >= 0
@@ -164,7 +407,6 @@ service cloud.firestore {
         && request.resource.data.get('rol', '') == 'Despachador';
     }
 
-    // Un despachador puede disminuir existencias solo dentro de una transacción de venta vinculada.
     function dispatcherDecreasesProductStock(productId) {
       let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoPedidoId', '__missing__'));
       return isDispatcher()
@@ -181,15 +423,15 @@ service cloud.firestore {
         && getAfter(orderPath).data.stockReductions[productId] == resource.data.get('stock', 0) - request.resource.data.stock;
     }
 
-    // Un despachador puede aumentar CxC y/o descontar saldoAFavor del cliente al crear una venta.
     function dispatcherUpdatesClientOnSale(clientId) {
       let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoCreditoPedidoId', '__missing__'));
-      let prevCxC = resource.data.get('saldoCxC', 0);
-      let nextCxC = request.resource.data.get('saldoCxC', prevCxC);
-      let prevFavor = resource.data.get('saldoAFavor', 0);
-      let nextFavor = request.resource.data.get('saldoAFavor', prevFavor);
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
+      let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
+      let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
+      let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
       return isDispatcher()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoCreditoPedidoId'])
+        && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoCreditoPedidoId'])
         && request.resource.data.get('ultimoCreditoPedidoId', null) is string
         && nextCxC is number
         && nextCxC >= prevCxC
@@ -200,33 +442,34 @@ service cloud.firestore {
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('clienteId', '') == clientId
         && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid
-        && getAfter(orderPath).data.get('saldoPendiente', -1) == nextCxC - prevCxC
-        && getAfter(orderPath).data.get('saldoAFavorAplicado', 0) == prevFavor - nextFavor;
+        && numOrZero(getAfter(orderPath).data.get('saldoPendiente', -1)) == nextCxC - prevCxC
+        && numOrZero(getAfter(orderPath).data.get('saldoAFavorAplicado', 0)) == prevFavor - nextFavor;
     }
 
-    // Un despachador puede reducir CxC solo con un movimiento ABONO_CLIENTE en la misma transacción.
     function dispatcherAppliesClientPayment(clientId) {
       let movementPath = /databases/$(database)/documents/movements/$(request.resource.data.get('ultimoAbonoMovimientoId', '__missing__'));
+      let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
       return isDispatcher()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'ultimoAbonoMovimientoId'])
         && request.resource.data.get('ultimoAbonoMovimientoId', null) is string
         && request.resource.data.get('saldoCxC', -1) is number
         && request.resource.data.saldoCxC >= 0
-        && request.resource.data.saldoCxC < resource.data.get('saldoCxC', 0)
+        && request.resource.data.saldoCxC < prevCxC
         && existsAfter(movementPath)
         && getAfter(movementPath).data.get('tipo', '') == 'ABONO_CLIENTE'
         && getAfter(movementPath).data.get('referenciaId', '') == clientId
-        && getAfter(movementPath).data.get('monto', -1) == resource.data.get('saldoCxC', 0) - request.resource.data.saldoCxC;
+        && getAfter(movementPath).data.get('monto', -1) == prevCxC - request.resource.data.saldoCxC;
     }
 
     function dispatcherDeliveryAppUpdatesClient(clientId) {
       let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoAbonoPedidoId', '__missing__'));
-      let prevCxC = resource.data.get('saldoCxC', 0);
-      let nextCxC = request.resource.data.get('saldoCxC', prevCxC);
-      let prevFavor = resource.data.get('saldoAFavor', 0);
-      let nextFavor = request.resource.data.get('saldoAFavor', prevFavor);
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
+      let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
+      let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
+      let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
       return isDispatcher()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
+        && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
         && nextCxC is number
         && nextCxC >= 0
         && nextCxC <= prevCxC
@@ -238,8 +481,8 @@ service cloud.firestore {
         && getAfter(orderPath).data.get('tipoEntrega', '') == 'DELIVERY_APP'
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
         && getAfter(orderPath).data.get('ultimoCambioPorId', '') == request.auth.uid
-        && prevCxC - nextCxC == getAfter(orderPath).data.get('montoPagado', 0) - get(orderPath).data.get('montoPagado', 0)
-        && nextFavor - prevFavor == getAfter(orderPath).data.get('excedenteSaldoAFavor', 0) - get(orderPath).data.get('excedenteSaldoAFavor', 0);
+        && prevCxC - nextCxC == numOrZero(getAfter(orderPath).data.get('montoPagado', 0)) - numOrZero(get(orderPath).data.get('montoPagado', 0))
+        && nextFavor - prevFavor == numOrZero(getAfter(orderPath).data.get('excedenteSaldoAFavor', 0)) - numOrZero(get(orderPath).data.get('excedenteSaldoAFavor', 0));
     }
 
     function dispatcherResolvesNoveltyUpdatesClient(clientId) {
@@ -256,18 +499,17 @@ service cloud.firestore {
         && getAfter(orderPath).data.get('ultimoCambioPorId', '') == request.auth.uid;
     }
 
-    // El movimiento de venta del despachador debe coincidir exactamente con el pedido creado y su reparto.
     function dispatcherRecordsSaleMovement(movementId) {
       let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
-      let coveredTotal = request.resource.data.get('monto', 0) + request.resource.data.get('saldoAFavorAplicado', 0);
+      let coveredTotal = request.resource.data.get('monto', 0) + numOrZero(request.resource.data.get('saldoAFavorAplicado', 0));
       return isDispatcher()
         && isValidFinancialSplitWithCredit(request.resource.data)
         && request.resource.data.get('referenciaId', null) is string
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('movimientoId', '') == movementId
         && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid
-        && getAfter(orderPath).data.get('montoPagado', -1) == request.resource.data.monto
-        && getAfter(orderPath).data.get('saldoAFavorAplicado', 0) == request.resource.data.get('saldoAFavorAplicado', 0)
+        && numOrZero(getAfter(orderPath).data.get('montoPagado', -1)) == request.resource.data.monto
+        && numOrZero(getAfter(orderPath).data.get('saldoAFavorAplicado', 0)) == numOrZero(request.resource.data.get('saldoAFavorAplicado', 0))
         && getAfter(orderPath).data.reparto.costoReposicion == request.resource.data.costoReposicion
         && getAfter(orderPath).data.reparto.montoOperativo == request.resource.data.montoOperativo
         && getAfter(orderPath).data.reparto.montoUtilidad == request.resource.data.montoUtilidad
@@ -304,7 +546,7 @@ service cloud.firestore {
         && request.resource.data.get('referenciaId', null) is string
         && existsAfter(clientPath)
         && getAfter(clientPath).data.get('ultimoAbonoMovimientoId', '') == movementId
-        && get(clientPath).data.get('saldoCxC', 0) - getAfter(clientPath).data.get('saldoCxC', 0) == request.resource.data.monto
+        && numOrZero(get(clientPath).data.get('saldoCxC', 0)) - numOrZero(getAfter(clientPath).data.get('saldoCxC', 0)) == request.resource.data.monto
         && request.resource.data.get('usuario', '') == get(staffDocPath(request.auth.uid)).data.nombre
         && request.resource.data.get('rol', '') == 'Despachador';
     }
@@ -318,7 +560,7 @@ service cloud.firestore {
         && getAfter(orderPath).data.get('tipoEntrega', '') == 'DELIVERY_APP'
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
         && getAfter(orderPath).data.get('movimientoEntregaId', '') == movementId
-        && request.resource.data.monto == getAfter(orderPath).data.montoPagado - get(orderPath).data.get('montoPagado', 0)
+        && request.resource.data.monto == numOrZero(getAfter(orderPath).data.get('montoPagado', 0)) - numOrZero(get(orderPath).data.get('montoPagado', 0))
         && ((request.resource.data.monto > 0 && request.resource.data.get('tipo', '') == 'ABONO_CLIENTE')
           || (request.resource.data.monto == 0 && request.resource.data.get('tipo', '') == 'ENTREGA_CONFIRMADA'))
         && request.resource.data.get('usuario', '') == get(staffDocPath(request.auth.uid)).data.nombre
@@ -357,14 +599,18 @@ service cloud.firestore {
         && request.resource.data.get('rol', '') == get(staffDocPath(request.auth.uid)).data.rol;
     }
 
+    // =========================================================================
+    // Courier & Delivery Lifecycle Rules
+    // =========================================================================
     function courierPaymentUpdatesClient(clientId) {
       let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoAbonoPedidoId', '__missing__'));
-      let prevCxC = resource.data.get('saldoCxC', 0);
-      let nextCxC = request.resource.data.get('saldoCxC', prevCxC);
-      let prevFavor = resource.data.get('saldoAFavor', 0);
-      let nextFavor = request.resource.data.get('saldoAFavor', prevFavor);
+      let changed = request.resource.data.diff(resource.data).affectedKeys();
+      let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
+      let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
+      let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
+      let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
       return isCourier()
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
+        && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
         && nextCxC is number
         && nextCxC >= 0
         && nextCxC <= prevCxC
@@ -375,8 +621,8 @@ service cloud.firestore {
         && getAfter(orderPath).data.get('clienteId', '') == clientId
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
         && getAfter(orderPath).data.get('domiciliarioId', '') == request.auth.uid
-        && prevCxC - nextCxC == getAfter(orderPath).data.get('montoPagado', 0) - get(orderPath).data.get('montoPagado', 0)
-        && nextFavor - prevFavor == getAfter(orderPath).data.get('excedenteSaldoAFavor', 0) - get(orderPath).data.get('excedenteSaldoAFavor', 0);
+        && prevCxC - nextCxC == numOrZero(getAfter(orderPath).data.get('montoPagado', 0)) - numOrZero(get(orderPath).data.get('montoPagado', 0))
+        && nextFavor - prevFavor == numOrZero(getAfter(orderPath).data.get('excedenteSaldoAFavor', 0)) - numOrZero(get(orderPath).data.get('excedenteSaldoAFavor', 0));
     }
 
     function dispatcherStartsRoute() {
@@ -396,6 +642,30 @@ service cloud.firestore {
         && request.resource.data.ordenRuta >= 1;
     }
 
+    function dispatcherAttachesPaymentProof(orderId) {
+      let paidBefore = numOrZero(resource.data.get('montoPagado', 0));
+      let pendingBefore = numOrZero(resource.data.get('saldoPendiente', 0));
+      let d = request.resource.data;
+      return isDispatcher()
+        && resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
+        && d.diff(resource.data).affectedKeys().hasOnly([
+          'tieneSoportePago', 'soporteCargadoEnBodega', 'soportePagoSubidoAt',
+          'soportePagoSubidoPor', 'soportePagoSubidoRol', 'valorEsperadoEntrega',
+          'medioEsperadoEntrega', 'medioPago', 'montoPagadoEfectivo',
+          'montoPagadoTransferencia', 'movimientosAjusteIds',
+          'ultimoCambioPor', 'ultimoCambioPorId'
+        ])
+        && d.get('tieneSoportePago', false) == true
+        && d.get('soporteCargadoEnBodega', false) == true
+        && d.get('soportePagoSubidoRol', '') == 'Despachador'
+        && d.get('ultimoCambioPorId', '') == request.auth.uid
+        && d.get('valorEsperadoEntrega', -1) == pendingBefore
+        && numOrZero(d.get('montoPagadoEfectivo', 0)) >= 0
+        && numOrZero(d.get('montoPagadoTransferencia', 0)) >= 0
+        && numOrZero(d.get('montoPagadoEfectivo', 0)) + numOrZero(d.get('montoPagadoTransferencia', 0)) == paidBefore
+        && hasPaymentProof(orderId);
+    }
+
     function courierStartsRoute() {
       return isCourier()
         && resource.data.get('domiciliarioId', '') == request.auth.uid
@@ -407,53 +677,59 @@ service cloud.firestore {
     function orderDeliveryConfirmValid(orderId) {
       let movementId = request.resource.data.get('movimientoEntregaId', '__missing__');
       let movementPath = /databases/$(database)/documents/movements/$(movementId);
-      let cashBefore = resource.data.get('montoPagadoEfectivo', resource.data.get('medioPago', '') == 'Efectivo' ? resource.data.get('montoPagado', 0) : 0);
-      let transferBefore = resource.data.get('montoPagadoTransferencia', resource.data.get('medioPago', '') == 'Transferencia' ? resource.data.get('montoPagado', 0) : 0);
+      let paidBefore = numOrZero(resource.data.get('montoPagado', 0));
+      let pendingBefore = numOrZero(resource.data.get('saldoPendiente', 0));
+      let recaudoBefore = numOrZero(resource.data.get('recaudoEfectivoEntrega', 0));
+      let cashBefore = ('montoPagadoEfectivo' in resource.data && resource.data.montoPagadoEfectivo is number)
+        ? resource.data.montoPagadoEfectivo
+        : (resource.data.get('medioPago', '') == 'Efectivo' ? paidBefore : 0);
+      let transferBefore = ('montoPagadoTransferencia' in resource.data && resource.data.montoPagadoTransferencia is number)
+        ? resource.data.montoPagadoTransferencia
+        : (resource.data.get('medioPago', '') == 'Transferencia' ? paidBefore : 0);
+      let d = request.resource.data;
       return resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        && d.diff(resource.data).affectedKeys().hasOnly([
           'estado', 'ordenRuta', 'medioPago', 'montoPagado', 'montoPagadoEfectivo',
           'montoPagadoTransferencia', 'recaudoEfectivoEntrega', 'saldoPendiente',
           'fechaEntrega', 'movimientoEntregaId', 'confirmacionValorCompleto',
           'valorRecibidoEntrega', 'medioRecibidoEntrega', 'notasEntrega',
           'novedadPendiente', 'novedadResumen', 'novedadEntrega',
           'excedenteSaldoAFavor', 'movimientoSaldoAFavorId',
-          'tieneSoportePago', 'soportePagoSubidoAt', 'soportePagoSubidoPor',
+          'tieneSoportePago', 'soportePagoSubidoAt', 'soportePagoSubidoPor', 'soportePagoSubidoRol',
           'ultimoCambioPor', 'ultimoCambioPorId'
         ])
-        && request.resource.data.get('estado', '') == 'Entregado'
-        && request.resource.data.get('ordenRuta', null) == null
-        && request.resource.data.get('medioPago', '') in ['Efectivo', 'Transferencia', 'Crédito']
-        && request.resource.data.get('medioRecibidoEntrega', '') in ['Efectivo', 'Transferencia', 'Crédito']
-        && request.resource.data.get('valorRecibidoEntrega', -1) is number
-        && request.resource.data.valorRecibidoEntrega >= 0
-        && request.resource.data.get('excedenteSaldoAFavor', 0) is number
-        && request.resource.data.get('excedenteSaldoAFavor', 0) >= 0
-        && request.resource.data.get('movimientoEntregaId', null) is string
-        && request.resource.data.get('montoPagado', -1) is number
-        && request.resource.data.get('montoPagadoEfectivo', -1) is number
-        && request.resource.data.get('montoPagadoTransferencia', -1) is number
-        && request.resource.data.get('recaudoEfectivoEntrega', -1) is number
-        && request.resource.data.recaudoEfectivoEntrega >= resource.data.get('recaudoEfectivoEntrega', 0)
-        && request.resource.data.montoPagadoEfectivo >= cashBefore
-        && request.resource.data.montoPagadoTransferencia >= transferBefore
-        && request.resource.data.montoPagado == request.resource.data.montoPagadoEfectivo + request.resource.data.montoPagadoTransferencia
-        && request.resource.data.get('saldoPendiente', -1) is number
-        && request.resource.data.saldoPendiente >= 0
-        && request.resource.data.montoPagado >= resource.data.get('montoPagado', 0)
-        && request.resource.data.saldoPendiente <= resource.data.get('saldoPendiente', 0)
-        && request.resource.data.montoPagado - resource.data.get('montoPagado', 0)
-          == resource.data.get('saldoPendiente', 0) - request.resource.data.saldoPendiente
+        && d.get('estado', '') == 'Entregado'
+        && d.get('ordenRuta', null) == null
+        && d.get('medioPago', '') in ['Efectivo', 'Transferencia', 'Crédito']
+        && d.get('medioRecibidoEntrega', '') in ['Efectivo', 'Transferencia', 'Crédito']
+        && d.get('valorRecibidoEntrega', -1) is number
+        && d.valorRecibidoEntrega >= 0
+        && numOrZero(d.get('excedenteSaldoAFavor', 0)) >= 0
+        && d.get('movimientoEntregaId', null) is string
+        && d.get('montoPagado', -1) is number
+        && d.get('montoPagadoEfectivo', -1) is number
+        && d.get('montoPagadoTransferencia', -1) is number
+        && d.get('recaudoEfectivoEntrega', -1) is number
+        && d.recaudoEfectivoEntrega >= recaudoBefore
+        && d.montoPagadoEfectivo >= cashBefore
+        && d.montoPagadoTransferencia >= transferBefore
+        && d.montoPagado == d.montoPagadoEfectivo + d.montoPagadoTransferencia
+        && d.get('saldoPendiente', -1) is number
+        && d.saldoPendiente >= 0
+        && d.montoPagado >= paidBefore
+        && d.saldoPendiente <= pendingBefore
+        && d.montoPagado - paidBefore == pendingBefore - d.saldoPendiente
         && (
-          request.resource.data.medioRecibidoEntrega != 'Transferencia'
+          d.medioRecibidoEntrega != 'Transferencia'
+          || d.valorRecibidoEntrega == 0
           || hasPaymentProof(orderId)
         )
         && existsAfter(movementPath)
         && getAfter(movementPath).data.get('referenciaId', '') == orderId
-        && getAfter(movementPath).data.get('monto', -1) == request.resource.data.montoPagado - resource.data.get('montoPagado', 0)
+        && getAfter(movementPath).data.get('monto', -1) == d.montoPagado - paidBefore
         && getAfter(movementPath).data.get('tipo', '') in ['ABONO_CLIENTE', 'ENTREGA_CONFIRMADA'];
     }
 
-    // Un domiciliario solo puede cerrar un pedido asignado junto con su movimiento de entrega vinculado.
     function courierCanConfirmOrder(orderId) {
       return isCourier()
         && resource.data.get('domiciliarioId', '') == request.auth.uid
@@ -467,37 +743,37 @@ service cloud.firestore {
     }
 
     function dispatcherResolvesOrderNovelty(orderId) {
+      let d = request.resource.data;
       return isDispatcher()
         && resource.data.get('novedadPendiente', false) == true
         && resource.data.get('estado', '') != 'Anulado'
-        && request.resource.data.get('novedadPendiente', true) == false
-        && request.resource.data.get('estado', '') == resource.data.get('estado', '')
-        && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+        && d.get('novedadPendiente', true) == false
+        && d.get('estado', '') == resource.data.get('estado', '')
+        && d.diff(resource.data).affectedKeys().hasOnly([
           'clienteId', 'clienteNombre', 'clienteTelefono', 'clienteDireccion',
           'total', 'totalACobrar', 'descuentoUnico', 'medioPago',
           'montoPagado', 'montoPagadoEfectivo', 'montoPagadoTransferencia',
           'recaudoEfectivoEntrega', 'saldoPendiente', 'excedenteSaldoAFavor',
           'reparto', 'novedadPendiente', 'novedadResumen', 'novedadEntrega',
           'ultimoAjustePor', 'ultimoAjusteAt', 'ultimoCambioPor', 'ultimoCambioPorId',
-          'tieneSoportePago', 'soportePagoSubidoAt', 'soportePagoSubidoPor',
+          'tieneSoportePago', 'soportePagoSubidoAt', 'soportePagoSubidoPor', 'soportePagoSubidoRol',
           'movimientoSaldoAFavorId', 'movimientosAjusteIds'
         ])
-        && request.resource.data.get('total', -1) is number
-        && request.resource.data.total >= 0
-        && request.resource.data.get('totalACobrar', -1) is number
-        && request.resource.data.totalACobrar >= 0
-        && request.resource.data.get('montoPagado', -1) is number
-        && request.resource.data.montoPagado >= 0
-        && request.resource.data.get('saldoPendiente', -1) is number
-        && request.resource.data.saldoPendiente >= 0
-        && request.resource.data.get('excedenteSaldoAFavor', 0) is number
-        && request.resource.data.get('excedenteSaldoAFavor', 0) >= 0
-        && request.resource.data.get('medioPago', '') in ['Efectivo', 'Transferencia', 'Crédito']
-        && request.resource.data.get('montoPagadoEfectivo', -1) is number
-        && request.resource.data.get('montoPagadoTransferencia', -1) is number
-        && request.resource.data.montoPagado == request.resource.data.montoPagadoEfectivo + request.resource.data.montoPagadoTransferencia
+        && d.get('total', -1) is number
+        && d.total >= 0
+        && d.get('totalACobrar', -1) is number
+        && d.totalACobrar >= 0
+        && d.get('montoPagado', -1) is number
+        && d.montoPagado >= 0
+        && d.get('saldoPendiente', -1) is number
+        && d.saldoPendiente >= 0
+        && numOrZero(d.get('excedenteSaldoAFavor', 0)) >= 0
+        && d.get('medioPago', '') in ['Efectivo', 'Transferencia', 'Crédito']
+        && d.get('montoPagadoEfectivo', -1) is number
+        && d.get('montoPagadoTransferencia', -1) is number
+        && d.montoPagado == d.montoPagadoEfectivo + d.montoPagadoTransferencia
         && (
-          request.resource.data.get('montoPagadoTransferencia', 0) == 0
+          numOrZero(d.get('montoPagadoTransferencia', 0)) == 0
           || hasPaymentProof(orderId)
         );
     }
@@ -511,16 +787,38 @@ service cloud.firestore {
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
         && getAfter(orderPath).data.get('movimientoEntregaId', '') == movementId
         && getAfter(orderPath).data.get('domiciliarioId', '') == request.auth.uid
-        && request.resource.data.monto == getAfter(orderPath).data.montoPagado - get(orderPath).data.get('montoPagado', 0)
+        && request.resource.data.monto == numOrZero(getAfter(orderPath).data.get('montoPagado', 0)) - numOrZero(get(orderPath).data.get('montoPagado', 0))
         && ((request.resource.data.monto > 0 && request.resource.data.get('tipo', '') == 'ABONO_CLIENTE')
           || (request.resource.data.monto == 0 && request.resource.data.get('tipo', '') == 'ENTREGA_CONFIRMADA'))
         && request.resource.data.get('usuario', '') == get(staffDocPath(request.auth.uid)).data.nombre
         && request.resource.data.get('rol', '') == 'Domiciliario';
     }
 
+    function courierCanCreateShift() {
+      return isCourier()
+        && request.resource.data.get('domiciliarioId', '') == request.auth.uid
+        && request.resource.data.get('domiciliarioNombre', '') == get(staffDocPath(request.auth.uid)).data.nombre
+        && request.resource.data.get('tipoTurno', '') in ['NOCHE_18_24', 'MADRUGADA_00_06']
+        && request.resource.data.get('estado', '') == 'ACTIVO'
+        && request.resource.data.get('liquidacionId', null) == null
+        && request.resource.data.get('valorTurno', -1) == expectedShiftRate(request.resource.data.tipoTurno);
+    }
+
+    function courierCanEndShift() {
+      return isCourier()
+        && resource.data.get('domiciliarioId', '') == request.auth.uid
+        && resource.data.get('estado', '') == 'ACTIVO'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'finAt'])
+        && request.resource.data.get('estado', '') == 'FINALIZADO'
+        && request.resource.data.get('finAt', null) is string;
+    }
+
+    // =========================================================================
+    // Collection Match Rules
+    // =========================================================================
+
     match /staff/{staffId} {
-      allow get: if signedIn()
-        && (request.auth.uid == staffId || isAdmin() || isDispatcher());
+      allow get: if isOwner(staffId) || isAdmin() || isDispatcher();
       allow list: if isAdmin() || isDispatcher();
       allow create, update: if isAdmin() && isValidStaffPayload(staffId);
       allow delete: if false;
@@ -528,68 +826,62 @@ service cloud.firestore {
 
     match /config/{configId} {
       allow read: if isEmployee();
-      allow create, update: if isAdmin()
-        && configId == 'settings'
-        && request.resource.data.get('porcentajeOperativo', -1) is number
-        && request.resource.data.porcentajeOperativo >= 0
-        && request.resource.data.porcentajeOperativo <= 100
-        && request.resource.data.get('porcentajeUtilidad', -1) == 100 - request.resource.data.porcentajeOperativo
-        && request.resource.data.get('nombreBodega', '') is string
-        && request.resource.data.nombreBodega.size() > 0
-        && (!('tarifaTurnoNoche' in request.resource.data)
-          || (request.resource.data.tarifaTurnoNoche is number && request.resource.data.tarifaTurnoNoche >= 0))
-        && (!('tarifaTurnoMadrugada' in request.resource.data)
-          || (request.resource.data.tarifaTurnoMadrugada is number && request.resource.data.tarifaTurnoMadrugada >= 0));
+      allow create, update: if isAdmin() && isValidConfigPayload(configId);
       allow delete: if false;
     }
 
     match /products/{productId} {
       allow read: if isAdmin() || isDispatcher();
-      allow create: if isAdmin() || dispatcherCanCreateProduct(productId);
-      allow update: if isAdmin() || dispatcherDecreasesProductStock(productId);
-      allow delete: if isAdmin() && resource.data.get('stock', 0) == 0;
+      allow create: if (isAdmin() || dispatcherCanCreateProduct(productId))
+        && isValidProductPayload();
+      allow update: if (isAdmin() || dispatcherDecreasesProductStock(productId))
+        && isValidProductPayload();
+      allow delete: if isAdmin() && numOrZero(resource.data.get('stock', 0)) == 0;
     }
 
     match /clients/{clientId} {
+      // PII (phone, address, GPS URL, balances) is strictly hidden from Domiciliario reads.
       allow get, list: if isAdmin() || isDispatcher();
-      allow create: if (isAdmin() || isDispatcher())
-        && request.resource.data.get('saldoCxC', 0) == 0
-        && request.resource.data.get('saldoAFavor', 0) == 0
-        && request.resource.data.get('nombre', '') is string
-        && request.resource.data.nombre.size() > 0
-        && request.resource.data.get('tarifaTipo', 'Estándar') in ['Estándar', 'Especial']
-        && request.resource.data.get('descuentoFijo', 0) is number
-        && request.resource.data.get('descuentoFijo', 0) >= 0
-        && request.resource.data.get('descuentoFijo', 0) <= 100
-        && request.resource.data.get('limiteCredito', 0) is number
-        && request.resource.data.get('limiteCredito', 0) >= 0
-        && isValidOptionalUrl(request.resource.data.get('ubicacionUrl', ''));
-      allow update: if isAdmin()
-        || dispatcherUpdatesClientOnSale(clientId)
-        || dispatcherAppliesClientPayment(clientId)
-        || dispatcherDeliveryAppUpdatesClient(clientId)
-        || dispatcherResolvesNoveltyUpdatesClient(clientId)
-        || courierPaymentUpdatesClient(clientId);
+      allow create: if (isAdmin() || isDispatcher()) && isValidClientCreatePayload();
+      allow update: if (
+          isAdmin()
+          || dispatcherUpdatesClientOnSale(clientId)
+          || dispatcherAppliesClientPayment(clientId)
+          || dispatcherDeliveryAppUpdatesClient(clientId)
+          || dispatcherResolvesNoveltyUpdatesClient(clientId)
+          || courierPaymentUpdatesClient(clientId)
+        )
+        && isValidClientPayload();
       allow delete: if isAdmin()
-        && resource.data.get('saldoCxC', 0) == 0
-        && resource.data.get('saldoAFavor', 0) == 0;
+        && numOrZero(resource.data.get('saldoCxC', 0)) == 0
+        && numOrZero(resource.data.get('saldoAFavor', 0)) == 0;
     }
 
     match /suppliers/{supplierId} {
-      allow read, create, update: if isAdmin();
-      allow delete: if isAdmin() && resource.data.get('saldoCxP', 0) == 0;
+      allow read: if isAdmin();
+      allow create: if isAdmin() && isValidSupplierPayload() && numOrZero(request.resource.data.get('saldoCxP', 0)) == 0;
+      allow update: if isAdmin() && isValidSupplierPayload();
+      allow delete: if isAdmin() && numOrZero(resource.data.get('saldoCxP', 0)) == 0;
     }
 
     match /orders/{orderId} {
-      allow get, list: if isAdmin() || isDispatcher() || isAssignedCourier();
-      allow create: if isAdmin() || dispatcherCanCreateOrder(orderId);
-      allow update: if isAdmin()
-        || dispatcherStartsRoute()
-        || dispatcherUpdatesRouteOrder()
-        || dispatcherCanConfirmDeliveryAppOrder(orderId)
-        || dispatcherResolvesOrderNovelty(orderId)
-        || courierStartsRoute()
-        || courierCanConfirmOrder(orderId);
+      // Direct field equality required by Firestore static query analyzer for courier list queries.
+      allow get, list: if isAdmin()
+        || isDispatcher()
+        || (isCourier() && resource.data.domiciliarioId == request.auth.uid);
+      allow create: if (isAdmin() || dispatcherCanCreateOrder(orderId))
+        && isValidOrderPayload();
+      allow update: if (
+          isAdmin()
+          || dispatcherStartsRoute()
+          || dispatcherUpdatesRouteOrder()
+          || dispatcherAttachesPaymentProof(orderId)
+          || dispatcherCanConfirmDeliveryAppOrder(orderId)
+          || dispatcherResolvesOrderNovelty(orderId)
+          || courierStartsRoute()
+          || courierCanConfirmOrder(orderId)
+        )
+        && isValidOrderPayload();
       allow delete: if isAdmin() && resource.data.get('estado', '') == 'Anulado';
     }
 
@@ -597,96 +889,76 @@ service cloud.firestore {
       allow get: if isAdmin()
         || isDispatcher()
         || (isCourier()
-          && get(/databases/$(database)/documents/orders/$(orderId)).data.get('domiciliarioId', '') == request.auth.uid);
+          && exists(/databases/$(database)/documents/orders/$(orderId))
+          && get(/databases/$(database)/documents/orders/$(orderId)).data.domiciliarioId == request.auth.uid);
       allow list: if isAdmin() || isDispatcher();
       allow create, update: if (
           isAdmin()
           || isDispatcher()
           || (isCourier()
-            && getAfter(/databases/$(database)/documents/orders/$(orderId)).data.get('domiciliarioId', '') == request.auth.uid)
+            && exists(/databases/$(database)/documents/orders/$(orderId))
+            && get(/databases/$(database)/documents/orders/$(orderId)).data.domiciliarioId == request.auth.uid)
         )
-        && request.resource.data.get('orderId', '') == orderId
-        && request.resource.data.get('dataUrl', '') is string
-        && request.resource.data.dataUrl.size() > 30
-        && request.resource.data.dataUrl.size() <= 450000
-        && request.resource.data.dataUrl.matches('^data:image/(jpeg|png|webp);base64,.+');
+        && isValidPaymentProofPayload(orderId);
       allow delete: if isAdmin();
     }
 
     match /movements/{movementId} {
       allow read: if isAdmin();
-      allow create: if isAdmin()
-        || dispatcherRecordsSaleMovement(movementId)
-        || dispatcherRecordsDeliveryAppExpense(movementId)
-        || dispatcherRecordsClientAbono(movementId)
-        || dispatcherRecordsDeliveryAppConfirmMovement(movementId)
-        || dispatcherRecordsOrderAdjustmentMovement()
-        || dispatcherRecordsInventoryInit(movementId)
-        || employeeRecordsClientSaldoAFavorMovement()
-        || courierCanRecordDeliveryMovement(movementId);
-      // Libro de auditoría inmutable desde el cliente.
+      allow create: if (
+          isAdmin()
+          || dispatcherRecordsSaleMovement(movementId)
+          || dispatcherRecordsDeliveryAppExpense(movementId)
+          || dispatcherRecordsClientAbono(movementId)
+          || dispatcherRecordsDeliveryAppConfirmMovement(movementId)
+          || dispatcherRecordsOrderAdjustmentMovement()
+          || dispatcherRecordsInventoryInit(movementId)
+          || employeeRecordsClientSaldoAFavorMovement()
+          || courierCanRecordDeliveryMovement(movementId)
+        )
+        && isValidMovementPayload();
+      // Financial and inventory audit ledger is append-only (immutable).
       allow update, delete: if false;
     }
 
     match /courierLocations/{courierId} {
-      allow get: if isAdmin() || (isCourier() && request.auth.uid == courierId);
+      allow get: if isAdmin() || (isCourier() && isOwner(courierId));
       allow list: if isAdmin();
       allow create, update: if isCourier()
-        && request.auth.uid == courierId
-        && request.resource.data.get('uid', '') == request.auth.uid
-        && request.resource.data.get('active', null) is bool
-        && (
-          request.resource.data.active == false
-          || (
-            request.resource.data.get('lat', null) is number
-            && request.resource.data.lat >= -90
-            && request.resource.data.lat <= 90
-            && request.resource.data.get('lng', null) is number
-            && request.resource.data.lng >= -180
-            && request.resource.data.lng <= 180
-          )
-        );
+        && isOwner(courierId)
+        && isValidCourierLocationPayload(courierId);
       allow delete: if isAdmin();
     }
 
     match /shifts/{shiftId} {
+      // Direct field equality required by Firestore static query analyzer for courier list queries.
       allow get, list: if isAdmin()
-        || (isCourier() && resource.data.get('domiciliarioId', '') == request.auth.uid);
-      allow create: if isAdmin()
-        || (
-          isCourier()
-          && request.resource.data.get('domiciliarioId', '') == request.auth.uid
-          && request.resource.data.get('domiciliarioNombre', '') == get(staffDocPath(request.auth.uid)).data.nombre
-          && request.resource.data.get('tipoTurno', '') in ['NOCHE_18_24', 'MADRUGADA_00_06']
-          && request.resource.data.get('estado', '') == 'ACTIVO'
-          && request.resource.data.get('liquidacionId', null) == null
-          && request.resource.data.get('valorTurno', -1) == expectedShiftRate(request.resource.data.tipoTurno)
-        );
-      allow update: if isAdmin()
-        || (
-          isCourier()
-          && resource.data.get('domiciliarioId', '') == request.auth.uid
-          && resource.data.get('estado', '') == 'ACTIVO'
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'finAt'])
-          && request.resource.data.get('estado', '') == 'FINALIZADO'
-          && request.resource.data.get('finAt', null) is string
-        );
+        || (isCourier() && resource.data.domiciliarioId == request.auth.uid);
+      allow create: if (isAdmin() || courierCanCreateShift()) && isValidShiftPayload();
+      allow update: if (isAdmin() || courierCanEndShift()) && isValidShiftPayload();
       allow delete: if isAdmin() && resource.data.get('estado', '') != 'LIQUIDADO';
     }
 
     match /settlements/{settlementId} {
+      // Direct field equality required by Firestore static query analyzer for courier list queries.
       allow get, list: if isAdmin()
-        || (isCourier() && resource.data.get('domiciliarioId', '') == request.auth.uid);
-      allow create: if isAdmin();
+        || (isCourier() && resource.data.domiciliarioId == request.auth.uid);
+      allow create: if isAdmin() && isValidSettlementPayload();
+      // Settlements are immutable payroll records once created.
       allow update, delete: if false;
     }
 
     match /schedules/{scheduleId} {
+      // Direct field equality required by Firestore static query analyzer for dispatcher/courier list queries.
       allow get, list: if isAdmin()
-        || ((isDispatcher() || isCourier()) && resource.data.get('uid', '') == request.auth.uid);
-      allow create, update, delete: if isAdmin();
+        || ((isDispatcher() || isCourier()) && resource.data.uid == request.auth.uid);
+      allow create, update: if isAdmin() && isValidSchedulePayload();
+      allow delete: if isAdmin();
     }
 
-    // Toda ruta no declarada queda denegada por defecto.
+    // Deny all undeclared paths by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
   }
 }
