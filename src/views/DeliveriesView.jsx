@@ -42,7 +42,8 @@ import {
   getOrderExpectedDeliveryCollection,
   isActiveDeliveryOrder,
   isWithinPeriod,
-  nextConsecutivo
+  nextConsecutivo,
+  sanitizeLocationUrl
 } from '../utils';
 import { compressPaymentProofImage } from '../utils/imageProof';
 
@@ -71,6 +72,18 @@ export default function DeliveriesView({
   const [filterCourierId, setFilterCourierId] = useState('ALL');
   const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
   const [confirmDeleteAnnulledOrder, setConfirmDeleteAnnulledOrder] = useState(null);
+  const [editAnnulledOrder, setEditAnnulledOrder] = useState(null);
+  const [annulledForm, setAnnulledForm] = useState({
+    clienteId: '',
+    clienteNombre: '',
+    clienteDireccion: '',
+    clienteTelefono: '',
+    domiciliarioId: '',
+    domicilioCosto: '0',
+    ubicacionUrl: '',
+    observaciones: '',
+    notasEntrega: ''
+  });
 
   const [deliverModalOrder, setDeliverModalOrder] = useState(null);
   const [confirmMode, setConfirmMode] = useState('COMPLETO');
@@ -442,16 +455,21 @@ export default function DeliveriesView({
         const finalAmount =
           finalMethod === 'Crédito' ? 0 : Math.max(0, Math.round(deliverEffectiveAmount));
 
-        const cashBefore =
-          Number(
-            liveOrder.montoPagadoEfectivo ??
-              (liveOrder.medioPago === 'Efectivo' ? liveOrder.montoPagado : 0)
-          ) || 0;
+        let cashBefore =
+          typeof liveOrder.montoPagadoEfectivo === 'number'
+            ? liveOrder.montoPagadoEfectivo
+            : liveOrder.medioPago === 'Efectivo'
+              ? paidBefore
+              : 0;
         const transferBefore =
-          Number(
-            liveOrder.montoPagadoTransferencia ??
-              (liveOrder.medioPago === 'Transferencia' ? liveOrder.montoPagado : 0)
-          ) || 0;
+          typeof liveOrder.montoPagadoTransferencia === 'number'
+            ? liveOrder.montoPagadoTransferencia
+            : liveOrder.medioPago === 'Transferencia'
+              ? paidBefore
+              : 0;
+        if (Math.round(cashBefore + transferBefore) !== paidBefore) {
+          cashBefore = Math.max(0, paidBefore - transferBefore);
+        }
 
         let nextSaldoPendiente = pendingBefore;
         let nextMontoPagado = paidBefore;
@@ -1240,6 +1258,132 @@ export default function DeliveriesView({
     }
   };
 
+  const openEditAnnulledModal = (order) => {
+    if (!isAdmin || !order || order.estado !== 'Anulado') return;
+    const courierKey =
+      order.tipoEntrega === 'DELIVERY_APP'
+        ? '__DELIVERY_APP__'
+        : order.domiciliarioId || '';
+    setEditAnnulledOrder(order);
+    setAnnulledForm({
+      clienteId: order.clienteId || '',
+      clienteNombre: order.clienteNombre || 'Cliente Mostrador',
+      clienteDireccion: order.clienteDireccion || '',
+      clienteTelefono: order.clienteTelefono || '',
+      domiciliarioId: courierKey,
+      domicilioCosto: String(Math.max(0, Math.round(Number(order.domicilioCosto) || 0))),
+      ubicacionUrl: order.ubicacionUrl || '',
+      observaciones: order.observaciones || '',
+      notasEntrega: order.notasEntrega || ''
+    });
+  };
+
+  const handleUpdateAnnulledOrder = async (event) => {
+    event.preventDefault();
+    if (!isAdmin || !editAnnulledOrder) return;
+
+    const cleanClientName = annulledForm.clienteNombre.trim();
+    if (!cleanClientName) {
+      return showToast('El nombre del cliente es obligatorio', 'warning');
+    }
+    const domCost = Math.round(Number(annulledForm.domicilioCosto) || 0);
+    if (!Number.isFinite(domCost) || domCost < 0) {
+      return showToast('El costo de domicilio debe ser mayor o igual a cero', 'warning');
+    }
+    const cleanUrl = sanitizeLocationUrl(annulledForm.ubicacionUrl);
+    if (cleanUrl === null) {
+      return showToast(
+        'La URL de ubicación es inválida (debe iniciar con http:// o https://)',
+        'warning'
+      );
+    }
+
+    const isApp = annulledForm.domiciliarioId === '__DELIVERY_APP__';
+    const assignedCourier =
+      !isApp && annulledForm.domiciliarioId
+        ? couriersList.find((c) => c.id === annulledForm.domiciliarioId) || null
+        : null;
+    if (annulledForm.domiciliarioId && !isApp && !assignedCourier) {
+      return showToast('El domiciliario seleccionado no existe', 'warning');
+    }
+
+    const nextTipoEntrega = isApp
+      ? 'DELIVERY_APP'
+      : assignedCourier
+        ? 'DOMICILIARIO'
+        : 'RETIRO_BODEGA';
+    const domiciliarioNombre = isApp
+      ? 'Delivery App'
+      : assignedCourier
+        ? assignedCourier.nombre
+        : 'Retiro en Bodega';
+    const nextDomiciliarioId = assignedCourier ? assignedCourier.id : null;
+    const cleanObs = annulledForm.observaciones.trim().slice(0, 500);
+    const cleanNotasEntrega = annulledForm.notasEntrega.trim().slice(0, 500);
+
+    setSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const orderRef = getDocRef('orders', editAnnulledOrder.id);
+      const auditRef = doc(getColRef('movements'));
+
+      await runTransaction(db, async (tx) => {
+        const liveSnap = await tx.get(orderRef);
+        if (!liveSnap.exists()) throw new Error('El despacho ya no existe');
+        const liveOrder = liveSnap.data();
+        if (liveOrder.estado !== 'Anulado') {
+          throw new Error('Solo se pueden editar entregas marcadas como Anulado');
+        }
+
+        tx.update(orderRef, {
+          clienteId: annulledForm.clienteId || null,
+          clienteNombre: cleanClientName.slice(0, 200),
+          clienteDireccion: annulledForm.clienteDireccion.trim().slice(0, 250),
+          clienteTelefono: annulledForm.clienteTelefono.trim().slice(0, 40),
+          domiciliarioId: nextDomiciliarioId,
+          domiciliario: domiciliarioNombre,
+          tipoEntrega: nextTipoEntrega,
+          domicilioCosto: domCost,
+          ubicacionUrl: cleanUrl,
+          observaciones: cleanObs,
+          notasEntrega: cleanNotasEntrega,
+          estado: 'Anulado',
+          ordenRuta: null,
+          novedadPendiente: false,
+          ultimoAjustePor: activeOperator.nombre,
+          ultimoAjusteAt: nowIso,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
+        });
+
+        tx.set(auditRef, {
+          consecutivo: nextConsecutivo('EDI'),
+          tipo: 'EDICION_PEDIDO_ANULADO',
+          descripcion: `Edición de despacho anulado ${liveOrder.consecutivo || editAnnulledOrder.id} (${cleanClientName})`,
+          observaciones: cleanNotasEntrega,
+          monto: 0,
+          costoReposicion: 0,
+          montoOperativo: 0,
+          montoUtilidad: 0,
+          medioPago: 'Sistema',
+          usuario: activeOperator.nombre,
+          rol: 'Administrador',
+          fecha: nowIso,
+          referenciaId: orderRef.id
+        });
+      });
+
+      const code = editAnnulledOrder.consecutivo || editAnnulledOrder.id;
+      setEditAnnulledOrder(null);
+      showToast(`Entrega anulada ${code} actualizada y auditada`);
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible editar la entrega anulada'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const renderGpsStatusBadge = () => {
     const status = shiftControls?.gpsStatus || 'idle';
     if (status === 'active') {
@@ -1789,14 +1933,24 @@ export default function DeliveriesView({
                       </button>
                     )}
                     {isAdmin && o.estado === 'Anulado' && (
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => setConfirmDeleteAnnulledOrder(o)}
-                        className="px-3 py-2 bg-rose-600/20 text-rose-200 border border-rose-500/40 text-xs font-bold rounded-xl hover:bg-rose-600/35 inline-flex items-center gap-1"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" /> Borrar
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => openEditAnnulledModal(o)}
+                          className="px-3 py-2 bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" /> Editar
+                        </button>
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => setConfirmDeleteAnnulledOrder(o)}
+                          className="px-3 py-2 bg-rose-600/20 text-rose-200 border border-rose-500/40 text-xs font-bold rounded-xl hover:bg-rose-600/35 inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" /> Borrar
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
@@ -2343,6 +2497,205 @@ export default function DeliveriesView({
         confirmLabel="Sí, Anular"
         busy={saving}
       />
+
+      {isAdmin && (
+        <Modal
+          isOpen={!!editAnnulledOrder}
+          onClose={() => !saving && setEditAnnulledOrder(null)}
+          title={`Editar Entrega Anulada · ${editAnnulledOrder?.consecutivo || ''}`}
+        >
+          {editAnnulledOrder && (
+            <form onSubmit={handleUpdateAnnulledOrder} className="space-y-4">
+              <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 text-xs text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <span>
+                  El estado se mantiene en <strong>Anulado</strong> para proteger el stock y los contra-asientos contables.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = editAnnulledOrder;
+                    setEditAnnulledOrder(null);
+                    setConfirmDeleteAnnulledOrder(target);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-600/25 hover:bg-rose-600/40 border border-rose-500/40 text-rose-200 font-bold whitespace-nowrap inline-flex items-center gap-1 self-start sm:self-auto"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Eliminar definitivo
+                </button>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  Vincular cliente del catálogo
+                </label>
+                <select
+                  value={annulledForm.clienteId}
+                  onChange={(e) => {
+                    const nextId = e.target.value;
+                    const chosen = nextId ? clients.find((c) => c.id === nextId) : null;
+                    setAnnulledForm((prev) => ({
+                      ...prev,
+                      clienteId: nextId,
+                      clienteNombre: chosen ? chosen.nombre : prev.clienteNombre,
+                      clienteTelefono: chosen ? chosen.telefono || '' : prev.clienteTelefono,
+                      clienteDireccion: chosen ? chosen.direccion || '' : prev.clienteDireccion,
+                      ubicacionUrl: chosen?.ubicacionUrl || prev.ubicacionUrl
+                    }));
+                  }}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                >
+                  <option value="">Cliente Mostrador / Manual</option>
+                  {clients.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.nombre}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-400 block mb-1">
+                    Nombre en el registro *
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    maxLength={200}
+                    value={annulledForm.clienteNombre}
+                    onChange={(e) =>
+                      setAnnulledForm((prev) => ({ ...prev, clienteNombre: e.target.value }))
+                    }
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-400 block mb-1">
+                    Teléfono
+                  </label>
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={annulledForm.clienteTelefono}
+                    onChange={(e) =>
+                      setAnnulledForm((prev) => ({ ...prev, clienteTelefono: e.target.value }))
+                    }
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  Dirección
+                </label>
+                <input
+                  type="text"
+                  maxLength={250}
+                  value={annulledForm.clienteDireccion}
+                  onChange={(e) =>
+                    setAnnulledForm((prev) => ({ ...prev, clienteDireccion: e.target.value }))
+                  }
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-400 block mb-1">
+                    Domiciliario / Tipo de entrega
+                  </label>
+                  <select
+                    value={annulledForm.domiciliarioId}
+                    onChange={(e) =>
+                      setAnnulledForm((prev) => ({ ...prev, domiciliarioId: e.target.value }))
+                    }
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                  >
+                    <option value="">Retiro en Bodega</option>
+                    <option value="__DELIVERY_APP__">Delivery App (Externo)</option>
+                    {couriersList.map((c) => (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-400 block mb-1">
+                    Costo Domicilio ($)
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    step="1"
+                    value={annulledForm.domicilioCosto}
+                    onChange={(e) =>
+                      setAnnulledForm((prev) => ({ ...prev, domicilioCosto: e.target.value }))
+                    }
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  URL Ubicación (Maps / Waze)
+                </label>
+                <input
+                  type="url"
+                  maxLength={500}
+                  value={annulledForm.ubicacionUrl}
+                  onChange={(e) =>
+                    setAnnulledForm((prev) => ({ ...prev, ubicacionUrl: e.target.value }))
+                  }
+                  placeholder="https://maps.app.goo.gl/... (opcional)"
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  Observaciones del despacho
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={500}
+                  value={annulledForm.observaciones}
+                  onChange={(e) =>
+                    setAnnulledForm((prev) => ({ ...prev, observaciones: e.target.value }))
+                  }
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white resize-y"
+                />
+              </div>
+
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  Motivo / Notas de anulación
+                </label>
+                <textarea
+                  rows={2}
+                  maxLength={500}
+                  value={annulledForm.notasEntrega}
+                  onChange={(e) =>
+                    setAnnulledForm((prev) => ({ ...prev, notasEntrega: e.target.value }))
+                  }
+                  placeholder="Anota el motivo de la anulación o aclaraciones..."
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white resize-y"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={saving}
+                className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white font-bold rounded-xl"
+              >
+                {saving ? 'Guardando cambios...' : 'Guardar Cambios'}
+              </button>
+            </form>
+          )}
+        </Modal>
+      )}
 
       <ConfirmModal
         isOpen={!!confirmDeleteAnnulledOrder}

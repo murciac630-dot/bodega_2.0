@@ -35,7 +35,8 @@ rules_version = '2';
 //
 // 6. orders/{orderId}: Sales dispatches, delivery route order, and payment collection state
 //    - consecutivo (immutable), fecha (immutable), despachadorId (immutable), movimientoId (immutable)
-//    - estado: 'Pendiente' | 'En Ruta' | 'Entregado' | 'Anulado' (Anulado cannot be updated)
+//    - estado: 'Pendiente' | 'En Ruta' | 'Entregado' | 'Anulado'
+//    - Annulled orders: Administrador may edit (keeping estado == 'Anulado') or delete; Despachador/Domiciliario cannot modify.
 //    - items?: list (<= 100), productIds?: list (<= 100)
 //    - clienteId?: string|null, clienteNombre? (<= 200), clienteDireccion? (<= 250), clienteTelefono? (<= 40)
 //    - ubicacionUrl?: string, observaciones?: string (<= 500), notasEntrega?: string (<= 500)
@@ -78,14 +79,6 @@ service cloud.firestore {
     // =========================================================================
     // Shared Auth, Role, Attribution & Primitive Helpers (Root Scope Only)
     // =========================================================================
-    function isAuthenticated() {
-      return request.auth != null;
-    }
-
-    function isOwner(userId) {
-      return isAuthenticated() && request.auth.uid == userId;
-    }
-
     function staffDocPath(uid) {
       return /databases/$(database)/documents/staff/$(uid);
     }
@@ -95,42 +88,28 @@ service cloud.firestore {
     }
 
     // Requires caller to verify exists(staffDocPath(uid)) first.
-    function staffProfileMatchesRole(uid, role) {
-      let profile = get(staffDocPath(uid)).data;
-      return profile.get('activo', false) != false
-        && profile.get('uid', '') == uid
-        && profile.get('rol', '') == role;
+    function activeStaffRole(uid) {
+      let p = get(staffDocPath(uid)).data;
+      return (p.get('activo', false) != false && p.get('uid', '') == uid)
+        ? p.get('rol', '')
+        : '';
     }
 
-    function hasRole(role) {
-      return isAuthenticated()
-        && exists(staffDocPath(request.auth.uid))
-        && staffProfileMatchesRole(request.auth.uid, role);
+    function callerRole() {
+      return (request.auth != null && exists(staffDocPath(request.auth.uid)))
+        ? activeStaffRole(request.auth.uid)
+        : '';
     }
 
-    function isActiveRole(uid, role) {
+    function isActiveCourier(uid) {
       return uid is string
         && uid.size() > 0
         && exists(staffDocPath(uid))
-        && staffProfileMatchesRole(uid, role);
+        && activeStaffRole(uid) == 'Domiciliario';
     }
 
-    function isAdmin() { return hasRole('Administrador'); }
-    function isDispatcher() { return hasRole('Despachador'); }
-    function isCourier() { return hasRole('Domiciliario'); }
-
-    // Requires caller to verify exists(staffDocPath(uid)) first.
-    function isEmployeeProfile(uid) {
-      let profile = get(staffDocPath(uid)).data;
-      return profile.get('activo', false) != false
-        && profile.get('uid', '') == uid
-        && profile.get('rol', '') in ['Administrador', 'Despachador', 'Domiciliario'];
-    }
-
-    function isEmployee() {
-      return isAuthenticated()
-        && exists(staffDocPath(request.auth.uid))
-        && isEmployeeProfile(request.auth.uid);
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
     }
 
     function actorAttributionMatches(data) {
@@ -179,10 +158,10 @@ service cloud.firestore {
           && d.get('activo', null) is bool;
       }
 
-      allow get: if isOwner(staffId) || isAdmin() || isDispatcher();
-      allow list: if isAdmin() || isDispatcher();
-      allow create: if isAdmin() && isValidStaffPayload(staffId);
-      allow update: if isAdmin()
+      allow get: if isOwner(staffId) || callerRole() in ['Administrador', 'Despachador'];
+      allow list: if callerRole() in ['Administrador', 'Despachador'];
+      allow create: if callerRole() == 'Administrador' && isValidStaffPayload(staffId);
+      allow update: if callerRole() == 'Administrador'
         && isValidStaffPayload(staffId)
         && request.resource.data.uid == resource.data.uid
         && !(staffId == request.auth.uid
@@ -215,8 +194,8 @@ service cloud.firestore {
           && (!('pieComprobante' in d) || isValidOptionalString(d.pieComprobante, 500));
       }
 
-      allow read: if isEmployee();
-      allow create, update: if isAdmin() && isValidConfigPayload(configId);
+      allow read: if callerRole() in ['Administrador', 'Despachador', 'Domiciliario'];
+      allow create, update: if callerRole() == 'Administrador' && isValidConfigPayload(configId);
       allow delete: if false;
     }
 
@@ -249,8 +228,7 @@ service cloud.firestore {
         let d = request.resource.data;
         let movementId = d.get('ultimoMovimientoAltaId', null);
         let movementPath = /databases/$(database)/documents/movements/$(safeId(movementId));
-        return isDispatcher()
-          && d.keys().hasOnly([
+        return d.keys().hasOnly([
             'sku', 'nombre', 'costo', 'precio', 'stock', 'minStock',
             'activo', 'creadoPor', 'creadoPorId', 'ultimoMovimientoAltaId'
           ])
@@ -287,8 +265,7 @@ service cloud.firestore {
       function dispatcherDecreasesProductStock(prodId) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoPedidoId', null)));
         let prevStock = numOrZero(resource.data.get('stock', 0));
-        return isDispatcher()
-          && resource.data.get('activo', true) != false
+        return resource.data.get('activo', true) != false
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'ultimoPedidoId'])
           && request.resource.data.get('ultimoPedidoId', null) is string
           && request.resource.data.ultimoPedidoId != resource.data.get('ultimoPedidoId', '')
@@ -299,13 +276,23 @@ service cloud.firestore {
           && productStockReductionMatchesOrder(orderPath, prodId, prevStock - request.resource.data.stock);
       }
 
-      allow read: if isAdmin() || isDispatcher();
-      allow create: if (isAdmin() || dispatcherCanCreateProduct(productId))
-        && isValidProductPayload();
+      function canCreateProduct(prodId) {
+        let role = callerRole();
+        return isValidProductPayload()
+          && (role == 'Administrador' || (role == 'Despachador' && dispatcherCanCreateProduct(prodId)));
+      }
+
+      function canUpdateProduct(prodId) {
+        let role = callerRole();
+        return (role == 'Administrador' && isValidProductPayload())
+          || (role == 'Despachador' && dispatcherDecreasesProductStock(prodId));
+      }
+
+      allow read: if callerRole() in ['Administrador', 'Despachador'];
+      allow create: if canCreateProduct(productId);
       // Partial stock deductions skip full-doc checks so legacy product docs never block POS sales.
-      allow update: if (isAdmin() && isValidProductPayload())
-        || dispatcherDecreasesProductStock(productId);
-      allow delete: if isAdmin() && numOrZero(resource.data.get('stock', 0)) == 0;
+      allow update: if canUpdateProduct(productId);
+      allow delete: if callerRole() == 'Administrador' && numOrZero(resource.data.get('stock', 0)) == 0;
     }
 
     // =========================================================================
@@ -352,15 +339,13 @@ service cloud.firestore {
           && numOrZero(ord.get('saldoAFavorAplicado', 0)) == favorDelta;
       }
 
-      function dispatcherUpdatesClientOnSale(targetClientId) {
+      function dispatcherUpdatesClientOnSale(targetClientId, changed) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoCreditoPedidoId', null)));
-        let changed = request.resource.data.diff(resource.data).affectedKeys();
         let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
         let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
         let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
         let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
-        return isDispatcher()
-          && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoCreditoPedidoId'])
+        return changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoCreditoPedidoId'])
           && request.resource.data.get('ultimoCreditoPedidoId', null) is string
           && nextCxC is number
           && nextCxC >= prevCxC
@@ -380,11 +365,10 @@ service cloud.firestore {
           && mov.get('monto', -1) == cxcPaid;
       }
 
-      function dispatcherAppliesClientPayment(targetClientId) {
+      function dispatcherAppliesClientPayment(targetClientId, changed) {
         let movementPath = /databases/$(database)/documents/movements/$(safeId(request.resource.data.get('ultimoAbonoMovimientoId', null)));
         let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
-        return isDispatcher()
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'ultimoAbonoMovimientoId'])
+        return changed.hasOnly(['saldoCxC', 'ultimoAbonoMovimientoId'])
           && request.resource.data.get('ultimoAbonoMovimientoId', null) is string
           && request.resource.data.get('saldoCxC', -1) is number
           && request.resource.data.saldoCxC >= 0
@@ -409,15 +393,13 @@ service cloud.firestore {
           && favorAdded == numOrZero(afterOrd.get('excedenteSaldoAFavor', 0)) - numOrZero(beforeOrd.get('excedenteSaldoAFavor', 0));
       }
 
-      function dispatcherDeliveryAppUpdatesClient(targetClientId) {
+      function dispatcherDeliveryAppUpdatesClient(targetClientId, changed) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoAbonoPedidoId', null)));
-        let changed = request.resource.data.diff(resource.data).affectedKeys();
         let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
         let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
         let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
         let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
-        return isDispatcher()
-          && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
+        return changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
           && nextCxC is number
           && nextCxC >= 0
           && nextCxC <= prevCxC
@@ -436,8 +418,7 @@ service cloud.firestore {
         let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
         let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
         let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
-        return isCourier()
-          && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
+        return changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAbonoPedidoId'])
           && nextCxC is number
           && nextCxC >= 0
           && nextCxC <= prevCxC
@@ -461,15 +442,13 @@ service cloud.firestore {
           && favorDelta == numOrZero(afterOrd.get('excedenteSaldoAFavor', 0)) - numOrZero(beforeOrd.get('excedenteSaldoAFavor', 0));
       }
 
-      function dispatcherResolvesNoveltyUpdatesClient(targetClientId) {
+      function dispatcherResolvesNoveltyUpdatesClient(targetClientId, changed) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoAjustePedidoId', null)));
-        let changed = request.resource.data.diff(resource.data).affectedKeys();
         let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
         let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
         let prevFavor = numOrZero(resource.data.get('saldoAFavor', 0));
         let nextFavor = ('saldoAFavor' in changed) ? request.resource.data.get('saldoAFavor', prevFavor) : prevFavor;
-        return isDispatcher()
-          && changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAjustePedidoId'])
+        return changed.hasOnly(['saldoCxC', 'saldoAFavor', 'ultimoAjustePedidoId'])
           && request.resource.data.get('ultimoAjustePedidoId', null) is string
           && nextCxC is number
           && nextCxC >= 0
@@ -480,16 +459,29 @@ service cloud.firestore {
           && clientNoveltyOrderMatches(orderPath, targetClientId, nextCxC - prevCxC, nextFavor - prevFavor);
       }
 
-      allow get, list: if isAdmin() || isDispatcher();
-      allow create: if (isAdmin() || isDispatcher()) && isValidClientCreatePayload();
+      function dispatcherCanUpdateClient(targetClientId) {
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return ('ultimoCreditoPedidoId' in changed)
+          ? dispatcherUpdatesClientOnSale(targetClientId, changed)
+          : (('ultimoAbonoMovimientoId' in changed)
+            ? dispatcherAppliesClientPayment(targetClientId, changed)
+            : (('ultimoAbonoPedidoId' in changed)
+              ? dispatcherDeliveryAppUpdatesClient(targetClientId, changed)
+              : (('ultimoAjustePedidoId' in changed) && dispatcherResolvesNoveltyUpdatesClient(targetClientId, changed))));
+      }
+
+      function canUpdateClient(targetClientId) {
+        let role = callerRole();
+        return (role == 'Administrador' && isValidClientPayload())
+          || (role == 'Despachador' && dispatcherCanUpdateClient(targetClientId))
+          || (role == 'Domiciliario' && courierPaymentUpdatesClient(targetClientId));
+      }
+
+      allow get, list: if callerRole() in ['Administrador', 'Despachador'];
+      allow create: if callerRole() in ['Administrador', 'Despachador'] && isValidClientCreatePayload();
       // Balance-only transactional updates skip full-doc checks so legacy client docs never block operations.
-      allow update: if (isAdmin() && isValidClientPayload())
-        || dispatcherUpdatesClientOnSale(clientId)
-        || dispatcherAppliesClientPayment(clientId)
-        || dispatcherDeliveryAppUpdatesClient(clientId)
-        || dispatcherResolvesNoveltyUpdatesClient(clientId)
-        || courierPaymentUpdatesClient(clientId);
-      allow delete: if isAdmin()
+      allow update: if canUpdateClient(clientId);
+      allow delete: if callerRole() == 'Administrador'
         && numOrZero(resource.data.get('saldoCxC', 0)) == 0
         && numOrZero(resource.data.get('saldoAFavor', 0)) == 0;
     }
@@ -507,16 +499,16 @@ service cloud.firestore {
           && numOrZero(d.get('saldoCxP', 0)) >= 0;
       }
 
-      allow read: if isAdmin();
-      allow create: if isAdmin()
+      allow read: if callerRole() == 'Administrador';
+      allow create: if callerRole() == 'Administrador'
         && isValidSupplierPayload()
         && numOrZero(request.resource.data.get('saldoCxP', 0)) == 0;
-      allow update: if isAdmin() && isValidSupplierPayload();
-      allow delete: if isAdmin() && numOrZero(resource.data.get('saldoCxP', 0)) == 0;
+      allow update: if callerRole() == 'Administrador' && isValidSupplierPayload();
+      allow delete: if callerRole() == 'Administrador' && numOrZero(resource.data.get('saldoCxP', 0)) == 0;
     }
 
     // =========================================================================
-    // 6. Orders (All functions <= 6 let bindings, localized to orders match)
+    // 6. Orders (Single callerRole() + State Dispatch: <= 8 lets, < 500 exprs)
     // =========================================================================
     match /orders/{orderId} {
       function hasPaymentProof(targetOrderId) {
@@ -524,15 +516,12 @@ service cloud.firestore {
       }
 
       function orderImmutableFieldsUnchanged() {
-        let d = request.resource.data;
-        return (!('consecutivo' in resource.data) || d.get('consecutivo', '') == resource.data.consecutivo)
-          && (!('fecha' in resource.data) || d.get('fecha', '') == resource.data.fecha)
-          && (!('despachadorId' in resource.data) || d.get('despachadorId', '') == resource.data.despachadorId)
-          && (!('movimientoId' in resource.data) || d.get('movimientoId', '') == resource.data.movimientoId);
+        return !request.resource.data.diff(resource.data).affectedKeys().hasAny([
+          'consecutivo', 'fecha', 'despachadorId', 'movimientoId'
+        ]);
       }
 
-      function isValidOrderCreatePayload() {
-        let d = request.resource.data;
+      function isValidOrderCreatePayload(d) {
         return d.keys().size() <= 75
           && d.get('estado', '') in ['Pendiente', 'En Ruta', 'Entregado', 'Anulado']
           && numOrZero(d.get('total', 0)) >= 0
@@ -540,15 +529,15 @@ service cloud.firestore {
           && numOrZero(d.get('saldoPendiente', 0)) >= 0
           && numOrZero(d.get('saldoAFavorAplicado', 0)) >= 0
           && numOrZero(d.get('excedenteSaldoAFavor', 0)) >= 0
-          && (!('clienteNombre' in d) || isValidOptionalString(d.clienteNombre, 200))
-          && (!('clienteDireccion' in d) || isValidOptionalString(d.clienteDireccion, 250))
-          && (!('clienteTelefono' in d) || isValidOptionalString(d.clienteTelefono, 40))
-          && (!('motivoDescuento' in d) || isValidOptionalString(d.motivoDescuento, 250))
-          && (!('items' in d) || d.items == null || (d.items is list && d.items.size() <= 100))
-          && (!('productIds' in d) || d.productIds == null || (d.productIds is list && d.productIds.size() <= 100))
-          && (!('observaciones' in d) || isValidOptionalString(d.observaciones, 500))
-          && (!('notasEntrega' in d) || isValidOptionalString(d.notasEntrega, 500))
-          && (!('ubicacionUrl' in d) || d.ubicacionUrl == null || isValidOptionalUrl(d.ubicacionUrl));
+          && isValidOptionalString(d.get('clienteNombre', null), 200)
+          && isValidOptionalString(d.get('clienteDireccion', null), 250)
+          && isValidOptionalString(d.get('clienteTelefono', null), 40)
+          && isValidOptionalString(d.get('motivoDescuento', null), 250)
+          && (d.get('items', null) == null || (d.items is list && d.items.size() <= 100))
+          && (d.get('productIds', null) == null || (d.productIds is list && d.productIds.size() <= 100))
+          && isValidOptionalString(d.get('observaciones', null), 500)
+          && isValidOptionalString(d.get('notasEntrega', null), 500)
+          && (d.get('ubicacionUrl', null) == null || isValidOptionalUrl(d.ubicacionUrl));
       }
 
       function isValidOrderUpdateBase() {
@@ -581,13 +570,7 @@ service cloud.firestore {
           && d.saldoPendiente >= 0
           && totalVal == toCollectVal + favorUsed
           && toCollectVal == paid + d.saldoPendiente
-          && paid == cashPaid + transferPaid
-          && (
-            d.get('estado', '') != 'Entregado'
-            || (d.get('medioPago', '') != 'Transferencia' && transferPaid == 0)
-            || paid == 0
-            || hasPaymentProof(orderId)
-          );
+          && paid == cashPaid + transferPaid;
       }
 
       // Requires caller to verify existsAfter(movementPath) first.
@@ -609,73 +592,61 @@ service cloud.firestore {
         let clientPath = /databases/$(database)/documents/clients/$(safeId(d.get('clienteId', null)));
         let gastoPath = /databases/$(database)/documents/movements/$(safeId(d.get('movimientoGastoDomicilioId', null)));
         let gastoDomi = numOrZero(d.get('costoDomicilioDespacho', 0));
+        let needsProof = d.get('tieneSoportePago', false) == true
+          || (d.get('estado', '') == 'Entregado'
+            && numOrZero(d.get('montoPagado', 0)) > 0
+            && (d.get('medioPago', '') == 'Transferencia' || numOrZero(d.get('montoPagadoTransferencia', 0)) > 0));
         return (
             (d.saldoPendiente == 0 && numOrZero(d.get('saldoAFavorAplicado', 0)) == 0)
-            || (
-              d.get('clienteId', null) is string
-              && existsAfter(clientPath)
-              && getAfter(clientPath).data.get('ultimoCreditoPedidoId', '') == targetOrderId
-            )
+              ? true
+              : (d.get('clienteId', null) is string
+                && existsAfter(clientPath)
+                && getAfter(clientPath).data.get('ultimoCreditoPedidoId', '') == targetOrderId)
           )
           && (
-            d.get('tipoEntrega', '') != 'DELIVERY_APP'
-            || d.get('deliveryAppPago', '') != 'DESPACHO'
-            || gastoDomi == 0
-            || (
-              d.get('movimientoGastoDomicilioId', null) is string
-              && existsAfter(gastoPath)
-              && orderCreateGastoMatches(gastoPath, gastoDomi)
-            )
+            (d.get('tipoEntrega', '') == 'DELIVERY_APP' && d.get('deliveryAppPago', '') == 'DESPACHO' && gastoDomi > 0)
+              ? (d.get('movimientoGastoDomicilioId', null) is string
+                && existsAfter(gastoPath)
+                && orderCreateGastoMatches(gastoPath, gastoDomi))
+              : true
           )
-          && (
-            d.get('tieneSoportePago', false) != true
-            || hasPaymentProof(targetOrderId)
-          )
+          && (needsProof ? hasPaymentProof(targetOrderId) : true)
           && d.get('movimientoId', null) is string
           && existsAfter(movementPath)
           && orderCreateMovementMatches(movementPath, targetOrderId);
       }
 
-      function dispatcherCanCreateOrder(targetOrderId) {
-        let d = request.resource.data;
-        return isDispatcher()
-          && d.get('despachadorId', '') == request.auth.uid
-          && d.get('despachador', '') == staffName(request.auth.uid)
-          && actorAttributionMatches(d)
+      function dispatcherCanCreateOrder(targetOrderId, d) {
+        let callerName = staffName(request.auth.uid);
+        return d.get('despachadorId', '') == request.auth.uid
+          && d.get('despachador', '') == callerName
+          && d.get('ultimoCambioPorId', '') == request.auth.uid
+          && d.get('ultimoCambioPor', '') == callerName
           && d.get('estado', '') in ['Pendiente', 'Entregado']
           && d.get('items', null) is list
           && d.items.size() >= 1
-          && d.items.size() <= 100
-          && (d.get('domiciliarioId', null) == null || isActiveRole(d.domiciliarioId, 'Domiciliario'))
+          && (d.get('domiciliarioId', null) == null || isActiveCourier(d.domiciliarioId))
           && orderCreateAmountsValid(d)
           && orderCreateCrossDocsValid(targetOrderId, d);
       }
 
-      function dispatcherStartsRoute() {
-        return isDispatcher()
-          && resource.data.get('estado', '') == 'Pendiente'
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'ultimoCambioPor', 'ultimoCambioPorId'])
-          && request.resource.data.get('estado', '') == 'En Ruta'
-          && actorAttributionMatches(request.resource.data);
+      function dispatcherStartsRoute(d) {
+        return resource.data.get('estado', '') == 'Pendiente'
+          && d.get('estado', '') == 'En Ruta'
+          && actorAttributionMatches(d);
       }
 
-      function dispatcherUpdatesRouteOrder() {
-        return isDispatcher()
-          && resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly([
-            'ordenRuta', 'ordenRutaActualizadoAt', 'ultimoCambioPor', 'ultimoCambioPorId'
-          ])
-          && request.resource.data.get('ordenRuta', 0) is int
-          && request.resource.data.ordenRuta >= 1
-          && actorAttributionMatches(request.resource.data);
+      function dispatcherUpdatesRouteOrder(d) {
+        return resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
+          && d.get('ordenRuta', 0) is int
+          && d.ordenRuta >= 1
+          && actorAttributionMatches(d);
       }
 
-      function dispatcherAttachesPaymentProof(targetOrderId) {
+      function dispatcherAttachesPaymentProof(targetOrderId, d) {
         let paidBefore = numOrZero(resource.data.get('montoPagado', 0));
         let pendingBefore = numOrZero(resource.data.get('saldoPendiente', 0));
-        let d = request.resource.data;
-        return isDispatcher()
-          && resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
+        return resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
           && d.diff(resource.data).affectedKeys().hasOnly([
             'tieneSoportePago', 'soporteCargadoEnBodega', 'soportePagoSubidoAt',
             'soportePagoSubidoPor', 'soportePagoSubidoRol', 'valorEsperadoEntrega',
@@ -695,13 +666,11 @@ service cloud.firestore {
           && hasPaymentProof(targetOrderId);
       }
 
-      function courierStartsRoute() {
-        return isCourier()
-          && resource.data.get('domiciliarioId', '') == request.auth.uid
-          && resource.data.get('estado', '') == 'Pendiente'
-          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'ultimoCambioPor', 'ultimoCambioPorId'])
-          && request.resource.data.get('estado', '') == 'En Ruta'
-          && actorAttributionMatches(request.resource.data);
+      function courierStartsRoute(d) {
+        return resource.data.get('estado', '') == 'Pendiente'
+          && d.diff(resource.data).affectedKeys().hasOnly(['estado', 'ultimoCambioPor', 'ultimoCambioPorId'])
+          && d.get('estado', '') == 'En Ruta'
+          && actorAttributionMatches(d);
       }
 
       function orderDeliveryConfirmFieldsValid(d, paidBefore, pendingBefore, paidDelta, excedenteDelta) {
@@ -794,26 +763,13 @@ service cloud.firestore {
           && orderDeliveryMovMatches(movementPath, targetOrderId, paidDelta);
       }
 
-      function orderDeliveryConfirmValid(targetOrderId) {
-        let d = request.resource.data;
+      function orderDeliveryConfirmValid(targetOrderId, d) {
         let paidBefore = numOrZero(resource.data.get('montoPagado', 0));
         let pendingBefore = numOrZero(resource.data.get('saldoPendiente', 0));
         let paidDelta = numOrZero(d.get('montoPagado', -1)) - paidBefore;
         let excedenteDelta = numOrZero(d.get('excedenteSaldoAFavor', 0)) - numOrZero(resource.data.get('excedenteSaldoAFavor', 0));
         return orderDeliveryConfirmFieldsValid(d, paidBefore, pendingBefore, paidDelta, excedenteDelta)
           && orderDeliveryConfirmCrossDocsValid(targetOrderId, d, paidDelta, excedenteDelta);
-      }
-
-      function courierCanConfirmOrder(targetOrderId) {
-        return isCourier()
-          && resource.data.get('domiciliarioId', '') == request.auth.uid
-          && orderDeliveryConfirmValid(targetOrderId);
-      }
-
-      function dispatcherCanConfirmDeliveryAppOrder(targetOrderId) {
-        return isDispatcher()
-          && resource.data.get('tipoEntrega', '') == 'DELIVERY_APP'
-          && orderDeliveryConfirmValid(targetOrderId);
       }
 
       function noveltyOrderAccountingValid(d) {
@@ -865,11 +821,8 @@ service cloud.firestore {
           );
       }
 
-      function dispatcherResolvesOrderNovelty(targetOrderId) {
-        let d = request.resource.data;
-        return isDispatcher()
-          && resource.data.get('novedadPendiente', false) == true
-          && resource.data.get('estado', '') != 'Anulado'
+      function dispatcherResolvesOrderNovelty(targetOrderId, d) {
+        return resource.data.get('novedadPendiente', false) == true
           && d.get('novedadPendiente', true) == false
           && d.get('estado', '') == resource.data.get('estado', '')
           && d.diff(resource.data).affectedKeys().hasOnly([
@@ -888,26 +841,59 @@ service cloud.firestore {
           && noveltyOrderClientAndProofValid(targetOrderId, d);
       }
 
+      function dispatcherCanUpdateOrder(targetOrderId) {
+        let d = request.resource.data;
+        let changed = d.diff(resource.data).affectedKeys();
+        return changed.hasOnly(['estado', 'ultimoCambioPor', 'ultimoCambioPorId'])
+          ? dispatcherStartsRoute(d)
+          : (changed.hasOnly(['ordenRuta', 'ordenRutaActualizadoAt', 'ultimoCambioPor', 'ultimoCambioPorId'])
+            ? dispatcherUpdatesRouteOrder(d)
+            : ((resource.data.get('novedadPendiente', false) == true && d.get('novedadPendiente', true) == false)
+              ? dispatcherResolvesOrderNovelty(targetOrderId, d)
+              : ((d.get('estado', '') == 'Entregado')
+                ? (resource.data.get('tipoEntrega', '') == 'DELIVERY_APP' && orderDeliveryConfirmValid(targetOrderId, d))
+                : dispatcherAttachesPaymentProof(targetOrderId, d))));
+      }
+
+      function courierCanUpdateOrder(targetOrderId) {
+        let d = request.resource.data;
+        return resource.data.get('domiciliarioId', '') == request.auth.uid
+          && (
+            d.get('estado', '') == 'En Ruta'
+              ? courierStartsRoute(d)
+              : orderDeliveryConfirmValid(targetOrderId, d)
+          );
+      }
+
+      function canCreateOrder(targetOrderId) {
+        let role = callerRole();
+        let d = request.resource.data;
+        return isValidOrderCreatePayload(d)
+          && (role == 'Administrador'
+            ? true
+            : (role == 'Despachador' && dispatcherCanCreateOrder(targetOrderId, d)));
+      }
+
+      function canUpdateOrder(targetOrderId) {
+        let role = callerRole();
+        let isAnnulled = resource.data.get('estado', '') == 'Anulado';
+        return orderImmutableFieldsUnchanged()
+          && isValidOrderUpdateBase()
+          && (
+            role == 'Domiciliario'
+              ? (!isAnnulled && courierCanUpdateOrder(targetOrderId))
+              : (role == 'Despachador'
+                ? (!isAnnulled && dispatcherCanUpdateOrder(targetOrderId))
+                : (role == 'Administrador' && (!isAnnulled || request.resource.data.get('estado', '') == 'Anulado')))
+          );
+      }
+
       // Direct field equality required by Firestore static query analyzer for courier list queries.
-      allow get, list: if isAdmin()
-        || isDispatcher()
-        || (isCourier() && resource.data.domiciliarioId == request.auth.uid);
-      allow create: if (isAdmin() || dispatcherCanCreateOrder(orderId))
-        && isValidOrderCreatePayload();
-      allow update: if resource.data.get('estado', '') != 'Anulado'
-        && orderImmutableFieldsUnchanged()
-        && (
-          isAdmin()
-          || dispatcherStartsRoute()
-          || dispatcherUpdatesRouteOrder()
-          || dispatcherAttachesPaymentProof(orderId)
-          || dispatcherCanConfirmDeliveryAppOrder(orderId)
-          || dispatcherResolvesOrderNovelty(orderId)
-          || courierStartsRoute()
-          || courierCanConfirmOrder(orderId)
-        )
-        && isValidOrderUpdateBase();
-      allow delete: if isAdmin() && resource.data.get('estado', '') == 'Anulado';
+      allow get, list: if callerRole() in ['Administrador', 'Despachador']
+        || (callerRole() == 'Domiciliario' && resource.data.domiciliarioId == request.auth.uid);
+      allow create: if canCreateOrder(orderId);
+      allow update: if canUpdateOrder(orderId);
+      allow delete: if callerRole() == 'Administrador' && resource.data.get('estado', '') == 'Anulado';
     }
 
     // =========================================================================
@@ -926,7 +912,7 @@ service cloud.firestore {
           );
       }
 
-      function isValidPaymentProofPayload(targetOrderId) {
+      function isValidPaymentProofPayload(targetOrderId, expectedRole) {
         let d = request.resource.data;
         return d.keys().hasOnly([
             'orderId', 'dataUrl', 'mimeType', 'subidoPor', 'subidoPorId', 'rol', 'fecha'
@@ -935,7 +921,7 @@ service cloud.firestore {
           && isValidImageDataUrl(d.get('dataUrl', ''))
           && d.get('subidoPorId', '') == request.auth.uid
           && d.get('subidoPor', '') == staffName(request.auth.uid)
-          && d.get('rol', '') == get(staffDocPath(request.auth.uid)).data.get('rol', '')
+          && d.get('rol', '') == expectedRole
           && (!('mimeType' in d) || d.mimeType in ['image/jpeg', 'image/png', 'image/webp'])
           && (!('fecha' in d) || validStringLength(d.fecha, 10, 40));
       }
@@ -949,9 +935,7 @@ service cloud.firestore {
 
       function canCourierWriteProof(targetOrderId) {
         let orderPath = /databases/$(database)/documents/orders/$(targetOrderId);
-        return isCourier()
-          && exists(orderPath)
-          && courierOwnsActiveProofOrder(orderPath);
+        return exists(orderPath) && courierOwnsActiveProofOrder(orderPath);
       }
 
       // Requires caller to verify exists(orderPath) first.
@@ -963,28 +947,34 @@ service cloud.firestore {
 
       function canDispatcherWriteProof(targetOrderId) {
         let orderPath = /databases/$(database)/documents/orders/$(targetOrderId);
-        return isDispatcher()
+        return (!exists(orderPath)
+            && existsAfter(orderPath)
+            && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid)
+          || (exists(orderPath) && dispatcherCanWriteExistingOrderProof(orderPath));
+      }
+
+      function canWriteProof(targetOrderId) {
+        let role = callerRole();
+        return role in ['Administrador', 'Despachador', 'Domiciliario']
+          && isValidPaymentProofPayload(targetOrderId, role)
           && (
-            (!exists(orderPath)
-              && existsAfter(orderPath)
-              && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid)
-            || (exists(orderPath) && dispatcherCanWriteExistingOrderProof(orderPath))
+            role == 'Administrador'
+            || (role == 'Despachador' && canDispatcherWriteProof(targetOrderId))
+            || (role == 'Domiciliario' && canCourierWriteProof(targetOrderId))
           );
       }
 
-      allow get: if isAdmin()
-        || isDispatcher()
-        || (isCourier()
+      allow get: if callerRole() in ['Administrador', 'Despachador']
+        || (callerRole() == 'Domiciliario'
           && exists(/databases/$(database)/documents/orders/$(orderId))
           && get(/databases/$(database)/documents/orders/$(orderId)).data.domiciliarioId == request.auth.uid);
-      allow list: if isAdmin() || isDispatcher();
-      allow create, update: if (isAdmin() || canDispatcherWriteProof(orderId) || canCourierWriteProof(orderId))
-        && isValidPaymentProofPayload(orderId);
-      allow delete: if isAdmin();
+      allow list: if callerRole() in ['Administrador', 'Despachador'];
+      allow create, update: if canWriteProof(orderId);
+      allow delete: if callerRole() == 'Administrador';
     }
 
     // =========================================================================
-    // 8. Financial & Inventory Audit Ledger (Append-Only)
+    // 8. Financial & Inventory Audit Ledger (Append-Only, tipo-Dispatched)
     // =========================================================================
     match /movements/{movementId} {
       function isValidMovementPayload() {
@@ -1031,12 +1021,9 @@ service cloud.firestore {
           && prod.get('stock', -1) == stockNew;
       }
 
-      function dispatcherRecordsInventoryInit(movId) {
-        let d = request.resource.data;
+      function dispatcherRecordsInventoryInit(movId, d) {
         let productPath = /databases/$(database)/documents/products/$(safeId(d.get('referenciaId', null)));
-        return isDispatcher()
-          && d.get('tipo', '') == 'INVENTARIO_ALTA'
-          && d.get('referenciaId', null) is string
+        return d.get('referenciaId', null) is string
           && d.get('monto', -1) == 0
           && d.get('costoReposicion', -1) == 0
           && d.get('montoOperativo', -1) == 0
@@ -1063,12 +1050,10 @@ service cloud.firestore {
           && ord.reparto.montoUtilidad == d.montoUtilidad;
       }
 
-      function dispatcherRecordsSaleMovement(movId) {
-        let d = request.resource.data;
+      function dispatcherRecordsSaleMovement(movId, d) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
         let coveredTotal = numOrZero(d.get('monto', 0)) + numOrZero(d.get('saldoAFavorAplicado', 0));
-        return isDispatcher()
-          && isValidFinancialSplitWithCredit(d)
+        return isValidFinancialSplitWithCredit(d)
           && d.get('referenciaId', null) is string
           && existsAfter(orderPath)
           && saleMovementMatchesOrder(orderPath, movId, d)
@@ -1086,12 +1071,9 @@ service cloud.firestore {
           && ord.get('despachadorId', '') == request.auth.uid;
       }
 
-      function dispatcherRecordsDeliveryAppExpense(movId) {
-        let d = request.resource.data;
+      function dispatcherRecordsDeliveryAppExpense(movId, d) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
-        return isDispatcher()
-          && d.get('tipo', '') == 'GASTO_OPERATIVO'
-          && d.get('monto', 0) is number
+        return d.get('monto', 0) is number
           && d.monto > 0
           && d.get('costoReposicion', -1) == 0
           && d.get('montoUtilidad', -1) == 0
@@ -1111,13 +1093,10 @@ service cloud.firestore {
           && numOrZero(beforeCli.get('saldoCxC', 0)) - numOrZero(afterCli.get('saldoCxC', 0)) == monto;
       }
 
-      function dispatcherRecordsClientAbono(movId) {
-        let d = request.resource.data;
+      function dispatcherRecordsClientAbono(movId, d) {
         let clientPath = /databases/$(database)/documents/clients/$(safeId(d.get('referenciaId', null)));
-        return isDispatcher()
-          && isValidFinancialSplit(d)
+        return isValidFinancialSplit(d)
           && d.monto > 0
-          && d.get('tipo', '') == 'ABONO_CLIENTE'
           && d.get('referenciaId', null) is string
           && exists(clientPath)
           && existsAfter(clientPath)
@@ -1139,11 +1118,9 @@ service cloud.firestore {
           && monto == numOrZero(afterOrd.get('montoPagado', 0)) - numOrZero(beforeOrd.get('montoPagado', 0));
       }
 
-      function dispatcherRecordsDeliveryAppConfirmMovement(movId) {
-        let d = request.resource.data;
+      function dispatcherRecordsDeliveryAppConfirmMovement(movId, d) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
-        return isDispatcher()
-          && isValidFinancialSplit(d)
+        return isValidFinancialSplit(d)
           && d.get('referenciaId', null) is string
           && exists(orderPath)
           && existsAfter(orderPath)
@@ -1162,12 +1139,9 @@ service cloud.firestore {
           && monto == numOrZero(afterOrd.get('montoPagado', 0)) - numOrZero(beforeOrd.get('montoPagado', 0));
       }
 
-      function dispatcherRecordsOrderAdjustmentMovement() {
-        let d = request.resource.data;
+      function dispatcherRecordsOrderAdjustmentMovement(d) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
-        return isDispatcher()
-          && d.get('tipo', '') == 'AJUSTE_PEDIDO'
-          && d.get('referenciaId', null) is string
+        return d.get('referenciaId', null) is string
           && d.get('monto', null) is number
           && d.get('costoReposicion', null) is number
           && d.get('montoOperativo', null) is number
@@ -1181,13 +1155,13 @@ service cloud.firestore {
       }
 
       // Requires caller to verify exists(orderPath) && existsAfter(orderPath) first.
-      function saldoAFavorMovementMatchesOrder(orderPath, movId, monto) {
+      function saldoAFavorMovementMatchesOrder(orderPath, movId, monto, expectedRole) {
         let beforeOrd = get(orderPath).data;
         let afterOrd = getAfter(orderPath).data;
         return afterOrd.get('ultimoCambioPorId', '') == request.auth.uid
           && monto == numOrZero(afterOrd.get('excedenteSaldoAFavor', 0)) - numOrZero(beforeOrd.get('excedenteSaldoAFavor', 0))
           && (
-            isDispatcher()
+            expectedRole == 'Despachador'
             || (
               monto > 0
               && afterOrd.get('domiciliarioId', '') == request.auth.uid
@@ -1196,28 +1170,23 @@ service cloud.firestore {
           );
       }
 
-      function employeeRecordsClientSaldoAFavorMovement(movId) {
-        let d = request.resource.data;
+      function employeeRecordsClientSaldoAFavorMovement(movId, d, expectedRole) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
-        return (isDispatcher() || isCourier())
-          && d.get('tipo', '') == 'SALDO_A_FAVOR'
-          && d.get('referenciaId', null) is string
+        return d.get('referenciaId', null) is string
           && d.get('monto', null) is number
           && d.get('costoReposicion', -1) == 0
           && d.get('montoOperativo', -1) == 0
           && d.get('montoUtilidad', -1) == 0
           && exists(orderPath)
           && existsAfter(orderPath)
-          && saldoAFavorMovementMatchesOrder(orderPath, movId, d.monto)
+          && saldoAFavorMovementMatchesOrder(orderPath, movId, d.monto, expectedRole)
           && d.get('usuario', '') == staffName(request.auth.uid)
-          && d.get('rol', '') == get(staffDocPath(request.auth.uid)).data.rol;
+          && d.get('rol', '') == expectedRole;
       }
 
-      function courierCanRecordDeliveryMovement(movId) {
-        let d = request.resource.data;
+      function courierCanRecordDeliveryMovement(movId, d) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
-        return isCourier()
-          && isValidFinancialSplit(d)
+        return isValidFinancialSplit(d)
           && d.get('referenciaId', null) is string
           && exists(orderPath)
           && existsAfter(orderPath)
@@ -1228,19 +1197,44 @@ service cloud.firestore {
           && d.get('rol', '') == 'Domiciliario';
       }
 
-      allow read: if isAdmin();
-      allow create: if (
-          isAdmin()
-          || dispatcherRecordsSaleMovement(movementId)
-          || dispatcherRecordsDeliveryAppExpense(movementId)
-          || dispatcherRecordsClientAbono(movementId)
-          || dispatcherRecordsDeliveryAppConfirmMovement(movementId)
-          || dispatcherRecordsOrderAdjustmentMovement()
-          || dispatcherRecordsInventoryInit(movementId)
-          || employeeRecordsClientSaldoAFavorMovement(movementId)
-          || courierCanRecordDeliveryMovement(movementId)
-        )
-        && isValidMovementPayload();
+      function dispatcherCanCreateMovement(movId, d, tipo) {
+        return (tipo in ['VENTA', 'VENTA_CREDITO'])
+          ? dispatcherRecordsSaleMovement(movId, d)
+          : ((tipo == 'GASTO_OPERATIVO')
+            ? dispatcherRecordsDeliveryAppExpense(movId, d)
+            : ((tipo == 'ABONO_CLIENTE')
+              ? (dispatcherRecordsClientAbono(movId, d) || dispatcherRecordsDeliveryAppConfirmMovement(movId, d))
+              : ((tipo == 'ENTREGA_CONFIRMADA')
+                ? dispatcherRecordsDeliveryAppConfirmMovement(movId, d)
+                : ((tipo == 'AJUSTE_PEDIDO')
+                  ? dispatcherRecordsOrderAdjustmentMovement(d)
+                  : ((tipo == 'INVENTARIO_ALTA')
+                    ? dispatcherRecordsInventoryInit(movId, d)
+                    : ((tipo == 'SALDO_A_FAVOR') && employeeRecordsClientSaldoAFavorMovement(movId, d, 'Despachador')))))));
+      }
+
+      function courierCanCreateMovement(movId, d, tipo) {
+        return (tipo in ['ABONO_CLIENTE', 'ENTREGA_CONFIRMADA'])
+          ? courierCanRecordDeliveryMovement(movId, d)
+          : ((tipo == 'SALDO_A_FAVOR') && employeeRecordsClientSaldoAFavorMovement(movId, d, 'Domiciliario'));
+      }
+
+      function canCreateMovement(movId) {
+        let role = callerRole();
+        let d = request.resource.data;
+        let tipo = d.get('tipo', '');
+        return isValidMovementPayload()
+          && (
+            role == 'Domiciliario'
+              ? courierCanCreateMovement(movId, d, tipo)
+              : (role == 'Despachador'
+                ? dispatcherCanCreateMovement(movId, d, tipo)
+                : role == 'Administrador')
+          );
+      }
+
+      allow read: if callerRole() == 'Administrador';
+      allow create: if canCreateMovement(movementId);
       // Financial and inventory audit ledger is append-only (immutable).
       allow update, delete: if false;
     }
@@ -1271,12 +1265,12 @@ service cloud.firestore {
           );
       }
 
-      allow get: if isAdmin() || (isCourier() && isOwner(courierId));
-      allow list: if isAdmin();
-      allow create, update: if isCourier()
-        && isOwner(courierId)
+      allow get: if callerRole() == 'Administrador' || (isOwner(courierId) && callerRole() == 'Domiciliario');
+      allow list: if callerRole() == 'Administrador';
+      allow create, update: if isOwner(courierId)
+        && callerRole() == 'Domiciliario'
         && isValidCourierLocationPayload(courierId);
-      allow delete: if isAdmin();
+      allow delete: if callerRole() == 'Administrador';
     }
 
     // =========================================================================
@@ -1310,8 +1304,7 @@ service cloud.firestore {
 
       function courierCanCreateShift() {
         let d = request.resource.data;
-        return isCourier()
-          && d.keys().hasOnly([
+        return d.keys().hasOnly([
             'domiciliarioId', 'domiciliarioNombre', 'tipoTurno',
             'valorTurno', 'estado', 'inicioAt', 'finAt', 'liquidacionId', 'fechaClave'
           ])
@@ -1324,24 +1317,34 @@ service cloud.firestore {
       }
 
       function courierCanEndShift() {
-        return isCourier()
-          && resource.data.get('domiciliarioId', '') == request.auth.uid
+        return resource.data.get('domiciliarioId', '') == request.auth.uid
           && resource.data.get('estado', '') == 'ACTIVO'
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['estado', 'finAt'])
           && request.resource.data.get('estado', '') == 'FINALIZADO'
           && request.resource.data.get('finAt', null) is string;
       }
 
+      function canCreateShift() {
+        let role = callerRole();
+        return isValidShiftPayload()
+          && (role == 'Administrador' || (role == 'Domiciliario' && courierCanCreateShift()));
+      }
+
+      function canUpdateShift() {
+        let role = callerRole();
+        return resource.data.get('estado', '') != 'LIQUIDADO'
+          && request.resource.data.domiciliarioId == resource.data.domiciliarioId
+          && request.resource.data.tipoTurno == resource.data.tipoTurno
+          && isValidShiftPayload()
+          && (role == 'Administrador' || (role == 'Domiciliario' && courierCanEndShift()));
+      }
+
       // Direct field equality required by Firestore static query analyzer for courier list queries.
-      allow get, list: if isAdmin()
-        || (isCourier() && resource.data.domiciliarioId == request.auth.uid);
-      allow create: if (isAdmin() || courierCanCreateShift()) && isValidShiftPayload();
-      allow update: if resource.data.get('estado', '') != 'LIQUIDADO'
-        && request.resource.data.domiciliarioId == resource.data.domiciliarioId
-        && request.resource.data.tipoTurno == resource.data.tipoTurno
-        && (isAdmin() || courierCanEndShift())
-        && isValidShiftPayload();
-      allow delete: if isAdmin() && resource.data.get('estado', '') != 'LIQUIDADO';
+      allow get, list: if callerRole() == 'Administrador'
+        || (callerRole() == 'Domiciliario' && resource.data.domiciliarioId == request.auth.uid);
+      allow create: if canCreateShift();
+      allow update: if canUpdateShift();
+      allow delete: if callerRole() == 'Administrador' && resource.data.get('estado', '') != 'LIQUIDADO';
     }
 
     // =========================================================================
@@ -1365,9 +1368,9 @@ service cloud.firestore {
       }
 
       // Direct field equality required by Firestore static query analyzer for courier list queries.
-      allow get, list: if isAdmin()
-        || (isCourier() && resource.data.domiciliarioId == request.auth.uid);
-      allow create: if isAdmin() && isValidSettlementPayload();
+      allow get, list: if callerRole() == 'Administrador'
+        || (callerRole() == 'Domiciliario' && resource.data.domiciliarioId == request.auth.uid);
+      allow create: if callerRole() == 'Administrador' && isValidSettlementPayload();
       allow update, delete: if false;
     }
 
@@ -1392,10 +1395,10 @@ service cloud.firestore {
       }
 
       // Direct field equality required by Firestore static query analyzer for dispatcher/courier list queries.
-      allow get, list: if isAdmin()
-        || ((isDispatcher() || isCourier()) && resource.data.uid == request.auth.uid);
-      allow create, update: if isAdmin() && isValidSchedulePayload();
-      allow delete: if isAdmin();
+      allow get, list: if callerRole() == 'Administrador'
+        || (callerRole() in ['Despachador', 'Domiciliario'] && resource.data.uid == request.auth.uid);
+      allow create, update: if callerRole() == 'Administrador' && isValidSchedulePayload();
+      allow delete: if callerRole() == 'Administrador';
     }
 
     // Deny all undeclared paths by default.

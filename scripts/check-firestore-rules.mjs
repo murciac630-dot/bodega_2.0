@@ -323,7 +323,7 @@ for (const helperFn of eagerLetLookupHelpers) {
     while ((m = callRegex.exec(caller.text)) !== null) {
       foundCallSite = true;
       const precedingWindow = caller.text.slice(Math.max(0, m.index - 260), m.index).split(';').pop() || '';
-      const hasGuard = /(?:exists|existsAfter)\s*\((?:[^()]|\([^()]*\))+\)\s*(?:&&|\?)/.test(precedingWindow);
+      const hasGuard = /(?:exists|existsAfter)\s*\((?:[^()]|\([^()]*\))+\)\s*\)*\s*(?:&&|\?)/.test(precedingWindow);
       if (!hasGuard) {
         fail(
           `El helper con lectura en \`let\` (\`${helperFn.name}\`) debe invocarse justo después de \`exists(...)\` o \`existsAfter(...)\` en \`${caller.kind === 'fn' ? caller.ref.name : caller.ref.scope.label}\`.`
@@ -413,11 +413,202 @@ for (const allow of allAllows) {
   }
 }
 
+// 11. Worst-case CEL expression count estimator per allow rule (Firebase hard cap: 1,000; enforced ceiling: 700)
+const countLeafExprNodes = (snippet) => {
+  const tokens = snippet.match(
+    /""|[A-Za-z_][A-Za-z0-9_]*|\d+|==|!=|<=|>=|&&|\|\||[+\-*/<>!?:\[\]]/g
+  );
+  return tokens ? tokens.length : 0;
+};
+
+const splitTopLevelLogical = (expr, op) => {
+  const parts = [];
+  let p = 0;
+  let b = 0;
+  let k = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '(') p++;
+    else if (ch === ')') p--;
+    else if (ch === '{') b++;
+    else if (ch === '}') b--;
+    else if (ch === '[') k++;
+    else if (ch === ']') k--;
+    else if (p === 0 && b === 0 && k === 0 && expr.slice(i, i + op.length) === op) {
+      parts.push(expr.slice(start, i).trim());
+      i += op.length - 1;
+      start = i + 1;
+    }
+  }
+  parts.push(expr.slice(start).trim());
+  return parts;
+};
+
+const splitTopLevelTernary = (expr) => {
+  let p = 0;
+  let b = 0;
+  let k = 0;
+  let qIdx = -1;
+  let qDepth = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const ch = expr[i];
+    if (ch === '(') p++;
+    else if (ch === ')') p--;
+    else if (ch === '{') b++;
+    else if (ch === '}') b--;
+    else if (ch === '[') k++;
+    else if (ch === ']') k--;
+    else if (p === 0 && b === 0 && k === 0) {
+      if (ch === '?') {
+        if (qIdx === -1) qIdx = i;
+        qDepth++;
+      } else if (ch === ':' && qDepth > 0) {
+        qDepth--;
+        if (qDepth === 0 && qIdx !== -1) {
+          return {
+            cond: expr.slice(0, qIdx).trim(),
+            whenTrue: expr.slice(qIdx + 1, i).trim(),
+            whenFalse: expr.slice(i + 1).trim()
+          };
+        }
+      }
+    }
+  }
+  return null;
+};
+
+const unwrapParens = (expr) => {
+  let current = expr.trim();
+  while (current.startsWith('(') && current.endsWith(')')) {
+    let depth = 0;
+    let wrapsAll = true;
+    for (let i = 0; i < current.length - 1; i++) {
+      if (current[i] === '(') depth++;
+      else if (current[i] === ')') {
+        depth--;
+        if (depth === 0) {
+          wrapsAll = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsAll) break;
+    current = current.slice(1, -1).trim();
+  }
+  return current;
+};
+
+const fnExprCache = new Map();
+
+const estimateExprCost = (rawExpr, scope) => {
+  const expr = unwrapParens(rawExpr);
+  if (!expr) return 0;
+
+  // Ternary branches are mutually exclusive after cond evaluates
+  const ternary = splitTopLevelTernary(expr);
+  if (ternary) {
+    return (
+      estimateExprCost(ternary.cond, scope) +
+      Math.max(estimateExprCost(ternary.whenTrue, scope), estimateExprCost(ternary.whenFalse, scope))
+    );
+  }
+
+  // Disjunction: if branches begin with mutually-exclusive role == '...' guards, model short-circuit dispatch
+  const orParts = splitTopLevelLogical(expr, '||');
+  if (orParts.length > 1) {
+    const parsedBranches = orParts.map((part) => {
+      const inner = unwrapParens(part);
+      const andTerms = splitTopLevelLogical(inner, '&&');
+      const guardTerms = [];
+      let hasRoleGuard = false;
+      let restStart = 0;
+      for (let idx = 0; idx < andTerms.length; idx++) {
+        const term = unwrapParens(andTerms[idx]);
+        if (/\brole\s*==\s*"[^"]*"/.test(term) || /callerRole\s*\(\s*\)\s*==/.test(term)) {
+          guardTerms.push(andTerms[idx]);
+          hasRoleGuard = true;
+          restStart = idx + 1;
+          break;
+        }
+        if (/^!isAnnulled$/.test(term)) {
+          guardTerms.push(andTerms[idx]);
+          continue;
+        }
+        break;
+      }
+      return { part, hasRoleGuard, guardTerms, restTerms: andTerms.slice(restStart) };
+    });
+
+    if (parsedBranches.every((b) => b.hasRoleGuard)) {
+      let guardOverhead = 0;
+      let worstBody = 0;
+      for (const b of parsedBranches) {
+        const gCost = b.guardTerms.reduce((s, t) => s + estimateExprCost(t, scope), 0);
+        const rCost = b.restTerms.reduce((s, t) => s + estimateExprCost(t, scope), 0);
+        guardOverhead += gCost;
+        worstBody = Math.max(worstBody, rCost);
+      }
+      return guardOverhead + worstBody;
+    }
+
+    return orParts.reduce((sum, part) => sum + estimateExprCost(part, scope), 0);
+  }
+
+  const andParts = splitTopLevelLogical(expr, '&&');
+  if (andParts.length > 1) {
+    return andParts.reduce((sum, part) => sum + estimateExprCost(part, scope), 0);
+  }
+
+  // Leaf expression (may contain parenthesized subexpressions or helper function calls)
+  let total = countLeafExprNodes(expr);
+  for (const calleeName of extractCalls(expr)) {
+    if (BUILTIN_FUNCTIONS.has(calleeName)) continue;
+    const callee = resolveFunction(scope, calleeName);
+    if (callee) total += estimateFunctionCost(callee);
+  }
+  return total;
+};
+
+function estimateFunctionCost(fn) {
+  if (fnExprCache.has(fn)) return fnExprCache.get(fn);
+  const stmts = splitTopLevelStatements(fn.bodyStripped);
+  let cost = 0;
+  for (let i = 0; i < stmts.length; i++) {
+    const stmt = stmts[i];
+    if (i < stmts.length - 1) {
+      const rhs = stmt.slice(stmt.indexOf('=') + 1).trim();
+      cost += estimateExprCost(rhs, fn.scope);
+    } else {
+      const retExpr = stmt.replace(/^return\b/, '').trim();
+      cost += estimateExprCost(retExpr, fn.scope);
+    }
+  }
+  fnExprCache.set(fn, cost);
+  return cost;
+}
+
+const MAX_EXPRESSION_BUDGET = 700;
+let worstExprObserved = 0;
+let worstRuleLabel = '';
+for (const allow of allAllows) {
+  const est = estimateExprCost(allow.exprStripped, allow.scope);
+  if (est > worstExprObserved) {
+    worstExprObserved = est;
+    worstRuleLabel = `${allow.scope.label} [allow ${allow.ops.join(', ')}]`;
+  }
+  if (est > MAX_EXPRESSION_BUDGET) {
+    fail(
+      `Regla \`${allow.scope.label} allow ${allow.ops.join(', ')}\` estima ${est} expresiones (máximo seguro ${MAX_EXPRESSION_BUDGET}/1000).`
+    );
+  }
+}
+
 const maxLetObserved = allFunctions.reduce((max, fn) => {
   const stmts = splitTopLevelStatements(fn.bodyStripped);
   return Math.max(max, Math.max(0, stmts.length - 1));
 }, 0);
 
 console.log(
-  `Firestore Rules OK: ${byteSize} bytes (<256KB), ${allFunctions.length} funciones (${rootDbScope.functions.size} en raíz), max ${maxLetObserved} lets/fn (<=8), profundidad max ${maxDepthObserved}/20, 0 errores.`
+  `Firestore Rules OK: ${byteSize} bytes (<256KB), ${allFunctions.length} funciones (${rootDbScope.functions.size} en raíz), max ${maxLetObserved} lets/fn (<=8), profundidad max ${maxDepthObserved}/20, max ~${worstExprObserved}/1000 exprs (${worstRuleLabel}), 0 errores.`
 );
