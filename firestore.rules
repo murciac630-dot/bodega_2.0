@@ -134,6 +134,10 @@ service cloud.firestore {
       return val is number ? val : 0;
     }
 
+    function safeId(val) {
+      return (val is string && val.size() > 0) ? val : '__missing__';
+    }
+
     function validStringLength(text, minLen, maxLen) {
       return text is string && text.size() >= minLen && text.size() <= maxLen;
     }
@@ -415,9 +419,9 @@ service cloud.firestore {
     // =========================================================================
     function dispatcherCanCreateOrder(orderId) {
       let d = request.resource.data;
-      let movementPath = /databases/$(database)/documents/movements/$(d.get('movimientoId', '__missing__'));
-      let clientPath = /databases/$(database)/documents/clients/$(d.get('clienteId', '__missing__'));
-      let gastoPath = /databases/$(database)/documents/movements/$(d.get('movimientoGastoDomicilioId', '__missing__'));
+      let movementPath = /databases/$(database)/documents/movements/$(safeId(d.get('movimientoId', null)));
+      let clientPath = /databases/$(database)/documents/clients/$(safeId(d.get('clienteId', null)));
+      let gastoPath = /databases/$(database)/documents/movements/$(safeId(d.get('movimientoGastoDomicilioId', null)));
       let totalVal = numOrZero(d.get('total', -1));
       let toCollectVal = numOrZero(d.get('totalACobrar', -1));
       let favorUsed = numOrZero(d.get('saldoAFavorAplicado', 0));
@@ -482,8 +486,8 @@ service cloud.firestore {
     }
 
     function dispatcherCanCreateProduct(productId) {
-      let movementId = request.resource.data.get('ultimoMovimientoAltaId', '__missing__');
-      let movementPath = /databases/$(database)/documents/movements/$(movementId);
+      let movementId = request.resource.data.get('ultimoMovimientoAltaId', null);
+      let movementPath = /databases/$(database)/documents/movements/$(safeId(movementId));
       return isDispatcher()
         && request.resource.data.keys().hasOnly([
           'sku', 'nombre', 'costo', 'precio', 'stock', 'minStock',
@@ -492,9 +496,9 @@ service cloud.firestore {
         && request.resource.data.get('costo', -1) == 0
         && request.resource.data.get('precio', -1) is number
         && request.resource.data.precio >= 0
-        && request.resource.data.get('stock', -1) is int
+        && request.resource.data.get('stock', -1) is number
         && request.resource.data.stock >= 0
-        && request.resource.data.get('minStock', -1) is int
+        && request.resource.data.get('minStock', -1) is number
         && request.resource.data.minStock >= 0
         && request.resource.data.get('activo', false) == true
         && request.resource.data.get('creadoPorId', '') == request.auth.uid
@@ -512,8 +516,8 @@ service cloud.firestore {
     }
 
     function dispatcherRecordsInventoryInit(movementId) {
-      let productId = request.resource.data.get('referenciaId', '__missing__');
-      let productPath = /databases/$(database)/documents/products/$(productId);
+      let productId = request.resource.data.get('referenciaId', null);
+      let productPath = /databases/$(database)/documents/products/$(safeId(productId));
       return isDispatcher()
         && request.resource.data.get('tipo', '') == 'INVENTARIO_ALTA'
         && request.resource.data.get('referenciaId', null) is string
@@ -522,7 +526,7 @@ service cloud.firestore {
         && request.resource.data.get('montoOperativo', -1) == 0
         && request.resource.data.get('montoUtilidad', -1) == 0
         && request.resource.data.get('stockAnterior', -1) == 0
-        && request.resource.data.get('stockNuevo', 0) is int
+        && request.resource.data.get('stockNuevo', 0) is number
         && request.resource.data.stockNuevo > 0
         && request.resource.data.get('diferencia', 0) == request.resource.data.stockNuevo
         && existsAfter(productPath)
@@ -534,23 +538,24 @@ service cloud.firestore {
     }
 
     function dispatcherDecreasesProductStock(productId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoPedidoId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoPedidoId', null)));
+      let prevStock = numOrZero(resource.data.get('stock', 0));
       return isDispatcher()
         && resource.data.get('activo', true) != false
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['stock', 'ultimoPedidoId'])
         && request.resource.data.get('ultimoPedidoId', null) is string
         && request.resource.data.ultimoPedidoId != resource.data.get('ultimoPedidoId', '')
-        && request.resource.data.get('stock', -1) is int
+        && request.resource.data.get('stock', -1) is number
         && request.resource.data.stock >= 0
-        && request.resource.data.stock < resource.data.get('stock', 0)
+        && request.resource.data.stock < prevStock
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid
         && productId in getAfter(orderPath).data.get('productIds', [])
-        && getAfter(orderPath).data.stockReductions[productId] == resource.data.get('stock', 0) - request.resource.data.stock;
+        && numOrZero(getAfter(orderPath).data.stockReductions[productId]) == prevStock - request.resource.data.stock;
     }
 
     function dispatcherUpdatesClientOnSale(clientId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoCreditoPedidoId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoCreditoPedidoId', null)));
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
       let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
@@ -573,7 +578,7 @@ service cloud.firestore {
     }
 
     function dispatcherAppliesClientPayment(clientId) {
-      let movementPath = /databases/$(database)/documents/movements/$(request.resource.data.get('ultimoAbonoMovimientoId', '__missing__'));
+      let movementPath = /databases/$(database)/documents/movements/$(safeId(request.resource.data.get('ultimoAbonoMovimientoId', null)));
       let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
       return isDispatcher()
         && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['saldoCxC', 'ultimoAbonoMovimientoId'])
@@ -588,7 +593,7 @@ service cloud.firestore {
     }
 
     function dispatcherDeliveryAppUpdatesClient(clientId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoAbonoPedidoId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoAbonoPedidoId', null)));
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
       let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
@@ -602,6 +607,7 @@ service cloud.firestore {
         && nextFavor is number
         && nextFavor >= prevFavor
         && request.resource.data.get('ultimoAbonoPedidoId', null) is string
+        && exists(orderPath)
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('clienteId', '') == clientId
         && getAfter(orderPath).data.get('tipoEntrega', '') == 'DELIVERY_APP'
@@ -612,7 +618,7 @@ service cloud.firestore {
     }
 
     function dispatcherResolvesNoveltyUpdatesClient(clientId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoAjustePedidoId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoAjustePedidoId', null)));
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
       let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
@@ -625,6 +631,7 @@ service cloud.firestore {
         && nextCxC >= 0
         && nextFavor is number
         && nextFavor >= 0
+        && exists(orderPath)
         && existsAfter(orderPath)
         && get(orderPath).data.get('novedadPendiente', false) == true
         && getAfter(orderPath).data.get('novedadPendiente', true) == false
@@ -635,8 +642,8 @@ service cloud.firestore {
     }
 
     function dispatcherRecordsSaleMovement(movementId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
-      let coveredTotal = request.resource.data.get('monto', 0) + numOrZero(request.resource.data.get('saldoAFavorAplicado', 0));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('referenciaId', null)));
+      let coveredTotal = numOrZero(request.resource.data.get('monto', 0)) + numOrZero(request.resource.data.get('saldoAFavorAplicado', 0));
       return isDispatcher()
         && isValidFinancialSplitWithCredit(request.resource.data)
         && request.resource.data.get('referenciaId', null) is string
@@ -655,7 +662,7 @@ service cloud.firestore {
     }
 
     function dispatcherRecordsDeliveryAppExpense(movementId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('referenciaId', null)));
       return isDispatcher()
         && request.resource.data.get('tipo', '') == 'GASTO_OPERATIVO'
         && request.resource.data.get('monto', 0) is number
@@ -673,12 +680,13 @@ service cloud.firestore {
     }
 
     function dispatcherRecordsClientAbono(movementId) {
-      let clientPath = /databases/$(database)/documents/clients/$(request.resource.data.get('referenciaId', '__missing__'));
+      let clientPath = /databases/$(database)/documents/clients/$(safeId(request.resource.data.get('referenciaId', null)));
       return isDispatcher()
         && isValidFinancialSplit(request.resource.data)
         && request.resource.data.monto > 0
         && request.resource.data.get('tipo', '') == 'ABONO_CLIENTE'
         && request.resource.data.get('referenciaId', null) is string
+        && exists(clientPath)
         && existsAfter(clientPath)
         && getAfter(clientPath).data.get('ultimoAbonoMovimientoId', '') == movementId
         && numOrZero(get(clientPath).data.get('saldoCxC', 0)) - numOrZero(getAfter(clientPath).data.get('saldoCxC', 0)) == request.resource.data.monto
@@ -687,10 +695,11 @@ service cloud.firestore {
     }
 
     function dispatcherRecordsDeliveryAppConfirmMovement(movementId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('referenciaId', null)));
       return isDispatcher()
         && isValidFinancialSplit(request.resource.data)
         && request.resource.data.get('referenciaId', null) is string
+        && exists(orderPath)
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('tipoEntrega', '') == 'DELIVERY_APP'
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
@@ -703,7 +712,7 @@ service cloud.firestore {
     }
 
     function dispatcherRecordsOrderAdjustmentMovement() {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('referenciaId', null)));
       return isDispatcher()
         && request.resource.data.get('tipo', '') == 'AJUSTE_PEDIDO'
         && request.resource.data.get('referenciaId', null) is string
@@ -713,6 +722,7 @@ service cloud.firestore {
         && request.resource.data.get('montoUtilidad', null) is number
         && request.resource.data.costoReposicion + request.resource.data.montoOperativo + request.resource.data.montoUtilidad
           == request.resource.data.monto
+        && exists(orderPath)
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('ultimoCambioPorId', '') == request.auth.uid
         && request.resource.data.monto == numOrZero(getAfter(orderPath).data.get('montoPagado', 0)) - numOrZero(get(orderPath).data.get('montoPagado', 0))
@@ -721,8 +731,7 @@ service cloud.firestore {
     }
 
     function employeeRecordsClientSaldoAFavorMovement(movementId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
-      let expectedDelta = numOrZero(getAfter(orderPath).data.get('excedenteSaldoAFavor', 0)) - numOrZero(get(orderPath).data.get('excedenteSaldoAFavor', 0));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('referenciaId', null)));
       return (isDispatcher() || isCourier())
         && request.resource.data.get('tipo', '') == 'SALDO_A_FAVOR'
         && request.resource.data.get('referenciaId', null) is string
@@ -730,9 +739,10 @@ service cloud.firestore {
         && request.resource.data.get('costoReposicion', -1) == 0
         && request.resource.data.get('montoOperativo', -1) == 0
         && request.resource.data.get('montoUtilidad', -1) == 0
+        && exists(orderPath)
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('ultimoCambioPorId', '') == request.auth.uid
-        && request.resource.data.monto == expectedDelta
+        && request.resource.data.monto == numOrZero(getAfter(orderPath).data.get('excedenteSaldoAFavor', 0)) - numOrZero(get(orderPath).data.get('excedenteSaldoAFavor', 0))
         && (
           isDispatcher()
           || (
@@ -749,7 +759,7 @@ service cloud.firestore {
     // Courier & Delivery Lifecycle Rules
     // =========================================================================
     function courierPaymentUpdatesClient(clientId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('ultimoAbonoPedidoId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('ultimoAbonoPedidoId', null)));
       let changed = request.resource.data.diff(resource.data).affectedKeys();
       let prevCxC = numOrZero(resource.data.get('saldoCxC', 0));
       let nextCxC = ('saldoCxC' in changed) ? request.resource.data.get('saldoCxC', prevCxC) : prevCxC;
@@ -763,6 +773,7 @@ service cloud.firestore {
         && nextFavor is number
         && nextFavor >= prevFavor
         && request.resource.data.get('ultimoAbonoPedidoId', null) is string
+        && exists(orderPath)
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('clienteId', '') == clientId
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
@@ -825,12 +836,12 @@ service cloud.firestore {
     }
 
     function orderDeliveryConfirmValid(orderId) {
-      let movementId = request.resource.data.get('movimientoEntregaId', '__missing__');
-      let movementPath = /databases/$(database)/documents/movements/$(movementId);
-      let saldoMovId = request.resource.data.get('movimientoSaldoAFavorId', '__missing__');
-      let saldoMovPath = /databases/$(database)/documents/movements/$(saldoMovId);
+      let movementId = request.resource.data.get('movimientoEntregaId', null);
+      let movementPath = /databases/$(database)/documents/movements/$(safeId(movementId));
+      let saldoMovId = request.resource.data.get('movimientoSaldoAFavorId', null);
+      let saldoMovPath = /databases/$(database)/documents/movements/$(safeId(saldoMovId));
       let clientId = resource.data.get('clienteId', null);
-      let clientPath = /databases/$(database)/documents/clients/$(clientId is string ? clientId : '__missing__');
+      let clientPath = /databases/$(database)/documents/clients/$(safeId(clientId));
       let paidBefore = numOrZero(resource.data.get('montoPagado', 0));
       let pendingBefore = numOrZero(resource.data.get('saldoPendiente', 0));
       let recaudoBefore = numOrZero(resource.data.get('recaudoEfectivoEntrega', 0));
@@ -930,7 +941,7 @@ service cloud.firestore {
       let nextExcedente = numOrZero(d.get('excedenteSaldoAFavor', 0));
       let prevClientId = resource.data.get('clienteId', null);
       let nextClientId = d.get('clienteId', null);
-      let clientPath = /databases/$(database)/documents/clients/$(nextClientId is string ? nextClientId : '__missing__');
+      let clientPath = /databases/$(database)/documents/clients/$(safeId(nextClientId));
       return isDispatcher()
         && resource.data.get('novedadPendiente', false) == true
         && resource.data.get('estado', '') != 'Anulado'
@@ -984,10 +995,11 @@ service cloud.firestore {
     }
 
     function courierCanRecordDeliveryMovement(movementId) {
-      let orderPath = /databases/$(database)/documents/orders/$(request.resource.data.get('referenciaId', '__missing__'));
+      let orderPath = /databases/$(database)/documents/orders/$(safeId(request.resource.data.get('referenciaId', null)));
       return isCourier()
         && isValidFinancialSplit(request.resource.data)
         && request.resource.data.get('referenciaId', null) is string
+        && exists(orderPath)
         && existsAfter(orderPath)
         && getAfter(orderPath).data.get('estado', '') == 'Entregado'
         && getAfter(orderPath).data.get('movimientoEntregaId', '') == movementId
