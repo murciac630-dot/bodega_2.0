@@ -83,7 +83,8 @@ export default function MastersView({
         tarifaTipo: 'Estándar',
         descuentoFijo: 0,
         limiteCredito: 500000,
-        saldoCxC: 0
+        saldoCxC: 0,
+        saldoAFavor: 0
       });
     } else if (tab === 'suppliers') {
       setForm({ nombre: '', contacto: '', telefono: '', saldoCxP: 0 });
@@ -126,6 +127,9 @@ export default function MastersView({
     if (tab === 'clients') {
       if (Number(record.saldoCxC || 0) > 0) {
         return showToast('No se puede eliminar un cliente con cartera pendiente', 'warning');
+      }
+      if (Number(record.saldoAFavor || 0) > 0) {
+        return showToast('No se puede eliminar un cliente con saldo a favor vigente', 'warning');
       }
       if (orders.some((order) => order.clienteId === record.id)) {
         return showToast(
@@ -279,8 +283,13 @@ export default function MastersView({
       if (payload.descuentoFijo < 0 || payload.descuentoFijo > 100 || payload.limiteCredito < 0) {
         return showToast('Descuento o cupo de crédito inválido', 'warning');
       }
-      if (!form.id) payload.saldoCxC = 0;
-      else delete payload.saldoCxC;
+      if (!form.id) {
+        payload.saldoCxC = 0;
+        payload.saldoAFavor = 0;
+      } else {
+        delete payload.saldoCxC;
+        delete payload.saldoAFavor;
+      }
     }
 
     if (tab === 'suppliers') {
@@ -587,7 +596,14 @@ export default function MastersView({
                         <span className="text-xs text-slate-400">Estándar</span>
                       )}
                     </td>
-                    <td className="p-3.5 font-bold text-purple-300">{formatCOP(c.saldoCxC)}</td>
+                    <td className="p-3.5 font-bold text-purple-300">
+                      {formatCOP(c.saldoCxC)}
+                      {Number(c.saldoAFavor) > 0 && (
+                        <span className="block text-[11px] text-emerald-400 font-semibold">
+                          A favor: {formatCOP(c.saldoAFavor)}
+                        </span>
+                      )}
+                    </td>
                     <td className="p-3.5 text-right whitespace-nowrap">
                       {isAdmin && (
                         <button

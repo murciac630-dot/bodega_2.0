@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { ExternalLink, MapPin, Navigation, Radio } from 'lucide-react';
-import { SHIFT_TYPES, escapeHtml, formatDateTime } from '../utils';
+import { SHIFT_TYPES, compareOrdersForDeliveryRoute, escapeHtml, formatDateTime } from '../utils';
 
 const DEFAULT_CENTER = [3.4516, -76.532];
 
@@ -21,11 +21,12 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
   const markersLayerRef = useRef(null);
+  const hasAutoFittedRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedCourierId, setSelectedCourierId] = useState(null);
 
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 15000);
+    const id = setInterval(() => setNowMs(Date.now()), 1000);
     return () => clearInterval(id);
   }, []);
 
@@ -42,6 +43,9 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
       const list = map.get(order.domiciliarioId) || [];
       list.push(order);
       map.set(order.domiciliarioId, list);
+    }
+    for (const [uid, list] of map.entries()) {
+      map.set(uid, [...list].sort(compareOrdersForDeliveryRoute));
     }
     return map;
   }, [orders]);
@@ -81,11 +85,13 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
 
     markersLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
+    hasAutoFittedRef.current = false;
 
     return () => {
       map.remove();
       mapRef.current = null;
       markersLayerRef.current = null;
+      hasAutoFittedRef.current = false;
     };
   }, []);
 
@@ -117,13 +123,15 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
       });
 
       const shiftLabel = SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'En turno';
+      const nextOrder = courier.assignedOrders[0] || null;
       const mapsLink = `https://www.google.com/maps?q=${courier.lat},${courier.lng}`;
       const popupHtml = `
-        <div style="min-width:180px;font-family:sans-serif;color:#0f172a;font-size:12px;">
+        <div style="min-width:190px;font-family:sans-serif;color:#0f172a;font-size:12px;">
           <strong style="font-size:13px;">${escapeHtml(courier.nombre)}</strong><br/>
           <span>${escapeHtml(shiftLabel)}</span><br/>
           <span>Actualizado: ${escapeHtml(formatElapsed(courier.updatedAt, nowMs))}</span><br/>
           <span>Pedidos activos: <strong>${courier.assignedOrders.length}</strong></span><br/>
+          ${nextOrder ? `<span>Pr&oacute;xima entrega (#1): <strong>${escapeHtml(nextOrder.clienteNombre)}</strong> (${escapeHtml(nextOrder.consecutivo)})</span><br/>` : ''}
           <a href="${mapsLink}" target="_blank" rel="noopener noreferrer" style="color:#7c3aed;font-weight:700;display:inline-block;margin-top:4px;">Abrir en Google Maps &rarr;</a>
         </div>
       `;
@@ -135,7 +143,10 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
       }
     }
 
-    if (visibleCoords.length > 0 && !selectedCourierId) {
+    if (visibleCoords.length === 0) {
+      hasAutoFittedRef.current = false;
+    } else if (!selectedCourierId && !hasAutoFittedRef.current) {
+      hasAutoFittedRef.current = true;
       if (visibleCoords.length === 1) {
         map.setView(visibleCoords[0], 15);
       } else {
@@ -161,7 +172,7 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
             <Radio className="w-6 h-6 text-emerald-400" /> Ubicación de Domiciliarios en Vivo
           </h2>
           <p className="text-sm text-slate-400">
-            Seguimiento GPS mientras los repartidores mantienen su turno activo ({activeCount} en línea)
+            Actualización GPS en tiempo real cada segundo mientras mantienen turno activo ({activeCount} en línea)
           </p>
         </div>
       </div>
@@ -214,6 +225,11 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
                     Pedidos activos: <strong className="text-orange-300">{courier.assignedOrders.length}</strong> ·{' '}
                     Precisión: ±{courier.accuracy ?? '-'} m · {formatDateTime(courier.updatedAt)}
                   </p>
+                  {courier.assignedOrders[0] && (
+                    <p className="text-[11px] text-emerald-300/90 mt-0.5 truncate">
+                      Parada #1: {courier.assignedOrders[0].clienteNombre} ({courier.assignedOrders[0].consecutivo})
+                    </p>
+                  )}
                   <div className="mt-2 flex items-center justify-between">
                     <button
                       type="button"

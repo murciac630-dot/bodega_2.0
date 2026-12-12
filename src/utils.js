@@ -202,6 +202,17 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
       bolsaUtilidades += utilidad;
       if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
       if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
+    } else if (m.tipo === 'SALDO_A_FAVOR') {
+      ingresosRecaudados += monto;
+      if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
+      if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
+    } else if (m.tipo === 'AJUSTE_PEDIDO') {
+      ingresosRecaudados += monto;
+      fondoReposicion += reposicion;
+      bolsaOperativa += operativo;
+      bolsaUtilidades += utilidad;
+      recaudoEfectivo += Number(m.deltaEfectivo) || 0;
+      recaudoTransferencia += Number(m.deltaTransferencia) || 0;
     } else if (m.tipo === 'GASTO_OPERATIVO') {
       gastosOperativos += monto;
       bolsaOperativa -= monto;
@@ -212,13 +223,19 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
       fondoReposicion -= reposicion;
       bolsaOperativa -= operativo;
       bolsaUtilidades -= utilidad;
-      if (m.medioPago === 'Efectivo') recaudoEfectivo -= monto;
-      if (m.medioPago === 'Transferencia') recaudoTransferencia -= monto;
+      if (m.deltaEfectivo !== undefined || m.deltaTransferencia !== undefined) {
+        recaudoEfectivo -= Number(m.deltaEfectivo) || 0;
+        recaudoTransferencia -= Number(m.deltaTransferencia) || 0;
+      } else {
+        if (m.medioPago === 'Efectivo') recaudoEfectivo -= monto;
+        if (m.medioPago === 'Transferencia') recaudoTransferencia -= monto;
+      }
     }
   }
 
   const totalCxC = clients.reduce((acc, c) => acc + (Number(c.saldoCxC) || 0), 0);
   const totalCxP = suppliers.reduce((acc, s) => acc + (Number(s.saldoCxP) || 0), 0);
+  const totalSaldoAFavor = clients.reduce((acc, c) => acc + (Number(c.saldoAFavor) || 0), 0);
 
   return {
     ingresosRecaudados,
@@ -229,7 +246,8 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
     recaudoEfectivo,
     recaudoTransferencia,
     totalCxC,
-    totalCxP
+    totalCxP,
+    totalSaldoAFavor
   };
 };
 
@@ -240,7 +258,11 @@ export const calculatePosTotals = ({
   descuentoUnicoValor = 0,
   domicilioCosto = 0,
   medioPago = 'Efectivo',
-  abonoInicial = 0
+  abonoInicial = 0,
+  usarSaldoAFavor = true,
+  deliveryMode = 'INTERNO',
+  deliveryAppPago = 'CLIENTE',
+  cobrarDomicilioDeliveryApp = true
 } = {}) => {
   const subtotal = Math.round(
     cart.reduce(
@@ -270,9 +292,28 @@ export const calculatePosTotals = ({
       : Math.min(baseTrasTarifa, Math.round(safeDescValor));
 
   const rawDomicilio = Number(domicilioCosto);
-  const safeDomicilio = Number.isFinite(rawDomicilio) ? Math.max(0, Math.round(rawDomicilio)) : 0;
+  const enteredDomicilio = Number.isFinite(rawDomicilio)
+    ? Math.max(0, Math.round(rawDomicilio))
+    : 0;
+
+  const safeDomicilio =
+    deliveryMode === 'DELIVERY_APP'
+      ? deliveryAppPago === 'DESPACHO' && cobrarDomicilioDeliveryApp
+        ? enteredDomicilio
+        : 0
+      : enteredDomicilio;
+
+  const costoDomicilioDespacho =
+    deliveryMode === 'DELIVERY_APP' && deliveryAppPago === 'DESPACHO' ? enteredDomicilio : 0;
 
   const totalFinal = Math.max(0, baseTrasTarifa - descuentoUnico + safeDomicilio);
+
+  const rawSaldoAFavor =
+    usarSaldoAFavor && client ? Math.max(0, Math.round(Number(client.saldoAFavor) || 0)) : 0;
+  const saldoAFavorDisponible = Number.isFinite(rawSaldoAFavor) ? rawSaldoAFavor : 0;
+  const saldoAFavorAplicado = Math.min(totalFinal, saldoAFavorDisponible);
+  const saldoAFavorRestante = Math.max(0, saldoAFavorDisponible - saldoAFavorAplicado);
+  const totalACobrar = Math.max(0, totalFinal - saldoAFavorAplicado);
 
   const rawAbono = Number(abonoInicial);
   const safeAbono = Number.isFinite(rawAbono) ? Math.max(0, Math.round(rawAbono)) : 0;
@@ -281,10 +322,10 @@ export const calculatePosTotals = ({
     medioPago === 'Crédito'
       ? 0
       : medioPago === 'Mixto'
-        ? Math.min(totalFinal, safeAbono)
-        : totalFinal;
+        ? Math.min(totalACobrar, safeAbono)
+        : totalACobrar;
 
-  const saldoCredito = Math.max(0, totalFinal - montoPagadoHoy);
+  const saldoCredito = Math.max(0, totalACobrar - montoPagadoHoy);
 
   return {
     subtotal,
@@ -293,9 +334,76 @@ export const calculatePosTotals = ({
     baseTrasTarifa,
     descuentoUnico,
     domicilioCosto: safeDomicilio,
+    domicilioCostoReferencia: enteredDomicilio,
+    costoDomicilioDespacho,
     totalFinal,
+    saldoAFavorDisponible,
+    saldoAFavorAplicado,
+    saldoAFavorRestante,
+    totalACobrar,
     montoPagadoHoy,
     saldoCredito
+  };
+};
+
+export const isActiveDeliveryOrder = (order) =>
+  Boolean(order && (order.estado === 'Pendiente' || order.estado === 'En Ruta'));
+
+export const compareOrdersForDeliveryRoute = (a, b) => {
+  const activeA = isActiveDeliveryOrder(a);
+  const activeB = isActiveDeliveryOrder(b);
+  if (activeA !== activeB) return activeA ? -1 : 1;
+  if (activeA && activeB) {
+    const rawA = Number(a?.ordenRuta);
+    const rawB = Number(b?.ordenRuta);
+    const rankA = Number.isFinite(rawA) && rawA > 0 ? rawA : 999999;
+    const rankB = Number.isFinite(rawB) && rawB > 0 ? rawB : 999999;
+    if (rankA !== rankB) return rankA - rankB;
+    const timeA = Date.parse(a?.fecha || a?.createdAt) || 0;
+    const timeB = Date.parse(b?.fecha || b?.createdAt) || 0;
+    return timeA - timeB;
+  }
+  return compareByDateDesc(a, b);
+};
+
+export const computeCourierRouteMap = (orders = []) => {
+  const grouped = new Map();
+  for (const order of orders) {
+    if (!order?.domiciliarioId || !isActiveDeliveryOrder(order)) continue;
+    const list = grouped.get(order.domiciliarioId) || [];
+    list.push(order);
+    grouped.set(order.domiciliarioId, list);
+  }
+  const routeMap = new Map();
+  for (const list of grouped.values()) {
+    const sorted = [...list].sort(compareOrdersForDeliveryRoute);
+    const totalStops = sorted.length;
+    sorted.forEach((order, index) => {
+      routeMap.set(order.id, { stopNumber: index + 1, totalStops });
+    });
+  }
+  return routeMap;
+};
+
+export const getOrderExpectedDeliveryCollection = (order) => {
+  if (!order) return { valorEsperado: 0, medioEsperado: 'Efectivo' };
+  if (Number.isFinite(Number(order.valorEsperadoEntrega))) {
+    return {
+      valorEsperado: Math.max(0, Math.round(Number(order.valorEsperadoEntrega))),
+      medioEsperado: order.medioEsperadoEntrega || order.medioPago || 'Efectivo'
+    };
+  }
+  const pending = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
+  const paid = Math.max(0, Math.round(Number(order.montoPagado) || 0));
+  if (pending > 0) {
+    if (order.medioPago === 'Crédito' && paid === 0) {
+      return { valorEsperado: 0, medioEsperado: 'Crédito' };
+    }
+    return { valorEsperado: pending, medioEsperado: order.medioPago || 'Efectivo' };
+  }
+  return {
+    valorEsperado: Math.max(0, Math.round(Number(order.totalACobrar ?? order.total) || 0)),
+    medioEsperado: order.medioPago || 'Efectivo'
   };
 };
 
@@ -426,6 +534,11 @@ export const buildWhatsAppReceiptText = (order, config = {}) => {
     `Cliente: ${order.clienteNombre || 'Cliente Mostrador'}`
   ];
   if (order.clienteDireccion) lines.push(`Dirección: ${order.clienteDireccion}`);
+  if (order.tipoEntrega === 'DELIVERY_APP') {
+    lines.push(
+      `Entrega: Delivery App (${order.deliveryAppPago === 'DESPACHO' ? 'Pagado desde despacho' : 'Pagado por el cliente'})`
+    );
+  }
   lines.push('', '*Detalle:*');
   for (const item of order.items || []) {
     const lineTotal = (Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0);
@@ -442,7 +555,15 @@ export const buildWhatsAppReceiptText = (order, config = {}) => {
   if (Number(order.domicilioCosto) > 0) {
     lines.push(`Domicilio: ${formatCOP(order.domicilioCosto)}`);
   }
-  lines.push(`*TOTAL: ${formatCOP(order.total)}*`);
+  if (Number(order.saldoAFavorAplicado) > 0) {
+    lines.push(`Total Compra: ${formatCOP(order.total)}`);
+    lines.push(`Saldo a Favor Aplicado: -${formatCOP(order.saldoAFavorAplicado)}`);
+    lines.push(
+      `*TOTAL A COBRAR: ${formatCOP(order.totalACobrar ?? Math.max(0, (Number(order.total) || 0) - (Number(order.saldoAFavorAplicado) || 0)))}*`
+    );
+  } else {
+    lines.push(`*TOTAL: ${formatCOP(order.total)}*`);
+  }
   lines.push(`Pagado: ${formatCOP(order.montoPagado)} (${order.medioPago || 'Efectivo'})`);
   if (Number(order.saldoPendiente) > 0) {
     lines.push(`Saldo Pendiente: ${formatCOP(order.saldoPendiente)}`);
@@ -712,7 +833,8 @@ export const validateBulkImportRows = (
           tarifaTipo,
           descuentoFijo: descuentoParsed,
           limiteCredito,
-          saldoCxC: 0
+          saldoCxC: 0,
+          saldoAFavor: 0
         };
         toCreate.push(newClient);
         clientByName.set(normalizeTextKey(nombre), newClient);

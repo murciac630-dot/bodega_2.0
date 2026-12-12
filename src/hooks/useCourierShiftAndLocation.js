@@ -3,19 +3,8 @@ import { addDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { getColRef, getDocRef } from '../firebase';
 import { SHIFT_TYPES, formatFirestoreError, getBogotaDateKey } from '../utils';
 
-const MIN_WRITE_INTERVAL_MS = 15000;
-const MIN_DISTANCE_METERS = 25;
-
-const haversineMeters = (lat1, lng1, lat2, lng2) => {
-  const toRad = (deg) => (deg * Math.PI) / 180;
-  const r = 6371000;
-  const dLat = toRad(lat2 - lat1);
-  const dLng = toRad(lng2 - lng1);
-  const a =
-    Math.sin(dLat / 2) ** 2 +
-    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-  return 2 * r * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-};
+const MIN_WRITE_INTERVAL_MS = 1000;
+const POLL_HEARTBEAT_MS = 2000;
 
 export function useCourierShiftAndLocation({
   user,
@@ -32,6 +21,11 @@ export function useCourierShiftAndLocation({
 
   const watchIdRef = useRef(null);
   const wakeLockRef = useRef(null);
+  const heartbeatIdRef = useRef(null);
+  const flushTimerRef = useRef(null);
+  const inFlightRef = useRef(false);
+  const pendingCoordsRef = useRef(null);
+  const lastFixMsRef = useRef(0);
   const lastWriteRef = useRef({ at: 0, lat: null, lng: null });
 
   const activeShift = useMemo(() => {
@@ -64,6 +58,15 @@ export function useCourierShiftAndLocation({
       navigator.geolocation.clearWatch(watchIdRef.current);
       watchIdRef.current = null;
     }
+    if (heartbeatIdRef.current !== null) {
+      clearInterval(heartbeatIdRef.current);
+      heartbeatIdRef.current = null;
+    }
+    if (flushTimerRef.current !== null) {
+      clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    pendingCoordsRef.current = null;
     if (wakeLockRef.current) {
       wakeLockRef.current.release().catch(() => {});
       wakeLockRef.current = null;
@@ -82,32 +85,81 @@ export function useCourierShiftAndLocation({
       return undefined;
     }
 
+    let cancelled = false;
     setGpsStatus('starting');
 
-    if (navigator.wakeLock && typeof navigator.wakeLock.request === 'function') {
+    const requestWakeLock = () => {
+      if (
+        cancelled ||
+        wakeLockRef.current ||
+        !navigator.wakeLock ||
+        typeof navigator.wakeLock.request !== 'function'
+      ) {
+        return;
+      }
       navigator.wakeLock
         .request('screen')
         .then((sentinel) => {
+          if (cancelled) {
+            sentinel.release().catch(() => {});
+            return;
+          }
           wakeLockRef.current = sentinel;
+          if (typeof sentinel.addEventListener === 'function') {
+            sentinel.addEventListener('release', () => {
+              if (wakeLockRef.current === sentinel) {
+                wakeLockRef.current = null;
+              }
+            });
+          }
         })
         .catch(() => {});
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        requestWakeLock();
+      }
+    };
+
+    requestWakeLock();
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
     }
 
     const pushLocation = async (coords) => {
+      if (cancelled || !coords) return;
       const now = Date.now();
-      const prev = lastWriteRef.current;
-      const movedFar =
-        prev.lat === null ||
-        prev.lng === null ||
-        haversineMeters(prev.lat, prev.lng, coords.latitude, coords.longitude) >=
-          MIN_DISTANCE_METERS;
+      lastFixMsRef.current = now;
+      const roundedAccuracy = Math.round(coords.accuracy || 0);
+      setLastFixAt(new Date(now).toISOString());
+      setAccuracy(roundedAccuracy);
 
-      if (now - prev.at < MIN_WRITE_INTERVAL_MS && !movedFar) return;
+      const elapsed = now - lastWriteRef.current.at;
+      if (inFlightRef.current || elapsed < MIN_WRITE_INTERVAL_MS) {
+        pendingCoordsRef.current = coords;
+        if (!flushTimerRef.current) {
+          const waitMs = Math.max(50, MIN_WRITE_INTERVAL_MS - elapsed);
+          flushTimerRef.current = setTimeout(() => {
+            flushTimerRef.current = null;
+            const queued = pendingCoordsRef.current;
+            pendingCoordsRef.current = null;
+            if (queued && !cancelled) {
+              pushLocation(queued);
+            }
+          }, waitMs);
+        }
+        return;
+      }
 
+      if (flushTimerRef.current) {
+        clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      pendingCoordsRef.current = null;
+      inFlightRef.current = true;
       lastWriteRef.current = { at: now, lat: coords.latitude, lng: coords.longitude };
       const nowIso = new Date(now).toISOString();
-      setLastFixAt(nowIso);
-      setAccuracy(Math.round(coords.accuracy || 0));
 
       try {
         await setDoc(
@@ -117,8 +169,9 @@ export function useCourierShiftAndLocation({
             nombre: activeOperator?.nombre || '',
             lat: coords.latitude,
             lng: coords.longitude,
-            accuracy: Math.round(coords.accuracy || 0),
+            accuracy: roundedAccuracy,
             speed: Number.isFinite(coords.speed) ? coords.speed : null,
+            heading: Number.isFinite(coords.heading) ? coords.heading : null,
             active: true,
             shiftId: activeShift.id,
             tipoTurno: activeShift.tipoTurno,
@@ -126,10 +179,20 @@ export function useCourierShiftAndLocation({
           },
           { merge: true }
         );
-        setGpsStatus('active');
+        if (!cancelled) setGpsStatus('active');
       } catch (err) {
         console.error('Error actualizando ubicación GPS:', err);
-        setGpsStatus('error');
+        if (!cancelled) setGpsStatus('error');
+      } finally {
+        inFlightRef.current = false;
+        if (pendingCoordsRef.current && !flushTimerRef.current && !cancelled) {
+          const queued = pendingCoordsRef.current;
+          pendingCoordsRef.current = null;
+          flushTimerRef.current = setTimeout(() => {
+            flushTimerRef.current = null;
+            if (!cancelled) pushLocation(queued);
+          }, MIN_WRITE_INTERVAL_MS);
+        }
       }
     };
 
@@ -146,12 +209,29 @@ export function useCourierShiftAndLocation({
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 10000,
-        timeout: 20000
+        maximumAge: 0,
+        timeout: 8000
       }
     );
 
+    heartbeatIdRef.current = setInterval(() => {
+      if (cancelled || Date.now() - lastFixMsRef.current < POLL_HEARTBEAT_MS) return;
+      navigator.geolocation.getCurrentPosition(
+        (position) => pushLocation(position.coords),
+        () => {},
+        {
+          enableHighAccuracy: true,
+          maximumAge: 0,
+          timeout: 5000
+        }
+      );
+    }, POLL_HEARTBEAT_MS);
+
     return () => {
+      cancelled = true;
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
       stopGpsWatch();
     };
   }, [isDomiciliario, user?.uid, activeOperator?.nombre, activeShift, stopGpsWatch]);

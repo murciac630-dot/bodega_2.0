@@ -57,6 +57,57 @@ export const playOrderAlertSound = () => {
   }
 };
 
+export const playUrgentAlertSound = () => {
+  if (typeof window === 'undefined') return;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+
+    const playTone = (freq, startOffset, duration) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(freq, now + startOffset);
+      gain.gain.setValueAtTime(0.001, now + startOffset);
+      gain.gain.exponentialRampToValueAtTime(0.22, now + startOffset + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + startOffset + duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + startOffset);
+      osc.stop(now + startOffset + duration);
+    };
+
+    playTone(784, 0, 0.14);
+    playTone(987.77, 0.15, 0.14);
+    playTone(1318.5, 0.3, 0.24);
+    setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 750);
+  } catch {
+    // Ignore autoplay restrictions before user interaction
+  }
+};
+
+const showBrowserNotification = async (title, options) => {
+  if (typeof window === 'undefined' || !('Notification' in window)) return;
+  if (Notification.permission !== 'granted') return;
+
+  try {
+    if ('serviceWorker' in navigator) {
+      const reg = await navigator.serviceWorker.ready;
+      if (reg && typeof reg.showNotification === 'function') {
+        await reg.showNotification(title, options);
+        return;
+      }
+    }
+    new Notification(title, options);
+  } catch {
+    // Ignore notification display errors
+  }
+};
+
 export const notifyNewOrderAssigned = async (order) => {
   if (!order) return;
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -69,30 +120,83 @@ export const notifyNewOrderAssigned = async (order) => {
 
   playOrderAlertSound();
 
-  if (typeof window === 'undefined' || !('Notification' in window)) return;
-  if (Notification.permission !== 'granted') return;
-
+  const stopPrefix = Number(order.ordenRuta) > 0 ? `Parada #${order.ordenRuta} · ` : '';
   const title = `Nuevo pedido asignado: ${order.consecutivo || ''}`.trim();
-  const body = `${order.clienteNombre || 'Cliente'} · ${order.clienteDireccion || 'Sin dirección'}`;
-  const options = {
+  const body = `${stopPrefix}${order.clienteNombre || 'Cliente'} · ${order.clienteDireccion || 'Sin dirección'}`;
+  await showBrowserNotification(title, {
     body,
     icon: './favicon.svg',
     badge: './favicon.svg',
     tag: `order-${order.id || order.consecutivo || 'new'}`,
     renotify: true
-  };
+  });
+};
 
-  try {
-    if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.ready;
-      if (reg && typeof reg.showNotification === 'function') {
-        await reg.showNotification(title, options);
-        return;
-      }
+export const notifyCourierOrderEvent = async (order, kind) => {
+  if (!order) return;
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([180, 90, 180]);
+    } catch {
+      // Ignore vibration failures
     }
-    // Fallback when Service Worker registration is unavailable
-    new Notification(title, options);
-  } catch {
-    // Ignore notification display errors
   }
+
+  playOrderAlertSound();
+
+  let title = `Actualización de pedido: ${order.consecutivo || ''}`.trim();
+  let body = `${order.clienteNombre || 'Cliente'}`;
+
+  if (kind === 'ANULADO') {
+    title = `Pedido anulado: ${order.consecutivo || ''}`.trim();
+    body = `${order.clienteNombre || 'Cliente'} fue anulado desde bodega.`;
+  } else if (kind === 'PRIORIDAD_1') {
+    title = 'Ruta actualizada · Parada #1';
+    body = `Entregar primero: ${order.clienteNombre || 'Cliente'} (${order.consecutivo || ''}).`;
+  }
+
+  await showBrowserNotification(title, {
+    body,
+    icon: './favicon.svg',
+    badge: './favicon.svg',
+    tag: `courier-event-${order.id || order.consecutivo || 'upd'}`,
+    renotify: true
+  });
+};
+
+export const notifyStaffOrderUpdate = async (order, kind = 'ESTADO') => {
+  if (!order) return;
+  const isNovelty = kind === 'NOVEDAD';
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate(isNovelty ? [300, 120, 300, 120, 300] : [180, 80, 180]);
+    } catch {
+      // Ignore vibration failures
+    }
+  }
+
+  if (isNovelty) {
+    playUrgentAlertSound();
+  } else {
+    playOrderAlertSound();
+  }
+
+  let title = `Pedido ${order.consecutivo || ''}: ${order.estado || ''}`.trim();
+  let body = `${order.domiciliario || 'Entrega'} actualizó a ${order.estado || ''} (${order.clienteNombre || 'Cliente'})`;
+
+  if (kind === 'NOVEDAD') {
+    title = `⚠️ Novedad en entrega: ${order.consecutivo || ''}`.trim();
+    body = `${order.domiciliario || 'Domiciliario'}: recibió ${order.novedadResumen || 'valor/medio distinto'} · ${order.clienteNombre || 'Cliente'}`;
+  } else if (kind === 'SALDO_A_FAVOR') {
+    title = `Entrega con Saldo a Favor: ${order.consecutivo || ''}`.trim();
+    body = `${order.clienteNombre || 'Cliente'} · Excedente abonado a saldo a favor`;
+  }
+
+  await showBrowserNotification(title, {
+    body,
+    icon: './favicon.svg',
+    badge: './favicon.svg',
+    tag: `staff-${kind}-${order.id || order.consecutivo || 'upd'}`,
+    renotify: true
+  });
 };

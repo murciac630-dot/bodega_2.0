@@ -9,6 +9,8 @@ import {
   calculateCourierSettlement,
   calculatePosTotals,
   compareByDateDesc,
+  compareOrdersForDeliveryRoute,
+  computeCourierRouteMap,
   computeFinancialKpis,
   escapeHtml,
   formatCOP,
@@ -16,6 +18,7 @@ import {
   formatFirestoreError,
   getDefaultShiftType,
   getMondayOfWeek,
+  getOrderExpectedDeliveryCollection,
   getScheduleDays,
   getScheduleWeekStart,
   isWithinPeriod,
@@ -24,6 +27,7 @@ import {
   sanitizeLocationUrl,
   validateBulkImportRows
 } from './utils';
+import { isValidProofDataUrl } from './utils/imageProof';
 
 describe('calcularRepartoFinanciero', () => {
   it('separa reposición, operación y utilidad y conserva el total', () => {
@@ -168,10 +172,82 @@ describe('calculatePosTotals', () => {
       baseTrasTarifa: 22500,
       descuentoUnico: 2500,
       domicilioCosto: 3000,
+      domicilioCostoReferencia: 3000,
+      costoDomicilioDespacho: 0,
       totalFinal: 23000,
+      saldoAFavorDisponible: 0,
+      saldoAFavorAplicado: 0,
+      saldoAFavorRestante: 0,
+      totalACobrar: 23000,
       montoPagadoHoy: 10000,
       saldoCredito: 13000
     });
+  });
+
+  it('descuenta saldo a favor parcial y total en la siguiente compra', () => {
+    const partial = calculatePosTotals({
+      cart: sampleCart,
+      client: { tarifaTipo: 'Estándar', saldoAFavor: 7000 },
+      medioPago: 'Efectivo'
+    });
+    expect(partial.totalFinal).toBe(25000);
+    expect(partial.saldoAFavorAplicado).toBe(7000);
+    expect(partial.saldoAFavorRestante).toBe(0);
+    expect(partial.totalACobrar).toBe(18000);
+    expect(partial.montoPagadoHoy).toBe(18000);
+
+    const fullCover = calculatePosTotals({
+      cart: sampleCart,
+      client: { tarifaTipo: 'Estándar', saldoAFavor: 40000 },
+      medioPago: 'Efectivo'
+    });
+    expect(fullCover.saldoAFavorAplicado).toBe(25000);
+    expect(fullCover.saldoAFavorRestante).toBe(15000);
+    expect(fullCover.totalACobrar).toBe(0);
+    expect(fullCover.montoPagadoHoy).toBe(0);
+
+    const skipped = calculatePosTotals({
+      cart: sampleCart,
+      client: { tarifaTipo: 'Estándar', saldoAFavor: 7000 },
+      usarSaldoAFavor: false
+    });
+    expect(skipped.saldoAFavorAplicado).toBe(0);
+    expect(skipped.totalACobrar).toBe(25000);
+  });
+
+  it('calcula correctamente Delivery App pagado por el cliente o desde despacho', () => {
+    const clientPays = calculatePosTotals({
+      cart: sampleCart,
+      domicilioCosto: 8000,
+      deliveryMode: 'DELIVERY_APP',
+      deliveryAppPago: 'CLIENTE'
+    });
+    expect(clientPays.domicilioCosto).toBe(0);
+    expect(clientPays.domicilioCostoReferencia).toBe(8000);
+    expect(clientPays.costoDomicilioDespacho).toBe(0);
+    expect(clientPays.totalFinal).toBe(25000);
+
+    const officePaysCharged = calculatePosTotals({
+      cart: sampleCart,
+      domicilioCosto: 8000,
+      deliveryMode: 'DELIVERY_APP',
+      deliveryAppPago: 'DESPACHO',
+      cobrarDomicilioDeliveryApp: true
+    });
+    expect(officePaysCharged.domicilioCosto).toBe(8000);
+    expect(officePaysCharged.costoDomicilioDespacho).toBe(8000);
+    expect(officePaysCharged.totalFinal).toBe(33000);
+
+    const officePaysFree = calculatePosTotals({
+      cart: sampleCart,
+      domicilioCosto: 8000,
+      deliveryMode: 'DELIVERY_APP',
+      deliveryAppPago: 'DESPACHO',
+      cobrarDomicilioDeliveryApp: false
+    });
+    expect(officePaysFree.domicilioCosto).toBe(0);
+    expect(officePaysFree.costoDomicilioDespacho).toBe(8000);
+    expect(officePaysFree.totalFinal).toBe(25000);
   });
 
   it('recorta valores negativos de domicilio, descuento y abono inicial', () => {
@@ -216,7 +292,7 @@ describe('calculatePosTotals', () => {
 });
 
 describe('computeFinancialKpis', () => {
-  it('agrega ingresos, gastos, compras, anulaciones y saldos CxC/CxP', () => {
+  it('agrega ingresos, gastos, compras, anulaciones y saldos CxC/CxP/a favor', () => {
     const movements = [
       {
         tipo: 'VENTA',
@@ -257,8 +333,86 @@ describe('computeFinancialKpis', () => {
       recaudoEfectivo: 80000,
       recaudoTransferencia: 50000,
       totalCxC: 45000,
-      totalCxP: 45000
+      totalCxP: 45000,
+      totalSaldoAFavor: 0
     });
+  });
+
+  it('refleja SALDO_A_FAVOR, AJUSTE_PEDIDO entre medios y su reversión al anular', () => {
+    const movements = [
+      {
+        tipo: 'VENTA',
+        monto: 40000,
+        costoReposicion: 25000,
+        montoOperativo: 9000,
+        montoUtilidad: 6000,
+        medioPago: 'Efectivo'
+      },
+      {
+        tipo: 'SALDO_A_FAVOR',
+        monto: 5000,
+        costoReposicion: 0,
+        montoOperativo: 0,
+        montoUtilidad: 0,
+        medioPago: 'Efectivo'
+      },
+      {
+        tipo: 'AJUSTE_PEDIDO',
+        monto: 0,
+        deltaEfectivo: -40000,
+        deltaTransferencia: 40000,
+        costoReposicion: 0,
+        montoOperativo: 0,
+        montoUtilidad: 0,
+        medioPago: 'Transferencia'
+      }
+    ];
+    const clients = [{ saldoCxC: 0, saldoAFavor: 5000 }];
+    const kpiAfterAdjust = computeFinancialKpis(movements, clients, []);
+    expect(kpiAfterAdjust.ingresosRecaudados).toBe(45000);
+    expect(kpiAfterAdjust.recaudoEfectivo).toBe(5000);
+    expect(kpiAfterAdjust.recaudoTransferencia).toBe(40000);
+    expect(kpiAfterAdjust.totalSaldoAFavor).toBe(5000);
+
+    const kpiReversed = computeFinancialKpis(
+      [
+        ...movements,
+        {
+          tipo: 'ANULACION',
+          monto: 40000,
+          costoReposicion: 25000,
+          montoOperativo: 9000,
+          montoUtilidad: 6000,
+          medioPago: 'Efectivo'
+        },
+        {
+          tipo: 'ANULACION',
+          monto: 0,
+          deltaEfectivo: -40000,
+          deltaTransferencia: 40000,
+          costoReposicion: 0,
+          montoOperativo: 0,
+          montoUtilidad: 0,
+          medioPago: 'Transferencia'
+        },
+        {
+          tipo: 'ANULACION',
+          monto: 5000,
+          costoReposicion: 0,
+          montoOperativo: 0,
+          montoUtilidad: 0,
+          medioPago: 'Efectivo'
+        }
+      ],
+      [{ saldoCxC: 0, saldoAFavor: 0 }],
+      []
+    );
+    expect(kpiReversed.ingresosRecaudados).toBe(0);
+    expect(kpiReversed.recaudoEfectivo).toBe(0);
+    expect(kpiReversed.recaudoTransferencia).toBe(0);
+    expect(kpiReversed.fondoReposicion).toBe(0);
+    expect(kpiReversed.bolsaOperativa).toBe(0);
+    expect(kpiReversed.bolsaUtilidades).toBe(0);
   });
 });
 
@@ -510,5 +664,81 @@ describe('importación masiva y malla de turnos', () => {
     expect(holidayRes.matched[1].uid).toBe('u2');
     expect(holidayRes.matched[1].dias.viernes).toBe('00:00-06:00');
     expect(holidayRes.unmatched).toHaveLength(1);
+  });
+});
+
+describe('rutas de entrega, recaudo esperado y soportes de pago', () => {
+  it('ordena pedidos activos por ordenRuta asignado y mantiene cerrados después', () => {
+    const orders = [
+      { id: 'closed', domiciliarioId: 'dom1', estado: 'Entregado', fecha: '2026-12-12T05:00:00Z' },
+      { id: 'b', domiciliarioId: 'dom1', estado: 'Pendiente', ordenRuta: 2, fecha: '2026-12-12T01:00:00Z' },
+      { id: 'a', domiciliarioId: 'dom1', estado: 'En Ruta', ordenRuta: 1, fecha: '2026-12-12T02:00:00Z' },
+      { id: 'c', domiciliarioId: 'dom1', estado: 'Pendiente', ordenRuta: 3, fecha: '2026-12-12T00:30:00Z' },
+      { id: 'other', domiciliarioId: 'dom2', estado: 'Pendiente', ordenRuta: 1, fecha: '2026-12-12T03:00:00Z' }
+    ];
+    const sortedIds = [...orders].sort(compareOrdersForDeliveryRoute).map((o) => o.id);
+    expect(sortedIds.slice(0, 4)).toEqual(['a', 'other', 'b', 'c']);
+    expect(sortedIds[4]).toBe('closed');
+
+    const routeMap = computeCourierRouteMap(orders);
+    expect(routeMap.get('a')).toEqual({ stopNumber: 1, totalStops: 3 });
+    expect(routeMap.get('b')).toEqual({ stopNumber: 2, totalStops: 3 });
+    expect(routeMap.get('c')).toEqual({ stopNumber: 3, totalStops: 3 });
+    expect(routeMap.get('other')).toEqual({ stopNumber: 1, totalStops: 1 });
+    expect(routeMap.has('closed')).toBe(false);
+  });
+
+  it('determina el valor esperado a recibir en entrega en Efectivo, Transferencia, Mixto y Crédito', () => {
+    expect(
+      getOrderExpectedDeliveryCollection({
+        total: 45000,
+        totalACobrar: 40000,
+        saldoAFavorAplicado: 5000,
+        montoPagado: 40000,
+        saldoPendiente: 0,
+        medioPago: 'Efectivo'
+      })
+    ).toEqual({ valorEsperado: 40000, medioEsperado: 'Efectivo' });
+
+    expect(
+      getOrderExpectedDeliveryCollection({
+        total: 50000,
+        montoPagado: 50000,
+        saldoPendiente: 0,
+        medioPago: 'Transferencia',
+        valorEsperadoEntrega: 50000,
+        medioEsperadoEntrega: 'Transferencia'
+      })
+    ).toEqual({ valorEsperado: 50000, medioEsperado: 'Transferencia' });
+
+    expect(
+      getOrderExpectedDeliveryCollection({
+        total: 50000,
+        montoPagado: 0,
+        saldoPendiente: 50000,
+        medioPago: 'Crédito'
+      })
+    ).toEqual({ valorEsperado: 0, medioEsperado: 'Crédito' });
+
+    expect(
+      getOrderExpectedDeliveryCollection({
+        total: 50000,
+        montoPagado: 20000,
+        saldoPendiente: 30000,
+        medioPago: 'Efectivo',
+        valorEsperadoEntrega: 30000,
+        medioEsperadoEntrega: 'Crédito'
+      })
+    ).toEqual({ valorEsperado: 30000, medioEsperado: 'Crédito' });
+  });
+
+  it('valida data URLs de fotografías de soporte de transferencia y rechaza formatos inseguros', () => {
+    expect(isValidProofDataUrl('data:image/jpeg;base64,' + 'A'.repeat(40))).toBe(true);
+    expect(isValidProofDataUrl('data:image/png;base64,' + 'B'.repeat(40))).toBe(true);
+    expect(isValidProofDataUrl('data:image/webp;base64,' + 'C'.repeat(40))).toBe(true);
+    expect(isValidProofDataUrl('')).toBe(false);
+    expect(isValidProofDataUrl('data:image/svg+xml;base64,' + 'D'.repeat(40))).toBe(false);
+    expect(isValidProofDataUrl('javascript:alert(1)')).toBe(false);
+    expect(isValidProofDataUrl('data:image/jpeg;base64,' + 'A'.repeat(460000))).toBe(false);
   });
 });

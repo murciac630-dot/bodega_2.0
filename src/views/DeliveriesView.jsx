@@ -1,17 +1,29 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
+  ArrowDown,
+  ArrowUp,
   Bell,
+  Camera,
+  CheckCircle2,
   Clock,
+  Edit3,
   ExternalLink,
   FileText,
+  Image as ImageIcon,
   MapPin,
   MessageSquareText,
   Navigation,
+  NotebookPen,
   Phone,
   Radio,
-  Truck
+  Trash2,
+  Truck,
+  Wallet,
+  X
 } from 'lucide-react';
-import { doc, increment, runTransaction } from 'firebase/firestore';
+import { doc, runTransaction, writeBatch } from 'firebase/firestore';
+import PaymentProofModal from '../components/PaymentProofModal';
 import ReceiptModal from '../components/ReceiptModal';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
@@ -20,17 +32,24 @@ import {
   buildMapsDirectionsUrl,
   calcularRepartoFinanciero,
   calculateCourierSettlement,
+  compareOrdersForDeliveryRoute,
+  computeCourierRouteMap,
   formatCOP,
   formatDateTime,
   formatFirestoreError,
   getDefaultShiftType,
+  getOrderExpectedDeliveryCollection,
+  isActiveDeliveryOrder,
   isWithinPeriod,
   nextConsecutivo
 } from '../utils';
+import { compressPaymentProofImage } from '../utils/imageProof';
 
 export default function DeliveriesView({
   orders,
   movements,
+  clients = [],
+  staff = [],
   config,
   activeOperator,
   showToast,
@@ -41,27 +60,73 @@ export default function DeliveriesView({
   onRequestNotifications
 }) {
   const isDom = activeOperator.rol === 'Domiciliario';
-  const canConfirmDelivery = isDom || activeOperator.rol === 'Administrador';
+  const isDesp = activeOperator.rol === 'Despachador';
   const isAdmin = activeOperator.rol === 'Administrador';
-  const canGenerateReceipt =
-    activeOperator.rol === 'Administrador' || activeOperator.rol === 'Despachador';
+  const canGenerateReceipt = isAdmin || isDesp;
+  const canReorderRoutes = isAdmin || isDesp;
+  const canResolveNovelties = isAdmin || isDesp;
+  const canOrderBeConfirmedByOperator = (o) =>
+    isDom || isAdmin || (isDesp && o.tipoEntrega === 'DELIVERY_APP');
 
   const [filterStatus, setFilterStatus] = useState('ALL');
+  const [filterCourierId, setFilterCourierId] = useState('ALL');
   const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
+  const [confirmDeleteAnnulledOrder, setConfirmDeleteAnnulledOrder] = useState(null);
+
   const [deliverModalOrder, setDeliverModalOrder] = useState(null);
+  const [confirmMode, setConfirmMode] = useState('COMPLETO');
   const [deliveryPaymentMethod, setDeliveryPaymentMethod] = useState('Efectivo');
+  const [receivedAmount, setReceivedAmount] = useState('0');
+  const [deliveryNotes, setDeliveryNotes] = useState('');
+  const [proofDataUrl, setProofDataUrl] = useState('');
+  const [compressingProof, setCompressingProof] = useState(false);
+
+  const [adjustModalOrder, setAdjustModalOrder] = useState(null);
+  const [adjustClientId, setAdjustClientId] = useState('');
+  const [adjustMethod, setAdjustMethod] = useState('Efectivo');
+  const [adjustCollectedAmount, setAdjustCollectedAmount] = useState('0');
+  const [adjustShortfallMode, setAdjustShortfallMode] = useState('CREDITO');
+  const [adjustNote, setAdjustNote] = useState('');
+  const [adjustProofDataUrl, setAdjustProofDataUrl] = useState('');
+  const [compressingAdjustProof, setCompressingAdjustProof] = useState(false);
+
   const [receiptOrder, setReceiptOrder] = useState(null);
+  const [proofViewOrder, setProofViewOrder] = useState(null);
   const [selectedShiftType, setSelectedShiftType] = useState(() => getDefaultShiftType());
   const [busyOrderId, setBusyOrderId] = useState(null);
   const [saving, setSaving] = useState(false);
 
+  const couriersList = useMemo(
+    () => staff.filter((m) => m.rol === 'Domiciliario' && m.uid === m.id),
+    [staff]
+  );
+
+  const noveltiesOrders = useMemo(
+    () => orders.filter((o) => o.novedadPendiente && o.estado !== 'Anulado'),
+    [orders]
+  );
+
+  const routeMap = useMemo(() => computeCourierRouteMap(orders), [orders]);
+
   const visibleOrders = useMemo(() => {
-    return orders.filter((o) => {
-      if (isDom && o.domiciliarioId !== activeOperator.id) return false;
-      if (filterStatus !== 'ALL' && o.estado !== filterStatus) return false;
-      return true;
-    });
-  }, [orders, isDom, activeOperator.id, filterStatus]);
+    return orders
+      .filter((o) => {
+        if (isDom && o.domiciliarioId !== activeOperator.id) return false;
+        if (!isDom && filterCourierId !== 'ALL') {
+          if (filterCourierId === '__DELIVERY_APP__') {
+            if (o.tipoEntrega !== 'DELIVERY_APP') return false;
+          } else if (o.domiciliarioId !== filterCourierId) {
+            return false;
+          }
+        }
+        if (filterStatus === 'NOVEDADES') {
+          return Boolean(o.novedadPendiente) && o.estado !== 'Anulado';
+        }
+        if (filterStatus !== 'ALL' && o.estado !== filterStatus) return false;
+        return true;
+      })
+      .sort(compareOrdersForDeliveryRoute);
+  }, [orders, isDom, activeOperator.id, filterCourierId, filterStatus]);
 
   const efectivoEnManoHoy = useMemo(() => {
     if (!isDom) return 0;
@@ -84,6 +149,42 @@ export default function DeliveriesView({
     });
   }, [isDom, courierShifts, orders, activeOperator.id]);
 
+  const handleMoveRouteStop = async (order, direction) => {
+    if (!canReorderRoutes || !order?.domiciliarioId) return;
+    const courierOrders = orders
+      .filter((o) => o.domiciliarioId === order.domiciliarioId && isActiveDeliveryOrder(o))
+      .sort(compareOrdersForDeliveryRoute);
+
+    const idx = courierOrders.findIndex((o) => o.id === order.id);
+    const targetIdx = idx + direction;
+    if (idx < 0 || targetIdx < 0 || targetIdx >= courierOrders.length) return;
+
+    const reordered = [...courierOrders];
+    const [moved] = reordered.splice(idx, 1);
+    reordered.splice(targetIdx, 0, moved);
+
+    setBusyOrderId(order.id);
+    try {
+      const nowIso = new Date().toISOString();
+      const batch = writeBatch(db);
+      reordered.forEach((item, posIdx) => {
+        batch.update(getDocRef('orders', item.id), {
+          ordenRuta: posIdx + 1,
+          ordenRutaActualizadoAt: nowIso,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
+        });
+      });
+      await batch.commit();
+      showToast(`Ruta actualizada: ${order.consecutivo} ahora es Parada #${targetIdx + 1}`);
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible reorganizar la ruta'), 'error');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
   const updateOrderStatus = async (order, newStatus) => {
     setBusyOrderId(order.id);
     try {
@@ -92,7 +193,11 @@ export default function DeliveriesView({
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('El pedido ya no existe');
         if (snap.data().estado !== 'Pendiente') throw new Error('El pedido ya cambió de estado');
-        tx.update(ref, { estado: newStatus });
+        tx.update(ref, {
+          estado: newStatus,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
+        });
       });
       showToast(`Pedido ${order.consecutivo} marcado como ${newStatus}`);
     } catch (err) {
@@ -103,24 +208,90 @@ export default function DeliveriesView({
     }
   };
 
+  const openDeliverModal = (order) => {
+    const { valorEsperado, medioEsperado } = getOrderExpectedDeliveryCollection(order);
+    setDeliverModalOrder(order);
+    setConfirmMode('COMPLETO');
+    setDeliveryPaymentMethod(medioEsperado);
+    setReceivedAmount(String(valorEsperado));
+    setDeliveryNotes('');
+    setProofDataUrl('');
+    setCompressingProof(false);
+  };
+
+  const handleProofUpload = async (event, setter, setBusyFlag) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setBusyFlag(true);
+    try {
+      const { dataUrl } = await compressPaymentProofImage(file);
+      setter(dataUrl);
+      showToast('Soporte fotográfico cargado');
+    } catch (err) {
+      showToast(err?.message || 'Error al cargar la fotografía', 'warning');
+    } finally {
+      setBusyFlag(false);
+    }
+  };
+
+  const deliverExpected = useMemo(
+    () => getOrderExpectedDeliveryCollection(deliverModalOrder),
+    [deliverModalOrder]
+  );
+
+  const deliverEffectiveMethod =
+    confirmMode === 'COMPLETO' ? deliverExpected.medioEsperado : deliveryPaymentMethod;
+  const deliverRawAmountNum = Number(receivedAmount);
+  const deliverEffectiveAmount =
+    deliverEffectiveMethod === 'Crédito'
+      ? 0
+      : Number.isFinite(deliverRawAmountNum)
+        ? Math.max(0, Math.round(deliverRawAmountNum))
+        : NaN;
+
   const handleConfirmDeliveryWithPayment = async () => {
-    if (!canConfirmDelivery) {
+    if (!deliverModalOrder) return;
+    if (!canOrderBeConfirmedByOperator(deliverModalOrder)) {
+      return showToast('No tienes permisos para confirmar este pedido', 'warning');
+    }
+
+    if (Number.isNaN(deliverEffectiveAmount) || deliverEffectiveAmount < 0) {
+      return showToast('Ingresa un valor recibido válido mayor o igual a cero', 'warning');
+    }
+
+    const isShortfall = deliverEffectiveAmount < deliverExpected.valorEsperado;
+    const isOverpayment = deliverEffectiveAmount > deliverExpected.valorEsperado;
+    const isMethodChanged = deliverEffectiveMethod !== deliverExpected.medioEsperado;
+    const cleanNotes = deliveryNotes.trim().slice(0, 500);
+
+    if (confirmMode === 'NOVEDAD' && (isShortfall || isMethodChanged) && !cleanNotes) {
       return showToast(
-        'Solo el administrador o el domiciliario asignado puede confirmar entregas',
+        'Por favor describe la novedad en el bloc de notas (por qué cambió el valor o medio de pago)',
         'warning'
       );
     }
-    if (!deliverModalOrder) return;
+
+    if (
+      deliverEffectiveMethod === 'Transferencia' &&
+      !deliverModalOrder.tieneSoportePago &&
+      !proofDataUrl
+    ) {
+      return showToast(
+        'Debes cargar la fotografía del soporte de transferencia para confirmar el pedido como entregado',
+        'warning'
+      );
+    }
 
     setSaving(true);
     try {
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', deliverModalOrder.id);
       const movRef = doc(getColRef('movements'));
-      const clientRef = deliverModalOrder.clienteId
-        ? getDocRef('clients', deliverModalOrder.clienteId)
-        : null;
-      let finalPaymentMethod = deliveryPaymentMethod;
+      const saldoMovRef = doc(getColRef('movements'));
+
+      let toastMessage = '';
+      let toastType = 'success';
 
       await runTransaction(db, async (tx) => {
         const liveOrderSnap = await tx.get(orderRef);
@@ -130,14 +301,20 @@ export default function DeliveriesView({
           throw new Error('El pedido ya fue cerrado');
         }
 
-        const pending = Math.max(0, Number(liveOrder.saldoPendiente) || 0);
-        finalPaymentMethod =
-          pending > 0 ? deliveryPaymentMethod : liveOrder.medioPago || deliveryPaymentMethod;
-        const collected = finalPaymentMethod === 'Crédito' ? 0 : pending;
-
-        if (collected > 0 && !clientRef) {
-          throw new Error('El pedido con saldo pendiente debe tener un cliente vinculado');
+        const clientRef = liveOrder.clienteId ? getDocRef('clients', liveOrder.clienteId) : null;
+        const clientSnap = clientRef ? await tx.get(clientRef) : null;
+        if (clientRef && !clientSnap?.exists()) {
+          throw new Error('El cliente asociado ya no existe');
         }
+
+        const { valorEsperado: liveExpected, medioEsperado: liveExpectedMethod } =
+          getOrderExpectedDeliveryCollection(liveOrder);
+        const pendingBefore = Math.max(0, Math.round(Number(liveOrder.saldoPendiente) || 0));
+        const paidBefore = Math.max(0, Math.round(Number(liveOrder.montoPagado) || 0));
+        const finalMethod =
+          confirmMode === 'COMPLETO' ? liveExpectedMethod : deliveryPaymentMethod;
+        const finalAmount =
+          finalMethod === 'Crédito' ? 0 : Math.max(0, Math.round(deliverEffectiveAmount));
 
         const cashBefore =
           Number(
@@ -150,58 +327,499 @@ export default function DeliveriesView({
               (liveOrder.medioPago === 'Transferencia' ? liveOrder.montoPagado : 0)
           ) || 0;
 
-        tx.update(orderRef, {
-          estado: 'Entregado',
-          medioPago: finalPaymentMethod,
-          montoPagado: (Number(liveOrder.montoPagado) || 0) + collected,
-          montoPagadoEfectivo: cashBefore + (finalPaymentMethod === 'Efectivo' ? collected : 0),
-          montoPagadoTransferencia:
-            transferBefore + (finalPaymentMethod === 'Transferencia' ? collected : 0),
-          recaudoEfectivoEntrega:
-            (Number(liveOrder.recaudoEfectivoEntrega) || 0) +
-            (finalPaymentMethod === 'Efectivo' ? collected : 0),
-          saldoPendiente: pending - collected,
-          fechaEntrega: nowIso,
-          movimientoEntregaId: movRef.id
-        });
+        let nextSaldoPendiente = pendingBefore;
+        let nextMontoPagado = paidBefore;
+        let nextCash = cashBefore;
+        let nextTransfer = transferBefore;
+        let nextMedioPago = liveOrder.medioPago || finalMethod;
+        let nextRecaudoEfectivo = Number(liveOrder.recaudoEfectivoEntrega) || 0;
+        let collectedForOrder = 0;
+        let creditSurplus = 0;
+        let flagNovelty = false;
 
-        if (clientRef && collected > 0) {
-          tx.update(clientRef, {
-            saldoCxC: increment(-collected),
-            ultimoAbonoPedidoId: deliverModalOrder.id
+        if (pendingBefore === 0) {
+          const sameMethod = finalMethod === liveExpectedMethod;
+          if (finalMethod === 'Efectivo') {
+            nextRecaudoEfectivo += finalAmount;
+          }
+          if (sameMethod && finalAmount >= liveExpected) {
+            creditSurplus = Math.max(0, finalAmount - liveExpected);
+            if (creditSurplus > 0 && !clientRef) {
+              flagNovelty = true;
+              creditSurplus = 0;
+            }
+          } else {
+            flagNovelty = true;
+          }
+        } else {
+          if (finalMethod === 'Crédito') {
+            collectedForOrder = 0;
+            if (liveExpectedMethod !== 'Crédito' || cleanNotes) {
+              flagNovelty = true;
+            }
+          } else {
+            if (!clientRef) {
+              throw new Error('El pedido con saldo pendiente debe tener un cliente vinculado');
+            }
+            collectedForOrder = Math.min(pendingBefore, finalAmount);
+            creditSurplus = Math.max(0, finalAmount - pendingBefore);
+            nextSaldoPendiente = pendingBefore - collectedForOrder;
+            nextMontoPagado = paidBefore + collectedForOrder;
+            if (finalMethod === 'Efectivo') {
+              nextCash += collectedForOrder;
+              nextRecaudoEfectivo += finalAmount;
+            } else if (finalMethod === 'Transferencia') {
+              nextTransfer += collectedForOrder;
+            }
+            nextMedioPago = finalMethod;
+            if (finalAmount < liveExpected) {
+              flagNovelty = true;
+            }
+          }
+        }
+
+        if (confirmMode === 'NOVEDAD' && cleanNotes && !flagNovelty && creditSurplus === 0) {
+          flagNovelty = finalAmount !== liveExpected || finalMethod !== liveExpectedMethod;
+        }
+
+        const hasExactConfirmation =
+          !flagNovelty && finalAmount === liveExpected && finalMethod === liveExpectedMethod;
+
+        const orderUpdatePatch = {
+          estado: 'Entregado',
+          ordenRuta: null,
+          medioPago: nextMedioPago,
+          montoPagado: nextMontoPagado,
+          montoPagadoEfectivo: nextCash,
+          montoPagadoTransferencia: nextTransfer,
+          recaudoEfectivoEntrega: nextRecaudoEfectivo,
+          saldoPendiente: nextSaldoPendiente,
+          fechaEntrega: nowIso,
+          movimientoEntregaId: movRef.id,
+          confirmacionValorCompleto: hasExactConfirmation,
+          valorRecibidoEntrega: finalAmount,
+          medioRecibidoEntrega: finalMethod,
+          notasEntrega: cleanNotes,
+          novedadPendiente: flagNovelty,
+          novedadResumen: flagNovelty ? `${formatCOP(finalAmount)} (${finalMethod})` : '',
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id,
+          ...(proofDataUrl
+            ? {
+                tieneSoportePago: true,
+                soportePagoSubidoAt: nowIso,
+                soportePagoSubidoPor: activeOperator.nombre
+              }
+            : {}),
+          ...(creditSurplus > 0
+            ? {
+                excedenteSaldoAFavor:
+                  (Number(liveOrder.excedenteSaldoAFavor) || 0) + creditSurplus,
+                movimientoSaldoAFavorId: saldoMovRef.id
+              }
+            : {}),
+          ...(flagNovelty
+            ? {
+                novedadEntrega: {
+                  pendienteRevision: true,
+                  valorEsperado: liveExpected,
+                  valorRecibido: finalAmount,
+                  medioEsperado: liveExpectedMethod,
+                  medioRecibido: finalMethod,
+                  nota: cleanNotes || 'Diferencia reportada al entregar',
+                  reportadoPor: activeOperator.nombre,
+                  reportadoPorId: activeOperator.id,
+                  fecha: nowIso
+                }
+              }
+            : {})
+        };
+
+        tx.update(orderRef, orderUpdatePatch);
+
+        if (clientRef && (collectedForOrder > 0 || creditSurplus > 0)) {
+          const liveClient = clientSnap.data();
+          const nextClientCxC = Math.max(
+            0,
+            Math.round((Number(liveClient.saldoCxC) || 0) - collectedForOrder)
+          );
+          const nextClientSaldoAFavor = Math.max(
+            0,
+            Math.round((Number(liveClient.saldoAFavor) || 0) + creditSurplus)
+          );
+          const clientPatch = { ultimoAbonoPedidoId: deliverModalOrder.id };
+          if (collectedForOrder > 0) clientPatch.saldoCxC = nextClientCxC;
+          if (creditSurplus > 0) clientPatch.saldoAFavor = nextClientSaldoAFavor;
+          tx.update(clientRef, clientPatch);
+        }
+
+        if (proofDataUrl) {
+          tx.set(getDocRef('paymentProofs', deliverModalOrder.id), {
+            orderId: deliverModalOrder.id,
+            dataUrl: proofDataUrl,
+            mimeType: 'image/jpeg',
+            subidoPor: activeOperator.nombre,
+            subidoPorId: activeOperator.id,
+            rol: activeOperator.rol,
+            fecha: nowIso
           });
         }
 
         const costPending =
           Number(liveOrder.total) > 0
             ? Math.round(
-                (Number(liveOrder.costoTotalMercancia) || 0) * (pending / Number(liveOrder.total))
+                (Number(liveOrder.costoTotalMercancia) || 0) *
+                  (collectedForOrder / Number(liveOrder.total))
               )
             : 0;
-        const split = calcularRepartoFinanciero(collected, costPending, config.porcentajeOperativo);
+        const split = calcularRepartoFinanciero(
+          collectedForOrder,
+          costPending,
+          config.porcentajeOperativo
+        );
 
         tx.set(movRef, {
           consecutivo: nextConsecutivo('ENT'),
-          tipo: collected > 0 ? 'ABONO_CLIENTE' : 'ENTREGA_CONFIRMADA',
-          descripcion: `Entrega ${liveOrder.consecutivo} (${liveOrder.clienteNombre}) - Pago: ${finalPaymentMethod}`,
-          monto: collected,
+          tipo: collectedForOrder > 0 ? 'ABONO_CLIENTE' : 'ENTREGA_CONFIRMADA',
+          descripcion: `Entrega ${liveOrder.consecutivo} (${liveOrder.clienteNombre}) - Recibido: ${formatCOP(finalAmount)} (${finalMethod})${flagNovelty ? ' [CON NOVEDAD]' : ''}${cleanNotes ? ` | Nota: ${cleanNotes}` : ''}`,
+          observaciones: cleanNotes,
+          monto: collectedForOrder,
           costoReposicion: split.costoReposicion,
           montoOperativo: split.montoOperativo,
           montoUtilidad: split.montoUtilidad,
-          medioPago: finalPaymentMethod,
+          medioPago: finalMethod,
           usuario: activeOperator.nombre,
           rol: activeOperator.rol,
           fecha: nowIso,
           referenciaId: deliverModalOrder.id
         });
+
+        if (creditSurplus > 0) {
+          tx.set(saldoMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'SALDO_A_FAVOR',
+            descripcion: `Excedente abonado a saldo a favor del cliente ${liveOrder.clienteNombre} (${liveOrder.consecutivo})`,
+            observaciones: cleanNotes,
+            monto: creditSurplus,
+            costoReposicion: 0,
+            montoOperativo: 0,
+            montoUtilidad: 0,
+            medioPago: finalMethod,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: deliverModalOrder.id,
+            clienteId: liveOrder.clienteId
+          });
+        }
+
+        if (flagNovelty) {
+          toastMessage = `Entrega ${liveOrder.consecutivo} confirmada con novedad reportada al despachador/administrador`;
+          toastType = 'warning';
+        } else if (creditSurplus > 0) {
+          toastMessage = `Entrega ${liveOrder.consecutivo} confirmada (+${formatCOP(creditSurplus)} abonado a saldo a favor del cliente)`;
+        } else {
+          toastMessage = `Entrega ${liveOrder.consecutivo} confirmada (${finalMethod})`;
+        }
       });
 
-      const orderConsecutivo = deliverModalOrder.consecutivo;
       setDeliverModalOrder(null);
-      showToast(`Entrega ${orderConsecutivo} confirmada (${finalPaymentMethod})`);
+      showToast(toastMessage, toastType);
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error confirmando entrega'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const openAdjustModal = (order) => {
+    const { valorEsperado } = getOrderExpectedDeliveryCollection(order);
+    const defaultCollected =
+      order.novedadEntrega?.valorRecibido !== undefined
+        ? Number(order.novedadEntrega.valorRecibido)
+        : Number(order.montoPagado) || valorEsperado;
+    const defaultMethod =
+      order.novedadEntrega?.medioRecibido || order.medioPago || 'Efectivo';
+
+    setAdjustModalOrder(order);
+    setAdjustClientId(order.clienteId || '');
+    setAdjustMethod(defaultMethod);
+    setAdjustCollectedAmount(defaultMethod === 'Crédito' ? '0' : String(defaultCollected));
+    setAdjustShortfallMode(order.clienteId ? 'CREDITO' : 'DESCUENTO');
+    setAdjustNote('');
+    setAdjustProofDataUrl('');
+    setCompressingAdjustProof(false);
+  };
+
+  const handleResolveOrderAdjustment = async (event) => {
+    event.preventDefault();
+    if (!adjustModalOrder || !canResolveNovelties) return;
+
+    const targetRaw =
+      adjustMethod === 'Crédito' ? 0 : Math.round(Number(adjustCollectedAmount));
+    if (!Number.isFinite(targetRaw) || targetRaw < 0) {
+      return showToast('Ingresa un valor pagado válido', 'warning');
+    }
+
+    if (
+      adjustMethod === 'Transferencia' &&
+      targetRaw > 0 &&
+      !adjustModalOrder.tieneSoportePago &&
+      !adjustProofDataUrl
+    ) {
+      return showToast(
+        'Carga el soporte fotográfico de la transferencia antes de aplicar este ajuste',
+        'warning'
+      );
+    }
+
+    setSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const orderRef = getDocRef('orders', adjustModalOrder.id);
+      const adjustMovRef = doc(getColRef('movements'));
+      const saldoMovRef = doc(getColRef('movements'));
+      const selectedClientObj = adjustClientId
+        ? clients.find((c) => c.id === adjustClientId) || null
+        : null;
+
+      await runTransaction(db, async (tx) => {
+        const liveOrderSnap = await tx.get(orderRef);
+        if (!liveOrderSnap.exists()) throw new Error('El pedido ya no existe');
+        const liveOrder = liveOrderSnap.data();
+        if (liveOrder.estado === 'Anulado') {
+          throw new Error('No se puede ajustar un pedido anulado');
+        }
+
+        const prevClientId = liveOrder.clienteId || null;
+        const nextClientId = adjustClientId || null;
+        if (prevClientId && nextClientId !== prevClientId) {
+          if ((Number(liveOrder.saldoPendiente) || 0) > 0 || (Number(liveOrder.excedenteSaldoAFavor) || 0) > 0) {
+            throw new Error(
+              'Este pedido ya tiene cartera o saldo a favor vinculado al cliente original; anúlalo para cambiar de cliente.'
+            );
+          }
+        }
+
+        const targetClientRef = nextClientId ? getDocRef('clients', nextClientId) : null;
+        const targetClientSnap = targetClientRef ? await tx.get(targetClientRef) : null;
+        if (targetClientRef && !targetClientSnap?.exists()) {
+          throw new Error('El cliente seleccionado ya no existe');
+        }
+
+        const originalTotal = Math.max(0, Math.round(Number(liveOrder.total) || 0));
+        const saldoAFavorAplicado = Math.max(
+          0,
+          Math.round(Number(liveOrder.saldoAFavorAplicado) || 0)
+        );
+        const totalACobrar = Math.max(0, originalTotal - saldoAFavorAplicado);
+
+        let nextTotal = originalTotal;
+        let nextTotalACobrar = totalACobrar;
+        let nextDescuentoUnico = Math.max(0, Math.round(Number(liveOrder.descuentoUnico) || 0));
+        let nextSaldoPendiente = 0;
+        let targetPaidAppliedToOrder = Math.min(totalACobrar, targetRaw);
+        const excedenteNew = Math.max(0, targetRaw - totalACobrar);
+
+        if (targetRaw < totalACobrar) {
+          const shortfall = totalACobrar - targetRaw;
+          if (adjustShortfallMode === 'DESCUENTO') {
+            nextDescuentoUnico += shortfall;
+            nextTotal = Math.max(0, originalTotal - shortfall);
+            nextTotalACobrar = targetRaw;
+            nextSaldoPendiente = 0;
+          } else {
+            if (!targetClientRef) {
+              throw new Error(
+                'Selecciona un cliente para dejar el saldo pendiente a crédito (CxC), o elige "Ajustar como descuento".'
+              );
+            }
+            nextSaldoPendiente = shortfall;
+          }
+        }
+
+        if (excedenteNew > 0 && !targetClientRef) {
+          throw new Error(
+            'Selecciona o vincula el cliente del pedido para poder abonarle el excedente como Saldo a Favor.'
+          );
+        }
+
+        const prevCash =
+          Number(
+            liveOrder.montoPagadoEfectivo ??
+              (liveOrder.medioPago === 'Efectivo' ? liveOrder.montoPagado : 0)
+          ) || 0;
+        const prevTransfer =
+          Number(
+            liveOrder.montoPagadoTransferencia ??
+              (liveOrder.medioPago === 'Transferencia' ? liveOrder.montoPagado : 0)
+          ) || 0;
+        const prevPaid = prevCash + prevTransfer;
+        const prevSaldoPendiente = Math.max(0, Math.round(Number(liveOrder.saldoPendiente) || 0));
+        const prevExcedente = Math.max(0, Math.round(Number(liveOrder.excedenteSaldoAFavor) || 0));
+
+        const nextCash = adjustMethod === 'Efectivo' ? targetPaidAppliedToOrder : 0;
+        const nextTransfer = adjustMethod === 'Transferencia' ? targetPaidAppliedToOrder : 0;
+        const deltaMonto = targetPaidAppliedToOrder - prevPaid;
+        const deltaEfectivo = nextCash - prevCash;
+        const deltaTransferencia = nextTransfer - prevTransfer;
+        const deltaCxC = nextSaldoPendiente - prevSaldoPendiente;
+        const deltaAFavor = excedenteNew - prevExcedente;
+
+        const nextCovered = targetPaidAppliedToOrder + saldoAFavorAplicado;
+        const prevReparto = liveOrder.reparto || {
+          costoReposicion: 0,
+          montoOperativo: 0,
+          montoUtilidad: 0
+        };
+        const prop = nextTotal > 0 ? Math.min(1, nextCovered / nextTotal) : 0;
+        const nextReparto = calcularRepartoFinanciero(
+          nextCovered,
+          Math.round((Number(liveOrder.costoTotalMercancia) || 0) * prop),
+          config.porcentajeOperativo
+        );
+        const deltaReposicion = nextReparto.costoReposicion - (Number(prevReparto.costoReposicion) || 0);
+        const deltaOperativo = nextReparto.montoOperativo - (Number(prevReparto.montoOperativo) || 0);
+        const deltaUtilidad = nextReparto.montoUtilidad - (Number(prevReparto.montoUtilidad) || 0);
+
+        if (targetClientRef) {
+          const liveClient = targetClientSnap.data();
+          const liveCxC = Math.max(0, Math.round(Number(liveClient.saldoCxC) || 0));
+          const liveAFavor = Math.max(0, Math.round(Number(liveClient.saldoAFavor) || 0));
+          const updatedCxC = liveCxC + deltaCxC;
+          const updatedAFavor = liveAFavor + deltaAFavor;
+          if (updatedCxC < 0 || updatedAFavor < 0) {
+            throw new Error(
+              'La cartera o el saldo a favor del cliente ya fue utilizado en otra operación.'
+            );
+          }
+          tx.update(targetClientRef, {
+            saldoCxC: updatedCxC,
+            saldoAFavor: updatedAFavor,
+            ultimoAjustePedidoId: adjustModalOrder.id
+          });
+        }
+
+        const cleanAdjustNote = adjustNote.trim().slice(0, 500);
+        const prevAdjustIds = Array.isArray(liveOrder.movimientosAjusteIds)
+          ? liveOrder.movimientosAjusteIds
+          : [];
+
+        const shouldWriteAdjustMov =
+          deltaMonto !== 0 ||
+          deltaEfectivo !== 0 ||
+          deltaTransferencia !== 0 ||
+          deltaCxC !== 0 ||
+          adjustMethod !== liveOrder.medioPago ||
+          Boolean(cleanAdjustNote);
+
+        tx.update(orderRef, {
+          clienteId: nextClientId,
+          clienteNombre:
+            selectedClientObj?.nombre || liveOrder.clienteNombre || 'Cliente Mostrador',
+          clienteTelefono: selectedClientObj?.telefono || liveOrder.clienteTelefono || '',
+          clienteDireccion: selectedClientObj?.direccion || liveOrder.clienteDireccion || '',
+          total: nextTotal,
+          totalACobrar: nextTotalACobrar,
+          descuentoUnico: nextDescuentoUnico,
+          medioPago: adjustMethod,
+          montoPagado: targetPaidAppliedToOrder,
+          montoPagadoEfectivo: nextCash,
+          montoPagadoTransferencia: nextTransfer,
+          recaudoEfectivoEntrega: adjustMethod === 'Efectivo' ? targetRaw : 0,
+          saldoPendiente: nextSaldoPendiente,
+          excedenteSaldoAFavor: excedenteNew,
+          reparto: nextReparto,
+          novedadPendiente: false,
+          novedadResumen: '',
+          ultimoAjustePor: activeOperator.nombre,
+          ultimoAjusteAt: nowIso,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id,
+          ...(adjustProofDataUrl
+            ? {
+                tieneSoportePago: true,
+                soportePagoSubidoAt: nowIso,
+                soportePagoSubidoPor: activeOperator.nombre
+              }
+            : {}),
+          ...(deltaAFavor > 0 && !liveOrder.movimientoSaldoAFavorId
+            ? { movimientoSaldoAFavorId: saldoMovRef.id }
+            : {}),
+          ...(shouldWriteAdjustMov
+            ? { movimientosAjusteIds: [...prevAdjustIds, adjustMovRef.id] }
+            : {}),
+          ...(liveOrder.novedadEntrega
+            ? {
+                novedadEntrega: {
+                  ...liveOrder.novedadEntrega,
+                  pendienteRevision: false,
+                  resueltaPor: activeOperator.nombre,
+                  resueltaAt: nowIso,
+                  notaResolucion: cleanAdjustNote || 'Ajuste aplicado al pedido'
+                }
+              }
+            : {})
+        });
+
+        if (adjustProofDataUrl) {
+          tx.set(getDocRef('paymentProofs', adjustModalOrder.id), {
+            orderId: adjustModalOrder.id,
+            dataUrl: adjustProofDataUrl,
+            mimeType: 'image/jpeg',
+            subidoPor: activeOperator.nombre,
+            subidoPorId: activeOperator.id,
+            rol: activeOperator.rol,
+            fecha: nowIso
+          });
+        }
+
+        if (shouldWriteAdjustMov) {
+          tx.set(adjustMovRef, {
+            consecutivo: nextConsecutivo('AJU'),
+            tipo: 'AJUSTE_PEDIDO',
+            descripcion: `Ajuste pedido ${liveOrder.consecutivo} (${selectedClientObj?.nombre || liveOrder.clienteNombre}) · Pagado: ${formatCOP(targetPaidAppliedToOrder)} (${adjustMethod})${nextSaldoPendiente > 0 ? ` · CxC: ${formatCOP(nextSaldoPendiente)}` : ''}${cleanAdjustNote ? ` | ${cleanAdjustNote}` : ''}`,
+            observaciones: cleanAdjustNote,
+            monto: deltaMonto,
+            deltaEfectivo,
+            deltaTransferencia,
+            costoReposicion: deltaReposicion,
+            montoOperativo: deltaOperativo,
+            montoUtilidad: deltaUtilidad,
+            medioPago: adjustMethod,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: adjustModalOrder.id
+          });
+        }
+
+        if (deltaAFavor !== 0) {
+          tx.set(saldoMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'SALDO_A_FAVOR',
+            descripcion: `Ajuste saldo a favor cliente (${liveOrder.consecutivo}) · ${deltaAFavor > 0 ? '+' : ''}${formatCOP(deltaAFavor)}`,
+            observaciones: cleanAdjustNote,
+            monto: deltaAFavor,
+            costoReposicion: 0,
+            montoOperativo: 0,
+            montoUtilidad: 0,
+            medioPago: adjustMethod,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: adjustModalOrder.id,
+            clienteId: nextClientId
+          });
+        }
+      });
+
+      setAdjustModalOrder(null);
+      showToast(`Pedido ${adjustModalOrder.consecutivo} ajustado correctamente`);
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible aplicar el ajuste al pedido'), 'error');
     } finally {
       setSaving(false);
     }
@@ -222,14 +840,16 @@ export default function DeliveriesView({
         const liveOrder = liveOrderSnap.data();
         if (liveOrder.estado === 'Anulado') throw new Error('El pedido ya fue anulado');
 
-        const linkedMovementIds = [liveOrder.movimientoId, liveOrder.movimientoEntregaId].filter(
-          Boolean
-        );
+        const linkedMovementIds = [
+          liveOrder.movimientoId,
+          liveOrder.movimientoEntregaId,
+          ...(Array.isArray(liveOrder.movimientosAjusteIds) ? liveOrder.movimientosAjusteIds : [])
+        ].filter(Boolean);
         const legacyMovementIds = movements
           .filter(
             (movement) =>
               movement.referenciaId === order.id &&
-              ['VENTA', 'VENTA_CREDITO', 'ABONO_CLIENTE', 'ENTREGA_CONFIRMADA'].includes(
+              ['VENTA', 'VENTA_CREDITO', 'ABONO_CLIENTE', 'ENTREGA_CONFIRMADA', 'AJUSTE_PEDIDO'].includes(
                 movement.tipo
               )
           )
@@ -247,6 +867,19 @@ export default function DeliveriesView({
         const paymentMovementSnaps = [];
         for (const movementId of paymentMovementIds) {
           paymentMovementSnaps.push(await tx.get(getDocRef('movements', movementId)));
+        }
+
+        const extraSaldoMovs = movements.filter(
+          (m) => m.referenciaId === order.id && m.tipo === 'SALDO_A_FAVOR'
+        );
+        const saldoAFavorMovIds = [
+          ...new Set(
+            [liveOrder.movimientoSaldoAFavorId, ...extraSaldoMovs.map((m) => m.id)].filter(Boolean)
+          )
+        ];
+        const saldoAFavorMovSnaps = [];
+        for (const movId of saldoAFavorMovIds) {
+          saldoAFavorMovSnaps.push(await tx.get(getDocRef('movements', movId)));
         }
 
         const productQtyMap = new Map();
@@ -267,10 +900,13 @@ export default function DeliveriesView({
           productSnaps.push({ ref, entry, snap: await tx.get(ref) });
         }
 
-        const clientRef =
-          liveOrder.clienteId && Number(liveOrder.saldoPendiente) > 0
-            ? getDocRef('clients', liveOrder.clienteId)
-            : null;
+        const pendingCxC = Math.max(0, Math.round(Number(liveOrder.saldoPendiente) || 0));
+        const usedSaldoAFavor = Math.max(0, Math.round(Number(liveOrder.saldoAFavorAplicado) || 0));
+        const earnedSaldoAFavor = Math.max(0, Math.round(Number(liveOrder.excedenteSaldoAFavor) || 0));
+        const needsClientUpdate =
+          Boolean(liveOrder.clienteId) &&
+          (pendingCxC > 0 || usedSaldoAFavor > 0 || earnedSaldoAFavor > 0);
+        const clientRef = needsClientUpdate ? getDocRef('clients', liveOrder.clienteId) : null;
         const clientSnap = clientRef ? await tx.get(clientRef) : null;
 
         if (paymentMovementSnaps.some((snap) => !snap.exists())) {
@@ -283,7 +919,10 @@ export default function DeliveriesView({
           .map((snap) => ({ id: snap.id, ...snap.data() }))
           .filter(
             (movement) =>
-              Number(movement.monto) > 0 && ['VENTA', 'ABONO_CLIENTE'].includes(movement.tipo)
+              ['VENTA', 'ABONO_CLIENTE', 'AJUSTE_PEDIDO'].includes(movement.tipo) &&
+              ((Number(movement.monto) || 0) !== 0 ||
+                (Number(movement.deltaEfectivo) || 0) !== 0 ||
+                (Number(movement.deltaTransferencia) || 0) !== 0)
           );
 
         const reversedTotal = paidMovements.reduce(
@@ -307,19 +946,25 @@ export default function DeliveriesView({
         if (clientRef && !clientSnap.exists()) {
           throw new Error('No se puede anular: el cliente asociado ya no existe');
         }
-        if (
-          clientRef &&
-          (Number(clientSnap.data().saldoCxC) || 0) < (Number(liveOrder.saldoPendiente) || 0)
-        ) {
+        if (clientRef && (Number(clientSnap.data().saldoCxC) || 0) < pendingCxC) {
           throw new Error(
             'No se puede anular: la cartera del cliente es inferior al saldo pendiente del pedido. Solicita conciliación.'
+          );
+        }
+        if (clientRef && (Number(clientSnap.data().saldoAFavor) || 0) < earnedSaldoAFavor) {
+          throw new Error(
+            'No se puede anular: el cliente ya consumió el saldo a favor generado por este pedido.'
           );
         }
 
         tx.update(orderRef, {
           estado: 'Anulado',
+          ordenRuta: null,
+          novedadPendiente: false,
           fechaAnulacion: nowIso,
-          anuladoPor: activeOperator.nombre
+          anuladoPor: activeOperator.nombre,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
         });
 
         productSnaps.forEach(({ ref, entry, snap }) => {
@@ -329,10 +974,17 @@ export default function DeliveriesView({
         });
 
         if (clientRef) {
-          tx.update(clientRef, {
-            saldoCxC:
-              (Number(clientSnap.data().saldoCxC) || 0) - (Number(liveOrder.saldoPendiente) || 0)
-          });
+          const clientPatch = {};
+          if (pendingCxC > 0) {
+            clientPatch.saldoCxC = (Number(clientSnap.data().saldoCxC) || 0) - pendingCxC;
+          }
+          if (usedSaldoAFavor > 0 || earnedSaldoAFavor > 0) {
+            clientPatch.saldoAFavor =
+              Math.max(0, Math.round(Number(clientSnap.data().saldoAFavor) || 0)) -
+              earnedSaldoAFavor +
+              usedSaldoAFavor;
+          }
+          tx.update(clientRef, clientPatch);
         }
 
         const reversals = paidMovements.length
@@ -355,6 +1007,12 @@ export default function DeliveriesView({
             tipo: 'ANULACION',
             descripcion: `Contra-asiento por anulación de ${liveOrder.consecutivo} (${liveOrder.clienteNombre})${payment.id ? ` · Reverso de ${payment.id}` : ''}`,
             monto: Number(payment.monto) || 0,
+            ...(payment.deltaEfectivo !== undefined
+              ? { deltaEfectivo: Number(payment.deltaEfectivo) || 0 }
+              : {}),
+            ...(payment.deltaTransferencia !== undefined
+              ? { deltaTransferencia: Number(payment.deltaTransferencia) || 0 }
+              : {}),
             costoReposicion: Number(payment.costoReposicion) || 0,
             montoOperativo: Number(payment.montoOperativo) || 0,
             montoUtilidad: Number(payment.montoUtilidad) || 0,
@@ -366,6 +1024,29 @@ export default function DeliveriesView({
             movimientoRevertidoId: payment.id || null
           });
         }
+
+        for (const snap of saldoAFavorMovSnaps) {
+          if (!snap.exists()) continue;
+          const m = snap.data();
+          const mAmount = Number(m.monto) || 0;
+          if (mAmount === 0) continue;
+          const reversalRef = doc(getColRef('movements'));
+          tx.set(reversalRef, {
+            consecutivo: nextConsecutivo('ANU'),
+            tipo: 'ANULACION',
+            descripcion: `Reverso de saldo a favor por anulación de ${liveOrder.consecutivo} (${liveOrder.clienteNombre})`,
+            monto: mAmount,
+            costoReposicion: 0,
+            montoOperativo: 0,
+            montoUtilidad: 0,
+            medioPago: m.medioPago || 'Efectivo',
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: order.id,
+            movimientoRevertidoId: snap.id
+          });
+        }
       });
 
       setConfirmCancelOrder(null);
@@ -373,6 +1054,43 @@ export default function DeliveriesView({
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error al anular pedido'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleDeleteAnnulledOrder = async () => {
+    if (!isAdmin || !confirmDeleteAnnulledOrder) return;
+    const target = confirmDeleteAnnulledOrder;
+    if (target.estado !== 'Anulado') {
+      return showToast('Solo se pueden borrar despachos marcados como Anulado', 'warning');
+    }
+
+    setSaving(true);
+    try {
+      const batch = writeBatch(db);
+      batch.delete(getDocRef('orders', target.id));
+      batch.delete(getDocRef('paymentProofs', target.id));
+      batch.set(doc(getColRef('movements')), {
+        consecutivo: nextConsecutivo('DEL'),
+        tipo: 'ELIMINACION_PEDIDO_ANULADO',
+        descripcion: `Borrado definitivo del despacho anulado ${target.consecutivo || target.id} (${target.clienteNombre || 'Cliente'})`,
+        monto: 0,
+        costoReposicion: 0,
+        montoOperativo: 0,
+        montoUtilidad: 0,
+        medioPago: 'Sistema',
+        usuario: activeOperator.nombre,
+        rol: 'Administrador',
+        fecha: new Date().toISOString(),
+        referenciaId: target.id
+      });
+      await batch.commit();
+      setConfirmDeleteAnnulledOrder(null);
+      showToast(`Despacho anulado ${target.consecutivo} eliminado definitivamente`, 'warning');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible eliminar el despacho anulado'), 'error');
     } finally {
       setSaving(false);
     }
@@ -415,33 +1133,122 @@ export default function DeliveriesView({
     ? buildMapsDirectionsUrl(deliverModalOrder.ubicacionUrl, deliverModalOrder.clienteDireccion)
     : null;
 
+  const adjustBaseTotalACobrar = adjustModalOrder
+    ? Math.max(
+        0,
+        Math.round(
+          Number(
+            adjustModalOrder.totalACobrar ??
+              (Number(adjustModalOrder.total) || 0) -
+                (Number(adjustModalOrder.saldoAFavorAplicado) || 0)
+          ) || 0
+        )
+      )
+    : 0;
+  const adjustParsedCollected =
+    adjustMethod === 'Crédito' ? 0 : Math.max(0, Math.round(Number(adjustCollectedAmount) || 0));
+  const adjustShortfall = Math.max(0, adjustBaseTotalACobrar - adjustParsedCollected);
+  const adjustSurplus = Math.max(0, adjustParsedCollected - adjustBaseTotalACobrar);
+
   return (
     <div className="space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-extrabold text-white">
             {isDom ? `Mis Entregas (${activeOperator.nombre})` : 'Control de Entregas y Rutas'}
           </h2>
           <p className="text-sm text-slate-400">
-            Seguimiento logístico, rutas en Maps y confirmación de recaudo
+            Orden de ruta asignado, soportes de transferencia, novedades y confirmación de recaudo
           </p>
         </div>
 
-        <div className="flex gap-1 bg-[#0f1229] p-1 rounded-xl border border-purple-500/25 text-xs font-semibold overflow-x-auto">
-          {['ALL', 'Pendiente', 'En Ruta', 'Entregado', 'Anulado'].map((st) => (
-            <button
-              key={st}
-              type="button"
-              onClick={() => setFilterStatus(st)}
-              className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
-                filterStatus === st ? 'bg-purple-600 text-white' : 'text-slate-400'
-              }`}
+        <div className="flex flex-wrap items-center gap-2">
+          {!isDom && (
+            <select
+              value={filterCourierId}
+              onChange={(e) => setFilterCourierId(e.target.value)}
+              className="px-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs font-semibold text-white"
             >
-              {st === 'ALL' ? 'Todos' : st}
-            </button>
-          ))}
+              <option value="ALL">Todos los repartidores</option>
+              <option value="__DELIVERY_APP__">Solo Delivery App</option>
+              {couriersList.map((c) => (
+                <option key={c.id} value={c.id}>
+                  Ruta: {c.nombre}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <div className="flex gap-1 bg-[#0f1229] p-1 rounded-xl border border-purple-500/25 text-xs font-semibold overflow-x-auto">
+            {['ALL', 'Pendiente', 'En Ruta', 'Entregado', 'Anulado'].map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setFilterStatus(st)}
+                className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
+                  filterStatus === st ? 'bg-purple-600 text-white' : 'text-slate-400'
+                }`}
+              >
+                {st === 'ALL' ? 'Todos' : st}
+              </button>
+            ))}
+            {!isDom && noveltiesOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setFilterStatus('NOVEDADES')}
+                className={`px-2.5 py-1.5 rounded-lg whitespace-nowrap ${
+                  filterStatus === 'NOVEDADES'
+                    ? 'bg-rose-600 text-white'
+                    : 'bg-rose-500/15 text-rose-300'
+                }`}
+              >
+                Novedades ({noveltiesOrders.length})
+              </button>
+            )}
+          </div>
         </div>
       </div>
+
+      {notificationState && notificationState !== 'granted' && notificationState !== 'unsupported' && (
+        <div className="bg-purple-500/15 border border-purple-500/35 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-purple-100 flex items-center gap-2">
+            <Bell className="w-4 h-4 text-orange-400 shrink-0" />
+            {notificationState === 'denied'
+              ? 'Las notificaciones del navegador están bloqueadas; habilítalas en el candado de la barra de dirección para recibir alertas.'
+              : isDom
+                ? 'Activa las notificaciones push para enterarte al instante cuando te asignen o actualicen un pedido.'
+                : 'Activa las notificaciones push para recibir alertas inmediatas cuando un domiciliario cambie estados o reporte novedades.'}
+          </span>
+          {notificationState !== 'denied' && (
+            <button
+              type="button"
+              onClick={onRequestNotifications}
+              className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold"
+            >
+              Activar Alertas
+            </button>
+          )}
+        </div>
+      )}
+
+      {!isDom && noveltiesOrders.length > 0 && (
+        <div className="bg-rose-500/15 border border-rose-500/40 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <span className="text-rose-100 flex items-center gap-2 font-semibold">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            Hay {noveltiesOrders.length}{' '}
+            {noveltiesOrders.length === 1
+              ? 'entrega con novedad reportada pendiente de revisión y ajuste.'
+              : 'entregas con novedades reportadas pendientes de revisión y ajuste.'}
+          </span>
+          <button
+            type="button"
+            onClick={() => setFilterStatus('NOVEDADES')}
+            className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-bold"
+          >
+            Ver Novedades
+          </button>
+        </div>
+      )}
 
       {isDom && (
         <div className="space-y-3">
@@ -461,7 +1268,7 @@ export default function DeliveriesView({
                 </p>
               ) : (
                 <p className="text-xs text-slate-400">
-                  Inicia tu turno para activar el seguimiento GPS en mapa y registrar tu jornada.
+                  Inicia tu turno para activar el seguimiento GPS en tiempo real cada segundo y registrar tu jornada.
                 </p>
               )}
             </div>
@@ -500,26 +1307,6 @@ export default function DeliveriesView({
               </div>
             )}
           </div>
-
-          {notificationState && notificationState !== 'granted' && notificationState !== 'unsupported' && (
-            <div className="bg-purple-500/15 border border-purple-500/35 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-              <span className="text-purple-100 flex items-center gap-2">
-                <Bell className="w-4 h-4 text-orange-400 shrink-0" />
-                {notificationState === 'denied'
-                  ? 'Las notificaciones del navegador están bloqueadas; habilítalas en el candado de la barra de dirección para recibir alertas.'
-                  : 'Activa las notificaciones push para enterarte al instante cuando te asignen un pedido.'}
-              </span>
-              {notificationState !== 'denied' && (
-                <button
-                  type="button"
-                  onClick={onRequestNotifications}
-                  className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold"
-                >
-                  Activar Alertas
-                </button>
-              )}
-            </div>
-          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
             <div className="bg-gradient-to-r from-purple-700/90 to-orange-600/90 text-white p-5 rounded-2xl shadow-xl border border-orange-400/30 flex items-center justify-between">
@@ -563,18 +1350,70 @@ export default function DeliveriesView({
             const pendingAmount = Math.max(0, Number(o.saldoPendiente) || 0);
             const isBusy = busyOrderId === o.id;
             const mapsUrl = buildMapsDirectionsUrl(o.ubicacionUrl, o.clienteDireccion);
+            const routeInfo = routeMap.get(o.id);
+            const expectedInfo = getOrderExpectedDeliveryCollection(o);
+
             return (
               <div
                 key={o.id}
-                className="bg-[#0f1229] rounded-2xl border border-purple-500/20 p-4 flex flex-col justify-between gap-3"
+                className={`bg-[#0f1229] rounded-2xl border p-4 flex flex-col justify-between gap-3 ${
+                  o.novedadPendiente
+                    ? 'border-rose-500/50 shadow-lg shadow-rose-950/20'
+                    : routeInfo?.stopNumber === 1
+                      ? 'border-orange-400/50'
+                      : 'border-purple-500/20'
+                }`}
               >
                 <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-bold text-purple-300 bg-purple-500/20 px-2 py-0.5 rounded-md">
-                      {o.consecutivo}
-                    </span>
-                    <StatusBadge status={o.estado} />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-bold text-purple-300 bg-purple-500/20 px-2 py-0.5 rounded-md">
+                        {o.consecutivo}
+                      </span>
+                      {routeInfo && (
+                        <span
+                          className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md border ${
+                            routeInfo.stopNumber === 1
+                              ? 'bg-orange-500/20 text-orange-300 border-orange-400/40'
+                              : 'bg-purple-500/15 text-purple-200 border-purple-500/30'
+                          }`}
+                        >
+                          Parada #{routeInfo.stopNumber} de {routeInfo.totalStops}
+                        </span>
+                      )}
+                      {o.tipoEntrega === 'DELIVERY_APP' && (
+                        <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                          App · {o.deliveryAppPago === 'DESPACHO' ? 'Paga Despacho' : 'Paga Cliente'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {canReorderRoutes && routeInfo && routeInfo.totalStops > 1 && (
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            disabled={isBusy || routeInfo.stopNumber <= 1}
+                            onClick={() => handleMoveRouteStop(o, -1)}
+                            title="Subir prioridad en ruta"
+                            className="p-1 rounded-md bg-[#161a38] border border-purple-500/25 text-slate-200 hover:border-orange-400/60 disabled:opacity-30"
+                          >
+                            <ArrowUp className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isBusy || routeInfo.stopNumber >= routeInfo.totalStops}
+                            onClick={() => handleMoveRouteStop(o, 1)}
+                            title="Bajar prioridad en ruta"
+                            className="p-1 rounded-md bg-[#161a38] border border-purple-500/25 text-slate-200 hover:border-orange-400/60 disabled:opacity-30"
+                          >
+                            <ArrowDown className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      )}
+                      <StatusBadge status={o.estado} />
+                    </div>
                   </div>
+
                   <h4 className="font-bold text-white mt-2">{o.clienteNombre}</h4>
                   {o.clienteDireccion && (
                     <p className="text-xs text-slate-300 flex items-center gap-1 mt-1">
@@ -601,9 +1440,18 @@ export default function DeliveriesView({
                         <ExternalLink className="w-3 h-3" />
                       </a>
                     )}
+                    {o.tieneSoportePago && (
+                      <button
+                        type="button"
+                        onClick={() => setProofViewOrder(o)}
+                        className="text-xs font-bold text-cyan-300 hover:text-cyan-200 inline-flex items-center gap-1 bg-cyan-500/15 border border-cyan-500/30 px-2.5 py-1 rounded-lg"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" /> Ver Soporte
+                      </button>
+                    )}
                   </div>
                   <p className="text-xs text-slate-400 mt-1.5">
-                    {formatDateTime(o.fecha)} · Domiciliario:{' '}
+                    {formatDateTime(o.fecha)} · Entrega:{' '}
                     <strong className="text-slate-200">{o.domiciliario}</strong>
                     {Number(o.domicilioCosto) > 0 && (
                       <span className="text-purple-300">
@@ -626,10 +1474,60 @@ export default function DeliveriesView({
                     ))}
                   </div>
 
+                  {Number(o.saldoAFavorAplicado) > 0 && (
+                    <div className="mt-2 text-[11px] font-semibold text-emerald-300 bg-emerald-500/10 border border-emerald-500/25 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                      <span>Saldo a favor descontado:</span>
+                      <span>-{formatCOP(o.saldoAFavorAplicado)}</span>
+                    </div>
+                  )}
+
+                  {Number(o.excedenteSaldoAFavor) > 0 && (
+                    <div className="mt-2 text-[11px] font-semibold text-emerald-200 bg-emerald-500/15 border border-emerald-500/35 rounded-lg px-2.5 py-1.5 flex items-center justify-between">
+                      <span className="inline-flex items-center gap-1">
+                        <Wallet className="w-3.5 h-3.5 text-emerald-400" /> Excedente → Saldo a favor:
+                      </span>
+                      <span>+{formatCOP(o.excedenteSaldoAFavor)}</span>
+                    </div>
+                  )}
+
                   {o.observaciones && (
                     <div className="mt-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
                       <MessageSquareText className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
                       <p className="break-words">{o.observaciones}</p>
+                    </div>
+                  )}
+
+                  {o.notasEntrega && (
+                    <div className="mt-2 bg-purple-500/10 border border-purple-500/30 rounded-xl p-2.5 text-xs text-purple-100 flex items-start gap-2">
+                      <NotebookPen className="w-4 h-4 text-purple-300 shrink-0 mt-0.5" />
+                      <p className="break-words">
+                        <strong>Bloc de entrega:</strong> {o.notasEntrega}
+                      </p>
+                    </div>
+                  )}
+
+                  {o.novedadEntrega && (
+                    <div
+                      className={`mt-2 rounded-xl p-2.5 text-xs border space-y-1 ${
+                        o.novedadPendiente
+                          ? 'bg-rose-500/15 border-rose-500/40 text-rose-100'
+                          : 'bg-slate-800/60 border-slate-600/40 text-slate-300'
+                      }`}
+                    >
+                      <p className="font-bold flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-rose-400 shrink-0" />
+                        {o.novedadPendiente
+                          ? 'Novedad pendiente de ajuste'
+                          : `Novedad ajustada (${o.novedadEntrega.resueltaPor || 'Oficina'})`}
+                      </p>
+                      <p>
+                        Esperado: {formatCOP(o.novedadEntrega.valorEsperado)} ({o.novedadEntrega.medioEsperado}) ·
+                        Recibido: <strong>{formatCOP(o.novedadEntrega.valorRecibido)}</strong> ({o.novedadEntrega.medioRecibido})
+                      </p>
+                      {o.novedadEntrega.nota && <p>Nota: {o.novedadEntrega.nota}</p>}
+                      {o.novedadEntrega.notaResolucion && (
+                        <p className="text-emerald-300">Resolución: {o.novedadEntrega.notaResolucion}</p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -646,16 +1544,20 @@ export default function DeliveriesView({
                         </p>
                         {Number(o.montoPagado) > 0 && (
                           <p className="text-[11px] text-slate-400">
-                            Total: {formatCOP(o.total)} · Abonado: {formatCOP(o.montoPagado)}
+                            Total: {formatCOP(o.totalACobrar ?? o.total)} · Abonado: {formatCOP(o.montoPagado)}
                           </p>
                         )}
                       </>
                     ) : (
                       <>
                         <p className="text-xs text-emerald-400 font-semibold">
-                          Pagado ({o.medioPago})
+                          {o.estado === 'Entregado'
+                            ? `Recibido: ${formatCOP(o.valorRecibidoEntrega ?? expectedInfo.valorEsperado)} (${o.medioRecibidoEntrega || o.medioPago})`
+                            : `Asignado: ${formatCOP(expectedInfo.valorEsperado)} (${o.medioPago})`}
                         </p>
-                        <p className="font-black text-white text-lg">{formatCOP(o.total)}</p>
+                        <p className="font-black text-white text-lg">
+                          {formatCOP(o.totalACobrar ?? o.total)}
+                        </p>
                       </>
                     )}
                   </div>
@@ -670,7 +1572,7 @@ export default function DeliveriesView({
                         <FileText className="w-3.5 h-3.5" /> Comprobante
                       </button>
                     )}
-                    {o.estado === 'Pendiente' && (
+                    {o.estado === 'Pendiente' && canOrderBeConfirmedByOperator(o) && (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -680,17 +1582,30 @@ export default function DeliveriesView({
                         {isBusy ? 'Actualizando...' : 'Salir a Ruta'}
                       </button>
                     )}
-                    {canConfirmDelivery && (o.estado === 'Pendiente' || o.estado === 'En Ruta') && (
+                    {canOrderBeConfirmedByOperator(o) &&
+                      (o.estado === 'Pendiente' || o.estado === 'En Ruta') && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => openDeliverModal(o)}
+                          className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl"
+                        >
+                          Confirmar Entrega
+                        </button>
+                      )}
+                    {((canResolveNovelties && o.novedadPendiente && o.estado !== 'Anulado') ||
+                      (isAdmin && o.estado === 'Entregado')) && (
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => {
-                          setDeliverModalOrder(o);
-                          setDeliveryPaymentMethod(o.medioPago || 'Efectivo');
-                        }}
-                        className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl"
+                        onClick={() => openAdjustModal(o)}
+                        className={`px-3 py-2 text-xs font-bold rounded-xl inline-flex items-center gap-1 ${
+                          o.novedadPendiente
+                            ? 'bg-orange-600 hover:bg-orange-500 text-white'
+                            : 'bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200'
+                        }`}
                       >
-                        Confirmar Entrega
+                        <Edit3 className="w-3.5 h-3.5" /> Ajuste / Novedad
                       </button>
                     )}
                     {isAdmin && o.estado !== 'Anulado' && (
@@ -701,6 +1616,16 @@ export default function DeliveriesView({
                         className="px-3 py-2 bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs font-bold rounded-xl hover:bg-rose-500/25"
                       >
                         Anular
+                      </button>
+                    )}
+                    {isAdmin && o.estado === 'Anulado' && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmDeleteAnnulledOrder(o)}
+                        className="px-3 py-2 bg-rose-600/20 text-rose-200 border border-rose-500/40 text-xs font-bold rounded-xl hover:bg-rose-600/35 inline-flex items-center gap-1"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" /> Borrar
                       </button>
                     )}
                   </div>
@@ -716,68 +1641,387 @@ export default function DeliveriesView({
         onClose={() => !saving && setDeliverModalOrder(null)}
         title={`Confirmar Entrega ${deliverModalOrder?.consecutivo || ''}`}
       >
-        <div className="space-y-4">
-          <p className="text-sm text-slate-300">
-            Cliente: <strong className="text-white">{deliverModalOrder?.clienteNombre}</strong>
-            <br />
-            Saldo por cobrar:{' '}
-            <strong className="text-orange-400">
-              {formatCOP(deliverModalOrder?.saldoPendiente || 0)}
-            </strong>
-          </p>
-          {modalMapsUrl && (
-            <a
-              href={modalMapsUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 rounded-lg"
-            >
-              <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
-              <ExternalLink className="w-3 h-3" />
-            </a>
-          )}
-          {deliverModalOrder?.observaciones && (
-            <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
-              <MessageSquareText className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-              <p className="break-words">{deliverModalOrder.observaciones}</p>
+        {deliverModalOrder && (
+          <div className="space-y-4">
+            <div className="bg-[#161a38] border border-purple-500/25 rounded-xl p-3 text-xs space-y-1">
+              <p className="text-slate-300">
+                Cliente: <strong className="text-white">{deliverModalOrder.clienteNombre}</strong>
+              </p>
+              <p className="text-slate-300">
+                Valor asignado en despacho:{' '}
+                <strong className="text-orange-400">
+                  {formatCOP(deliverExpected.valorEsperado)}
+                </strong>{' '}
+                · Medio esperado: <strong className="text-white">{deliverExpected.medioEsperado}</strong>
+              </p>
             </div>
-          )}
-          {(Number(deliverModalOrder?.saldoPendiente) || 0) > 0 ? (
+
+            {modalMapsUrl && (
+              <a
+                href={modalMapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 rounded-lg"
+              >
+                <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
+                <ExternalLink className="w-3 h-3" />
+              </a>
+            )}
+
+            {deliverModalOrder.observaciones && (
+              <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
+                <MessageSquareText className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                <p className="break-words">{deliverModalOrder.observaciones}</p>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmMode('COMPLETO');
+                  setDeliveryPaymentMethod(deliverExpected.medioEsperado);
+                  setReceivedAmount(String(deliverExpected.valorEsperado));
+                }}
+                className={`py-2.5 px-3 rounded-xl font-bold border inline-flex items-center justify-center gap-1.5 ${
+                  confirmMode === 'COMPLETO'
+                    ? 'bg-emerald-600 text-white border-emerald-400'
+                    : 'bg-[#161a38] text-slate-300 border-purple-500/25'
+                }`}
+              >
+                <CheckCircle2 className="w-4 h-4" /> Recibí valor completo
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmMode('NOVEDAD')}
+                className={`py-2.5 px-3 rounded-xl font-bold border inline-flex items-center justify-center gap-1.5 ${
+                  confirmMode === 'NOVEDAD'
+                    ? 'bg-orange-600 text-white border-orange-400'
+                    : 'bg-[#161a38] text-slate-300 border-purple-500/25'
+                }`}
+              >
+                <AlertTriangle className="w-4 h-4" /> Hubo cambio / novedad
+              </button>
+            </div>
+
+            {confirmMode === 'NOVEDAD' && (
+              <div className="bg-[#161a38]/80 border border-orange-500/30 rounded-xl p-3 space-y-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-400 block mb-1.5">
+                    Medio de pago realmente recibido
+                  </label>
+                  <div className="grid grid-cols-3 gap-2">
+                    {['Efectivo', 'Transferencia', 'Crédito'].map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        onClick={() => {
+                          setDeliveryPaymentMethod(m);
+                          if (m === 'Crédito') setReceivedAmount('0');
+                        }}
+                        className={`py-2 rounded-xl text-xs font-bold border ${
+                          deliveryPaymentMethod === m
+                            ? 'bg-purple-600 text-white border-purple-400'
+                            : 'bg-[#0f1229] text-slate-300 border-purple-500/25'
+                        }`}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {deliveryPaymentMethod !== 'Crédito' && (
+                  <div>
+                    <label className="text-xs font-semibold text-slate-400 block mb-1">
+                      Valor recibido ($)
+                    </label>
+                    <input
+                      type="number"
+                      inputMode="numeric"
+                      min="0"
+                      step="1"
+                      value={receivedAmount}
+                      onChange={(e) => setReceivedAmount(e.target.value)}
+                      className="w-full p-2.5 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm font-bold text-white"
+                    />
+                  </div>
+                )}
+
+                {Number.isFinite(deliverEffectiveAmount) &&
+                  deliverEffectiveAmount > deliverExpected.valorEsperado &&
+                  deliverEffectiveMethod !== 'Crédito' && (
+                    <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-lg p-2.5 text-xs text-emerald-200">
+                      Excedente de{' '}
+                      <strong>{formatCOP(deliverEffectiveAmount - deliverExpected.valorEsperado)}</strong>:{' '}
+                      {deliverModalOrder.clienteId &&
+                      (deliverEffectiveMethod === deliverExpected.medioEsperado ||
+                        Number(deliverModalOrder.saldoPendiente) > 0)
+                        ? 'se abonará automáticamente como Saldo a Favor del cliente para su próxima compra.'
+                        : 'se reportará al despachador/administrador para aplicarlo correctamente al pedido.'}
+                    </div>
+                  )}
+
+                {Number.isFinite(deliverEffectiveAmount) &&
+                  (deliverEffectiveAmount < deliverExpected.valorEsperado ||
+                    deliverEffectiveMethod !== deliverExpected.medioEsperado) && (
+                    <div className="bg-amber-500/15 border border-amber-500/30 rounded-lg p-2.5 text-xs text-amber-200">
+                      Esta diferencia se notificará automáticamente al despachador y administrador para ajustar el pedido.
+                    </div>
+                  )}
+              </div>
+            )}
+
+            {deliverEffectiveMethod === 'Transferencia' && (
+              <div className="bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-purple-200 flex items-center gap-1.5">
+                    <Camera className="w-4 h-4 text-orange-400" />
+                    Soporte fotográfico de transferencia *
+                  </span>
+                  {proofDataUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setProofDataUrl('')}
+                      className="text-rose-300 hover:text-rose-200 inline-flex items-center gap-0.5 font-semibold"
+                    >
+                      <X className="w-3.5 h-3.5" /> Quitar
+                    </button>
+                  )}
+                </div>
+                {deliverModalOrder.tieneSoportePago && !proofDataUrl ? (
+                  <p className="text-emerald-300 font-semibold">
+                    Este despacho ya cuenta con soporte cargado desde bodega (puedes reemplazarlo si deseas).
+                  </p>
+                ) : null}
+                <label className="block w-full text-center py-2.5 px-3 rounded-lg bg-[#0f1229] hover:bg-purple-600/20 border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
+                  {compressingProof
+                    ? 'Procesando fotografía...'
+                    : proofDataUrl
+                      ? 'Cambiar fotografía de soporte'
+                      : 'Tomar o adjuntar fotografía del soporte'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={(e) => handleProofUpload(e, setProofDataUrl, setCompressingProof)}
+                    disabled={compressingProof}
+                    className="hidden"
+                  />
+                </label>
+                {proofDataUrl && (
+                  <img
+                    src={proofDataUrl}
+                    alt="Soporte de transferencia"
+                    className="max-h-36 mx-auto rounded-lg border border-purple-500/25 object-contain"
+                  />
+                )}
+              </div>
+            )}
+
             <div>
-              <label className="text-xs font-semibold text-slate-400 block mb-2">
-                ¿Cómo paga el saldo pendiente?
+              <label className="text-xs font-semibold text-slate-400 flex items-center gap-1.5 mb-1">
+                <NotebookPen className="w-3.5 h-3.5 text-purple-300" />
+                Bloc de notas / Novedades{' '}
+                {confirmMode === 'NOVEDAD' &&
+                Number.isFinite(deliverEffectiveAmount) &&
+                (deliverEffectiveAmount < deliverExpected.valorEsperado ||
+                  deliverEffectiveMethod !== deliverExpected.medioEsperado)
+                  ? '*'
+                  : '(Opcional)'}
               </label>
-              <div className="grid grid-cols-3 gap-2">
-                {['Efectivo', 'Transferencia', 'Crédito'].map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => setDeliveryPaymentMethod(m)}
-                    className={`py-2.5 rounded-xl text-xs font-bold border ${
-                      deliveryPaymentMethod === m
-                        ? 'bg-emerald-600 text-white border-emerald-400'
-                        : 'bg-[#161a38] text-slate-300 border-purple-500/25'
-                    }`}
-                  >
-                    {m}
-                  </button>
+              <textarea
+                rows={3}
+                maxLength={500}
+                value={deliveryNotes}
+                onChange={(e) => setDeliveryNotes(e.target.value)}
+                placeholder="Anota si el cliente entregó más dinero, pagó por otro medio, hubo devolución o algún detalle..."
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500 resize-y"
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={saving || compressingProof}
+              onClick={handleConfirmDeliveryWithPayment}
+              className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-xl"
+            >
+              {saving ? 'Confirmando...' : 'Marcar como Entregado'}
+            </button>
+          </div>
+        )}
+      </Modal>
+
+      <Modal
+        isOpen={!!adjustModalOrder}
+        onClose={() => !saving && setAdjustModalOrder(null)}
+        title={`Ajustar Pedido · ${adjustModalOrder?.consecutivo || ''}`}
+      >
+        {adjustModalOrder && (
+          <form onSubmit={handleResolveOrderAdjustment} className="space-y-4">
+            {adjustModalOrder.novedadEntrega && (
+              <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 text-xs text-amber-100 space-y-1">
+                <p className="font-bold text-amber-300">Reporte del Domiciliario:</p>
+                <p>
+                  Recibió <strong>{formatCOP(adjustModalOrder.novedadEntrega.valorRecibido)}</strong> en{' '}
+                  <strong>{adjustModalOrder.novedadEntrega.medioRecibido}</strong>
+                </p>
+                {adjustModalOrder.novedadEntrega.nota && (
+                  <p>Nota: {adjustModalOrder.novedadEntrega.nota}</p>
+                )}
+              </div>
+            )}
+
+            <div>
+              <label className="text-xs font-semibold text-slate-400 block mb-1">
+                Cliente vinculado al pedido
+              </label>
+              <select
+                value={adjustClientId}
+                onChange={(e) => setAdjustClientId(e.target.value)}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+              >
+                <option value="">Cliente Mostrador (sin cuenta CxC / Saldo a favor)</option>
+                {clients.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.nombre} (CxC: {formatCOP(c.saldoCxC)} · Favor: {formatCOP(c.saldoAFavor || 0)})
+                  </option>
                 ))}
+              </select>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  Medio de pago final
+                </label>
+                <select
+                  value={adjustMethod}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setAdjustMethod(next);
+                    if (next === 'Crédito') setAdjustCollectedAmount('0');
+                  }}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+                >
+                  <option value="Efectivo">Efectivo</option>
+                  <option value="Transferencia">Transferencia</option>
+                  <option value="Crédito">Crédito</option>
+                </select>
+              </div>
+              <div>
+                <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  Valor recibido ($)
+                </label>
+                <input
+                  type="number"
+                  inputMode="numeric"
+                  min="0"
+                  step="1"
+                  disabled={adjustMethod === 'Crédito'}
+                  value={adjustMethod === 'Crédito' ? '0' : adjustCollectedAmount}
+                  onChange={(e) => setAdjustCollectedAmount(e.target.value)}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs font-bold text-white disabled:opacity-50"
+                />
               </div>
             </div>
-          ) : (
-            <p className="text-xs text-emerald-300">
-              Este despacho no tiene saldo pendiente. Se conservará el medio de pago ya registrado.
-            </p>
-          )}
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handleConfirmDeliveryWithPayment}
-            className="w-full py-3 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-bold rounded-xl"
-          >
-            {saving ? 'Confirmando...' : 'Marcar como Entregado'}
-          </button>
-        </div>
+
+            {adjustShortfall > 0 && (
+              <div className="bg-[#161a38] border border-purple-500/25 rounded-xl p-3 text-xs space-y-2">
+                <p className="font-bold text-orange-300">
+                  Diferencia faltante respecto a {formatCOP(adjustBaseTotalACobrar)}:{' '}
+                  {formatCOP(adjustShortfall)}
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAdjustShortfallMode('CREDITO')}
+                    className={`py-2 px-2.5 rounded-lg font-bold border ${
+                      adjustShortfallMode === 'CREDITO'
+                        ? 'bg-purple-600 text-white border-purple-400'
+                        : 'bg-[#0f1229] text-slate-300 border-purple-500/20'
+                    }`}
+                  >
+                    Dejar a Crédito (CxC)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setAdjustShortfallMode('DESCUENTO')}
+                    className={`py-2 px-2.5 rounded-lg font-bold border ${
+                      adjustShortfallMode === 'DESCUENTO'
+                        ? 'bg-orange-500 text-white border-orange-400'
+                        : 'bg-[#0f1229] text-slate-300 border-purple-500/20'
+                    }`}
+                  >
+                    Ajustar como Descuento
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {adjustSurplus > 0 && (
+              <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-xl p-2.5 text-xs text-emerald-200">
+                Excedente de <strong>{formatCOP(adjustSurplus)}</strong> se abonará al{' '}
+                <strong>Saldo a Favor</strong> del cliente seleccionado.
+              </div>
+            )}
+
+            {adjustMethod === 'Transferencia' &&
+              adjustParsedCollected > 0 &&
+              !adjustModalOrder.tieneSoportePago && (
+                <div className="bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
+                  <span className="font-bold text-purple-200 flex items-center gap-1.5">
+                    <Camera className="w-4 h-4 text-orange-400" />
+                    Soporte fotográfico de transferencia *
+                  </span>
+                  <label className="block w-full text-center py-2 px-3 rounded-lg bg-[#0f1229] border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
+                    {compressingAdjustProof
+                      ? 'Procesando fotografía...'
+                      : adjustProofDataUrl
+                        ? 'Cambiar fotografía'
+                        : 'Adjuntar fotografía del comprobante'}
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) =>
+                        handleProofUpload(e, setAdjustProofDataUrl, setCompressingAdjustProof)
+                      }
+                      disabled={compressingAdjustProof}
+                      className="hidden"
+                    />
+                  </label>
+                  {adjustProofDataUrl && (
+                    <img
+                      src={adjustProofDataUrl}
+                      alt="Soporte ajuste transferencia"
+                      className="max-h-32 mx-auto rounded-lg object-contain"
+                    />
+                  )}
+                </div>
+              )}
+
+            <div>
+              <label className="text-xs font-semibold text-slate-400 block mb-1">
+                Nota de resolución (Opcional)
+              </label>
+              <input
+                type="text"
+                maxLength={400}
+                value={adjustNote}
+                onChange={(e) => setAdjustNote(e.target.value)}
+                placeholder="Ej: Validado cambio a Nequi / abonado a saldo a favor"
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={saving || compressingAdjustProof}
+              className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white font-bold rounded-xl"
+            >
+              {saving ? 'Aplicando ajuste...' : 'Aplicar Ajuste y Cerrar Novedad'}
+            </button>
+          </form>
+        )}
       </Modal>
 
       {canGenerateReceipt && (
@@ -790,6 +2034,13 @@ export default function DeliveriesView({
         />
       )}
 
+      <PaymentProofModal
+        isOpen={!!proofViewOrder}
+        onClose={() => setProofViewOrder(null)}
+        order={proofViewOrder}
+        showToast={showToast}
+      />
+
       <ConfirmModal
         isOpen={!!confirmCancelOrder}
         onClose={() => setConfirmCancelOrder(null)}
@@ -797,6 +2048,16 @@ export default function DeliveriesView({
         title="Anular Despacho (Contra-asiento)"
         message={`¿Confirmas anular el pedido ${confirmCancelOrder?.consecutivo || ''}? El stock regresará al inventario y se registrará un contra-asiento inmutable.`}
         confirmLabel="Sí, Anular"
+        busy={saving}
+      />
+
+      <ConfirmModal
+        isOpen={!!confirmDeleteAnnulledOrder}
+        onClose={() => setConfirmDeleteAnnulledOrder(null)}
+        onConfirm={handleDeleteAnnulledOrder}
+        title="Borrar Despacho Anulado"
+        message={`¿Eliminar definitivamente el registro del despacho anulado ${confirmDeleteAnnulledOrder?.consecutivo || ''}? Los contra-asientos históricos permanecerán intactos en el Libro de Auditoría.`}
+        confirmLabel="Sí, Borrar Definitivamente"
         busy={saving}
       />
     </div>

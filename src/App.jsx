@@ -29,13 +29,16 @@ import {
   buildCsvContent,
   compareByDateDesc,
   computeFinancialKpis,
+  formatCOP,
   formatDateTime,
   formatFirestoreError,
   isWithinPeriod
 } from './utils';
 import {
   getNotificationStatus,
+  notifyCourierOrderEvent,
   notifyNewOrderAssigned,
+  notifyStaffOrderUpdate,
   registerServiceWorker,
   requestNotificationPermission
 } from './utils/notifications';
@@ -94,7 +97,8 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationState, setNotificationState] = useState(() => getNotificationStatus());
   const toastTimerRef = useRef(null);
-  const knownPendingOrderIdsRef = useRef(null);
+  const knownCourierOrdersRef = useRef(null);
+  const knownStaffOrdersRef = useRef(null);
 
   const showToast = useCallback((message, type = 'success') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -136,7 +140,8 @@ export default function App() {
       setOwnProfile(null);
       setProfileError(null);
       setStaffList([]);
-      knownPendingOrderIdsRef.current = null;
+      knownCourierOrdersRef.current = null;
+      knownStaffOrdersRef.current = null;
     });
     return () => unsubscribe();
   }, []);
@@ -196,7 +201,8 @@ export default function App() {
       setShifts([]);
       setSettlements([]);
       setSchedules([]);
-      knownPendingOrderIdsRef.current = null;
+      knownCourierOrdersRef.current = null;
+      knownStaffOrdersRef.current = null;
       return undefined;
     }
 
@@ -250,7 +256,7 @@ export default function App() {
     }
 
     if (isDomiciliario) {
-      knownPendingOrderIdsRef.current = null;
+      knownCourierOrdersRef.current = null;
       unsubs.push(
         onSnapshot(
           query(getColRef('orders'), where('domiciliarioId', '==', user.uid)),
@@ -259,19 +265,33 @@ export default function App() {
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
 
-            if (knownPendingOrderIdsRef.current === null) {
-              knownPendingOrderIdsRef.current = new Set(assigned.map((o) => o.id));
-            } else {
-              for (const order of assigned) {
-                if (!knownPendingOrderIdsRef.current.has(order.id)) {
-                  knownPendingOrderIdsRef.current.add(order.id);
-                  if (order.estado === 'Pendiente') {
-                    notifyNewOrderAssigned(order);
-                    showToast(`Nuevo pedido asignado: ${order.consecutivo}`);
-                  }
+            const prevMap = knownCourierOrdersRef.current;
+            const nextMap = new Map();
+            for (const order of assigned) {
+              nextMap.set(order.id, {
+                estado: order.estado,
+                ordenRuta: Number(order.ordenRuta) || 0
+              });
+              if (!prevMap) continue;
+              const prev = prevMap.get(order.id);
+              if (!prev) {
+                if (order.estado === 'Pendiente' || order.estado === 'En Ruta') {
+                  notifyNewOrderAssigned(order);
+                  showToast(`Nuevo pedido asignado: ${order.consecutivo}`);
                 }
+              } else if (prev.estado !== 'Anulado' && order.estado === 'Anulado') {
+                notifyCourierOrderEvent(order, 'ANULADO');
+                showToast(`El pedido ${order.consecutivo} fue anulado`, 'warning');
+              } else if (
+                (order.estado === 'Pendiente' || order.estado === 'En Ruta') &&
+                Number(order.ordenRuta) === 1 &&
+                prev.ordenRuta !== 1
+              ) {
+                notifyCourierOrderEvent(order, 'PRIORIDAD_1');
+                showToast(`Ruta actualizada: ${order.consecutivo} es ahora tu Parada #1`);
               }
             }
+            knownCourierOrdersRef.current = nextMap;
             setOrders(assigned);
           },
           onErr('entregas asignadas')
@@ -295,6 +315,7 @@ export default function App() {
         )
       );
     } else {
+      knownStaffOrdersRef.current = null;
       unsubs.push(
         onSnapshot(
           getColRef('orders'),
@@ -302,6 +323,41 @@ export default function App() {
             const list = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
+
+            const prevMap = knownStaffOrdersRef.current;
+            const nextMap = new Map();
+            for (const order of list) {
+              nextMap.set(order.id, {
+                estado: order.estado,
+                novedadPendiente: Boolean(order.novedadPendiente),
+                excedenteSaldoAFavor: Number(order.excedenteSaldoAFavor) || 0
+              });
+              if (!prevMap) continue;
+              const prev = prevMap.get(order.id);
+              if (!prev || order.ultimoCambioPorId === user.uid) continue;
+
+              if (order.novedadPendiente && !prev.novedadPendiente) {
+                notifyStaffOrderUpdate(order, 'NOVEDAD');
+                showToast(
+                  `⚠️ Novedad en ${order.consecutivo} (${order.clienteNombre}). Revisa Entregas.`,
+                  'warning'
+                );
+              } else if (
+                (Number(order.excedenteSaldoAFavor) || 0) > prev.excedenteSaldoAFavor &&
+                order.estado === 'Entregado'
+              ) {
+                notifyStaffOrderUpdate(order, 'SALDO_A_FAVOR');
+                showToast(
+                  `Entrega ${order.consecutivo}: +${formatCOP(order.excedenteSaldoAFavor)} en saldo a favor de ${order.clienteNombre}`
+                );
+              } else if (order.estado !== prev.estado) {
+                notifyStaffOrderUpdate(order, 'ESTADO');
+                showToast(
+                  `Pedido ${order.consecutivo} cambió a ${order.estado} (${order.domiciliario || 'Entrega'})`
+                );
+              }
+            }
+            knownStaffOrdersRef.current = nextMap;
             setOrders(list);
           },
           onErr('pedidos')
@@ -497,6 +553,11 @@ export default function App() {
     [filteredMovements, periodFilter, showToast]
   );
 
+  const pendingNoveltiesCount = useMemo(
+    () => orders.filter((o) => o.novedadPendiente && o.estado !== 'Anulado').length,
+    [orders]
+  );
+
   const navItems = useMemo(() => {
     if (!activeOperator) return [];
     const all = [
@@ -506,7 +567,8 @@ export default function App() {
         id: 'deliveries',
         label: isDomiciliario ? 'Mis Entregas' : 'Entregas',
         icon: Truck,
-        roles: ['Administrador', 'Despachador', 'Domiciliario']
+        roles: ['Administrador', 'Despachador', 'Domiciliario'],
+        badge: isAdmin || isDespachador ? pendingNoveltiesCount : 0
       },
       {
         id: 'schedules',
@@ -534,7 +596,7 @@ export default function App() {
       { id: 'settings', label: 'Configuración', icon: Settings, roles: ['Administrador'] }
     ];
     return all.filter((item) => item.roles.includes(activeOperator.rol));
-  }, [activeOperator, isAdmin, isDomiciliario]);
+  }, [activeOperator, isAdmin, isDespachador, isDomiciliario, pendingNoveltiesCount]);
 
   // Asegurar que la pestaña activa siempre corresponda al rol autenticado
   useEffect(() => {
@@ -613,7 +675,12 @@ export default function App() {
                 }`}
               >
                 <Icon className={`w-5 h-5 shrink-0 ${active ? 'text-orange-300' : ''}`} />
-                <span>{item.label}</span>
+                <span className="flex-1 text-left">{item.label}</span>
+                {item.badge > 0 && (
+                  <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-rose-500 text-white">
+                    {item.badge}
+                  </span>
+                )}
               </button>
             );
           })}
@@ -695,8 +762,13 @@ export default function App() {
                         : 'text-slate-300 hover:bg-[#161a38]'
                     }`}
                   >
-                    <Icon className="w-5 h-5" />
-                    {item.label}
+                    <Icon className="w-5 h-5 shrink-0" />
+                    <span className="flex-1 text-left">{item.label}</span>
+                    {item.badge > 0 && (
+                      <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-rose-500 text-white">
+                        {item.badge}
+                      </span>
+                    )}
                   </button>
                 );
               })}
@@ -739,6 +811,7 @@ export default function App() {
             products={products}
             clients={clients}
             staff={effectiveStaff}
+            orders={orders}
             config={config}
             activeOperator={activeOperator}
             showToast={showToast}
@@ -749,6 +822,8 @@ export default function App() {
           <DeliveriesView
             orders={orders}
             movements={movements}
+            clients={clients}
+            staff={effectiveStaff}
             config={config}
             activeOperator={activeOperator}
             showToast={showToast}
@@ -863,7 +938,7 @@ export default function App() {
               key={item.id}
               type="button"
               onClick={() => setActiveTab(item.id)}
-              className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition ${
+              className={`relative flex flex-col items-center justify-center py-1 px-2 rounded-xl transition ${
                 active ? 'text-orange-400' : 'text-slate-400'
               }`}
             >
@@ -871,6 +946,11 @@ export default function App() {
               <span className="text-[10px] font-semibold mt-0.5 truncate max-w-[64px]">
                 {item.label}
               </span>
+              {item.badge > 0 && (
+                <span className="absolute -top-0.5 right-0.5 min-w-[16px] h-4 px-1 rounded-full bg-rose-500 text-white text-[9px] font-black flex items-center justify-center">
+                  {item.badge}
+                </span>
+              )}
             </button>
           );
         })}

@@ -1,21 +1,25 @@
 import React, { useMemo, useState } from 'react';
-import { FileText, MapPin, Percent, Search, Trash2 } from 'lucide-react';
+import { ArrowUpDown, Camera, FileText, MapPin, Percent, Search, Trash2, Wallet, X } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import ReceiptModal from '../components/ReceiptModal';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
   calculatePosTotals,
+  compareOrdersForDeliveryRoute,
   formatCOP,
   formatFirestoreError,
+  isActiveDeliveryOrder,
   nextConsecutivo,
   sanitizeLocationUrl
 } from '../utils';
+import { compressPaymentProofImage } from '../utils/imageProof';
 
 export default function DispatchPOSView({
   products,
   clients,
   staff,
+  orders = [],
   config,
   activeOperator,
   showToast
@@ -24,12 +28,19 @@ export default function DispatchPOSView({
   const [cart, setCart] = useState([]);
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [domicilioCosto, setDomicilioCosto] = useState(0);
+  const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
+  const [cobrarDomicilioDeliveryApp, setCobrarDomicilioDeliveryApp] = useState(true);
+  const [deliveryAppMedioGasto, setDeliveryAppMedioGasto] = useState('Efectivo');
+  const [posicionRuta, setPosicionRuta] = useState(1);
   const [ubicacionUrl, setUbicacionUrl] = useState('');
   const [descuentoUnicoTipo, setDescuentoUnicoTipo] = useState('MONTO');
   const [descuentoUnicoValor, setDescuentoUnicoValor] = useState(0);
   const [motivoDescuento, setMotivoDescuento] = useState('');
   const [medioPago, setMedioPago] = useState('Efectivo');
   const [abonoInicial, setAbonoInicial] = useState(0);
+  const [usarSaldoAFavor, setUsarSaldoAFavor] = useState(true);
+  const [transferProofDataUrl, setTransferProofDataUrl] = useState('');
+  const [compressingProof, setCompressingProof] = useState(false);
   const [observaciones, setObservaciones] = useState('');
   const [searchProd, setSearchProd] = useState('');
   const [saving, setSaving] = useState(false);
@@ -51,6 +62,26 @@ export default function DispatchPOSView({
     [staff]
   );
 
+  const isDeliveryApp = domiciliarioId === '__DELIVERY_APP__';
+  const assignedCourier = useMemo(
+    () =>
+      !isDeliveryApp && domiciliarioId
+        ? domiciliariosList.find((member) => member.id === domiciliarioId) || null
+        : null,
+    [isDeliveryApp, domiciliarioId, domiciliariosList]
+  );
+  const deliveryMode = isDeliveryApp ? 'DELIVERY_APP' : assignedCourier ? 'INTERNO' : 'RETIRO';
+
+  const activeCourierOrders = useMemo(() => {
+    if (!assignedCourier) return [];
+    return orders
+      .filter((o) => o.domiciliarioId === assignedCourier.id && isActiveDeliveryOrder(o))
+      .sort(compareOrdersForDeliveryRoute);
+  }, [orders, assignedCourier]);
+
+  const maxRoutePosition = activeCourierOrders.length + 1;
+  const clampedPos = Math.min(Math.max(1, Number(posicionRuta) || maxRoutePosition), maxRoutePosition);
+
   const filteredProducts = useMemo(() => {
     const queryText = searchProd.trim().toLowerCase();
     return products.filter(
@@ -71,7 +102,11 @@ export default function DispatchPOSView({
         descuentoUnicoValor,
         domicilioCosto,
         medioPago,
-        abonoInicial
+        abonoInicial,
+        usarSaldoAFavor,
+        deliveryMode,
+        deliveryAppPago,
+        cobrarDomicilioDeliveryApp
       }),
     [
       cart,
@@ -80,7 +115,11 @@ export default function DispatchPOSView({
       descuentoUnicoValor,
       domicilioCosto,
       medioPago,
-      abonoInicial
+      abonoInicial,
+      usarSaldoAFavor,
+      deliveryMode,
+      deliveryAppPago,
+      cobrarDomicilioDeliveryApp
     ]
   );
 
@@ -88,6 +127,35 @@ export default function DispatchPOSView({
     setSelectedClientId(nextId);
     const client = clients.find((c) => c.id === nextId);
     setUbicacionUrl(client?.ubicacionUrl || '');
+    setUsarSaldoAFavor(true);
+  };
+
+  const handleCourierSelectChange = (nextId) => {
+    setDomiciliarioId(nextId);
+    if (nextId && nextId !== '__DELIVERY_APP__') {
+      const count = orders.filter(
+        (o) => o.domiciliarioId === nextId && isActiveDeliveryOrder(o)
+      ).length;
+      setPosicionRuta(count + 1);
+    } else {
+      setPosicionRuta(1);
+    }
+  };
+
+  const handleProofFileChange = async (event) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setCompressingProof(true);
+    try {
+      const { dataUrl } = await compressPaymentProofImage(file);
+      setTransferProofDataUrl(dataUrl);
+      showToast('Soporte de transferencia cargado');
+    } catch (err) {
+      showToast(err?.message || 'Error cargando soporte fotográfico', 'warning');
+    } finally {
+      setCompressingProof(false);
+    }
   };
 
   const addToCart = (prod) => {
@@ -145,17 +213,17 @@ export default function DispatchPOSView({
   const handleConfirmOrder = async () => {
     if (cart.length === 0) return showToast('Agrega al menos un producto', 'warning');
 
-    if ((medioPago === 'Crédito' || medioPago === 'Mixto') && !selectedClient) {
+    if ((medioPago === 'Crédito' || medioPago === 'Mixto') && totals.totalACobrar > 0 && !selectedClient) {
       return showToast('Selecciona un cliente para ventas a crédito o mixtas', 'warning');
     }
 
     if (
       medioPago === 'Mixto' &&
-      totals.totalFinal > 0 &&
-      (totals.montoPagadoHoy <= 0 || totals.montoPagadoHoy >= totals.totalFinal)
+      totals.totalACobrar > 0 &&
+      (totals.montoPagadoHoy <= 0 || totals.montoPagadoHoy >= totals.totalACobrar)
     ) {
       return showToast(
-        'En pago Mixto ingresa un abono mayor a 0 y menor al total (usa Crédito o Efectivo si es total)',
+        'En pago Mixto ingresa un abono mayor a 0 y menor al valor a cobrar (usa Crédito o Efectivo si es total)',
         'warning'
       );
     }
@@ -181,11 +249,27 @@ export default function DispatchPOSView({
       );
     }
 
-    const assignedCourier = domiciliarioId
-      ? domiciliariosList.find((member) => member.id === domiciliarioId) || null
-      : null;
-    if (domiciliarioId && !assignedCourier) {
+    if (domiciliarioId && !isDeliveryApp && !assignedCourier) {
       return showToast('El domiciliario seleccionado ya no está activo', 'warning');
+    }
+
+    const domiciliarioNombre = isDeliveryApp
+      ? 'Delivery App'
+      : assignedCourier
+        ? assignedCourier.nombre
+        : 'Retiro en Bodega';
+    const estadoInicial = isDeliveryApp || assignedCourier ? 'Pendiente' : 'Entregado';
+
+    if (
+      estadoInicial === 'Entregado' &&
+      medioPago === 'Transferencia' &&
+      totals.montoPagadoHoy > 0 &&
+      !transferProofDataUrl
+    ) {
+      return showToast(
+        'Debes cargar la fotografía del soporte de transferencia para confirmar este pago',
+        'warning'
+      );
     }
 
     setSaving(true);
@@ -193,61 +277,39 @@ export default function DispatchPOSView({
       const nowIso = new Date().toISOString();
       const orderRef = doc(getColRef('orders'));
       const movRef = doc(getColRef('movements'));
+      const gastoDomiRef =
+        isDeliveryApp && deliveryAppPago === 'DESPACHO' && totals.costoDomicilioDespacho > 0
+          ? doc(getColRef('movements'))
+          : null;
       const orderConsecutivo = nextConsecutivo('DES');
       const productRefs = cart.map((item) => ({ item, ref: getDocRef('products', item.productId) }));
       const clientRef =
-        totals.saldoCredito > 0 && selectedClient
+        selectedClient && (totals.saldoCredito > 0 || totals.saldoAFavorAplicado > 0)
           ? getDocRef('clients', selectedClient.id)
           : null;
+      const routeOrderRefs = assignedCourier
+        ? activeCourierOrders.map((o) => ({ ref: getDocRef('orders', o.id) }))
+        : [];
 
-      const proporcionPagada =
-        totals.totalFinal > 0 ? totals.montoPagadoHoy / totals.totalFinal : 0;
-      const costoReposicionHoy = Math.round(totals.costoTotalMercancia * proporcionPagada);
+      const montoCubiertoHoy = totals.montoPagadoHoy + totals.saldoAFavorAplicado;
+      const proporcionCubierta = totals.totalFinal > 0 ? montoCubiertoHoy / totals.totalFinal : 0;
+      const costoReposicionHoy = Math.round(totals.costoTotalMercancia * proporcionCubierta);
       const reparto = calcularRepartoFinanciero(
-        totals.montoPagadoHoy,
+        montoCubiertoHoy,
         costoReposicionHoy,
         config.porcentajeOperativo
       );
-      const domiciliarioNombre = assignedCourier ? assignedCourier.nombre : 'Retiro en Bodega';
-      const estadoInicial = assignedCourier ? 'Pendiente' : 'Entregado';
       const cleanObservaciones = observaciones.trim().slice(0, 500);
+      const valorEsperadoEntrega =
+        medioPago === 'Crédito'
+          ? 0
+          : medioPago === 'Mixto'
+            ? totals.saldoCredito
+            : totals.montoPagadoHoy;
+      const medioEsperadoEntrega =
+        medioPago === 'Crédito' || medioPago === 'Mixto' ? 'Crédito' : medioPago;
 
-      const orderPayload = {
-        consecutivo: orderConsecutivo,
-        clienteId: selectedClient?.id || null,
-        clienteNombre: selectedClient?.nombre || 'Cliente Mostrador',
-        clienteDireccion: selectedClient?.direccion || 'Retiro en Bodega',
-        clienteTelefono: selectedClient?.telefono || '',
-        ubicacionUrl: cleanUbicacionUrl,
-        items: cart,
-        subtotal: totals.subtotal,
-        descuentoTarifa: totals.descuentoTarifa,
-        descuentoUnico: totals.descuentoUnico,
-        motivoDescuento: motivoDescuento.trim(),
-        observaciones: cleanObservaciones,
-        domicilioCosto: totals.domicilioCosto,
-        total: totals.totalFinal,
-        costoTotalMercancia: totals.costoTotalMercancia,
-        montoPagado: totals.montoPagadoHoy,
-        saldoPendiente: totals.saldoCredito,
-        montoPagadoEfectivo:
-          medioPago === 'Efectivo' || medioPago === 'Mixto' ? totals.montoPagadoHoy : 0,
-        montoPagadoTransferencia: medioPago === 'Transferencia' ? totals.montoPagadoHoy : 0,
-        recaudoEfectivoEntrega: 0,
-        medioPago: medioPago === 'Mixto' ? 'Efectivo' : medioPago,
-        tipoPagoDetalle: medioPago,
-        estado: estadoInicial,
-        despachador: activeOperator.nombre,
-        domiciliario: domiciliarioNombre,
-        domiciliarioId: assignedCourier ? assignedCourier.id : null,
-        despachadorId: activeOperator.id,
-        movimientoId: movRef.id,
-        productIds: cart.map((item) => item.productId),
-        stockReductions: Object.fromEntries(cart.map((item) => [item.productId, item.cantidad])),
-        fecha: nowIso,
-        ...(estadoInicial === 'Entregado' ? { fechaEntrega: nowIso } : {}),
-        reparto
-      };
+      let createdOrderPayload = null;
 
       await runTransaction(db, async (tx) => {
         const productSnaps = [];
@@ -255,6 +317,10 @@ export default function DispatchPOSView({
           productSnaps.push(await tx.get(entry.ref));
         }
         const currentClient = clientRef ? await tx.get(clientRef) : null;
+        const routeOrderSnaps = [];
+        for (const entry of routeOrderRefs) {
+          routeOrderSnaps.push(await tx.get(entry.ref));
+        }
 
         productSnaps.forEach((snap, index) => {
           const item = productRefs[index].item;
@@ -276,18 +342,120 @@ export default function DispatchPOSView({
           }
         });
 
+        let nextClientSaldoCxC = null;
+        let nextClientSaldoAFavor = null;
         if (clientRef) {
           if (!currentClient?.exists()) throw new Error('El cliente seleccionado ya no existe');
           const liveClient = currentClient.data();
+          const liveCxC = Number(liveClient.saldoCxC) || 0;
+          const liveAFavor = Math.max(0, Math.round(Number(liveClient.saldoAFavor) || 0));
+          if (totals.saldoAFavorAplicado > liveAFavor) {
+            throw new Error('El saldo a favor del cliente cambió. Revisa el detalle e intenta de nuevo.');
+          }
           if (
-            (Number(liveClient.saldoCxC) || 0) + totals.saldoCredito >
-            (Number(liveClient.limiteCredito) || 0)
+            totals.saldoCredito > 0 &&
+            liveCxC + totals.saldoCredito > (Number(liveClient.limiteCredito) || 0)
           ) {
             throw new Error('La venta supera el cupo de crédito disponible del cliente');
           }
+          nextClientSaldoCxC = liveCxC + totals.saldoCredito;
+          nextClientSaldoAFavor = liveAFavor - totals.saldoAFavorAplicado;
         }
 
+        let finalOrderRoutePos = null;
+        const routeUpdates = [];
+        if (assignedCourier) {
+          const liveActiveRoute = routeOrderSnaps
+            .filter((snap) => snap.exists())
+            .map((snap) => ({ id: snap.id, ref: snap.ref, ...snap.data() }))
+            .filter(
+              (o) => o.domiciliarioId === assignedCourier.id && isActiveDeliveryOrder(o)
+            )
+            .sort(compareOrdersForDeliveryRoute);
+
+          const insertIndex = Math.min(Math.max(0, clampedPos - 1), liveActiveRoute.length);
+          const combinedRoute = [
+            ...liveActiveRoute.slice(0, insertIndex),
+            { id: orderRef.id, isNew: true },
+            ...liveActiveRoute.slice(insertIndex)
+          ];
+          combinedRoute.forEach((entry, idx) => {
+            const pos = idx + 1;
+            if (entry.isNew) {
+              finalOrderRoutePos = pos;
+            } else if (Number(entry.ordenRuta) !== pos) {
+              routeUpdates.push({ ref: entry.ref, pos });
+            }
+          });
+        }
+
+        const orderPayload = {
+          consecutivo: orderConsecutivo,
+          clienteId: selectedClient?.id || null,
+          clienteNombre: selectedClient?.nombre || 'Cliente Mostrador',
+          clienteDireccion: selectedClient?.direccion || 'Retiro en Bodega',
+          clienteTelefono: selectedClient?.telefono || '',
+          ubicacionUrl: cleanUbicacionUrl,
+          items: cart,
+          subtotal: totals.subtotal,
+          descuentoTarifa: totals.descuentoTarifa,
+          descuentoUnico: totals.descuentoUnico,
+          motivoDescuento: motivoDescuento.trim(),
+          observaciones: cleanObservaciones,
+          domicilioCosto: totals.domicilioCosto,
+          domicilioCostoReferencia: totals.domicilioCostoReferencia,
+          costoDomicilioDespacho: totals.costoDomicilioDespacho,
+          movimientoGastoDomicilioId: gastoDomiRef ? gastoDomiRef.id : null,
+          tipoEntrega: isDeliveryApp
+            ? 'DELIVERY_APP'
+            : assignedCourier
+              ? 'DOMICILIARIO'
+              : 'RETIRO_BODEGA',
+          deliveryAppPago: isDeliveryApp ? deliveryAppPago : null,
+          ordenRuta: finalOrderRoutePos,
+          total: totals.totalFinal,
+          saldoAFavorAplicado: totals.saldoAFavorAplicado,
+          excedenteSaldoAFavor: 0,
+          totalACobrar: totals.totalACobrar,
+          costoTotalMercancia: totals.costoTotalMercancia,
+          montoPagado: totals.montoPagadoHoy,
+          saldoPendiente: totals.saldoCredito,
+          montoPagadoEfectivo:
+            medioPago === 'Efectivo' || medioPago === 'Mixto' ? totals.montoPagadoHoy : 0,
+          montoPagadoTransferencia: medioPago === 'Transferencia' ? totals.montoPagadoHoy : 0,
+          recaudoEfectivoEntrega: 0,
+          valorEsperadoEntrega,
+          medioEsperadoEntrega,
+          medioPago: medioPago === 'Mixto' ? 'Efectivo' : medioPago,
+          tipoPagoDetalle: medioPago,
+          estado: estadoInicial,
+          despachador: activeOperator.nombre,
+          domiciliario: domiciliarioNombre,
+          domiciliarioId: assignedCourier ? assignedCourier.id : null,
+          despachadorId: activeOperator.id,
+          movimientoId: movRef.id,
+          productIds: cart.map((item) => item.productId),
+          stockReductions: Object.fromEntries(cart.map((item) => [item.productId, item.cantidad])),
+          tieneSoportePago: Boolean(transferProofDataUrl),
+          soportePagoSubidoAt: transferProofDataUrl ? nowIso : null,
+          soportePagoSubidoPor: transferProofDataUrl ? activeOperator.nombre : null,
+          novedadPendiente: false,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id,
+          fecha: nowIso,
+          ...(estadoInicial === 'Entregado' ? { fechaEntrega: nowIso } : {}),
+          reparto
+        };
+        createdOrderPayload = orderPayload;
+
         tx.set(orderRef, orderPayload);
+        for (const upd of routeUpdates) {
+          tx.update(upd.ref, {
+            ordenRuta: upd.pos,
+            ordenRutaActualizadoAt: nowIso
+          });
+        }
+
         productSnaps.forEach((snap, index) => {
           const { ref, item } = productRefs[index];
           tx.update(ref, {
@@ -296,19 +464,32 @@ export default function DispatchPOSView({
           });
         });
 
-        if (clientRef && totals.saldoCredito > 0) {
-          tx.update(clientRef, {
-            saldoCxC: (Number(currentClient.data().saldoCxC) || 0) + totals.saldoCredito,
-            ultimoCreditoPedidoId: orderRef.id
+        if (clientRef) {
+          const clientPatch = { ultimoCreditoPedidoId: orderRef.id };
+          if (totals.saldoCredito > 0) clientPatch.saldoCxC = nextClientSaldoCxC;
+          if (totals.saldoAFavorAplicado > 0) clientPatch.saldoAFavor = nextClientSaldoAFavor;
+          tx.update(clientRef, clientPatch);
+        }
+
+        if (transferProofDataUrl) {
+          tx.set(getDocRef('paymentProofs', orderRef.id), {
+            orderId: orderRef.id,
+            dataUrl: transferProofDataUrl,
+            mimeType: 'image/jpeg',
+            subidoPor: activeOperator.nombre,
+            subidoPorId: activeOperator.id,
+            rol: activeOperator.rol,
+            fecha: nowIso
           });
         }
 
         tx.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
-          tipo: totals.montoPagadoHoy > 0 ? 'VENTA' : 'VENTA_CREDITO',
-          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago})${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
+          tipo: montoCubiertoHoy > 0 ? 'VENTA' : 'VENTA_CREDITO',
+          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
           observaciones: cleanObservaciones,
           monto: totals.montoPagadoHoy,
+          saldoAFavorAplicado: totals.saldoAFavorAplicado,
           costoReposicion: reparto.costoReposicion,
           montoOperativo: reparto.montoOperativo,
           montoUtilidad: reparto.montoUtilidad,
@@ -318,19 +499,42 @@ export default function DispatchPOSView({
           fecha: nowIso,
           referenciaId: orderRef.id
         });
+
+        if (gastoDomiRef) {
+          tx.set(gastoDomiRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'GASTO_OPERATIVO',
+            descripcion: `[Delivery App] Despacho ${orderConsecutivo} - Pagado desde despacho`,
+            observaciones: cleanObservaciones,
+            monto: totals.costoDomicilioDespacho,
+            costoReposicion: 0,
+            montoOperativo: -totals.costoDomicilioDespacho,
+            montoUtilidad: 0,
+            medioPago: deliveryAppMedioGasto,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: orderRef.id
+          });
+        }
       });
 
-      const createdOrder = { id: orderRef.id, ...orderPayload };
+      const createdOrder = { id: orderRef.id, ...createdOrderPayload };
       setLastCreatedOrder(createdOrder);
       setCart([]);
       setSelectedClientId('');
       setDomiciliarioId('');
+      setDeliveryAppPago('CLIENTE');
+      setCobrarDomicilioDeliveryApp(true);
+      setPosicionRuta(1);
       setUbicacionUrl('');
       setDescuentoUnicoValor(0);
       setMotivoDescuento('');
       setObservaciones('');
       setDomicilioCosto(0);
       setAbonoInicial(0);
+      setUsarSaldoAFavor(true);
+      setTransferProofDataUrl('');
       showToast(`Despacho ${orderConsecutivo} registrado con éxito`);
     } catch (err) {
       console.error(err);
@@ -387,7 +591,7 @@ export default function DispatchPOSView({
             <span>
               {totalUnitsInCart} {totalUnitsInCart === 1 ? 'unidad' : 'unidades'} en despacho
             </span>
-            <span className="text-orange-300">Ir a confirmar ({formatCOP(totals.totalFinal)}) ↓</span>
+            <span className="text-orange-300">Ir a confirmar ({formatCOP(totals.totalACobrar)}) ↓</span>
           </a>
         )}
 
@@ -461,7 +665,9 @@ export default function DispatchPOSView({
               <option value="">Cliente Mostrador (Tarifa Estándar)</option>
               {clients.map((c) => (
                 <option key={c.id} value={c.id}>
-                  {c.nombre} {c.tarifaTipo === 'Especial' ? `★ (-${c.descuentoFijo}%)` : ''}
+                  {c.nombre}
+                  {c.tarifaTipo === 'Especial' ? ` ★ (-${c.descuentoFijo}%)` : ''}
+                  {Number(c.saldoAFavor) > 0 ? ` · Saldo a favor: ${formatCOP(c.saldoAFavor)}` : ''}
                 </option>
               ))}
             </select>
@@ -469,6 +675,25 @@ export default function DispatchPOSView({
               <div className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-semibold bg-emerald-500/15 text-emerald-300 px-2.5 py-1 rounded-lg border border-emerald-500/30">
                 <Percent className="w-3.5 h-3.5" /> Tarifa Especial aplicada (-
                 {selectedClient.descuentoFijo}%)
+              </div>
+            )}
+            {selectedClient && (Number(selectedClient.saldoAFavor) || 0) > 0 && (
+              <div className="mt-2 bg-emerald-500/15 border border-emerald-500/30 rounded-xl p-2.5 text-xs space-y-1">
+                <div className="flex items-center justify-between text-emerald-200 font-bold">
+                  <span className="flex items-center gap-1.5">
+                    <Wallet className="w-3.5 h-3.5 text-emerald-400" /> Saldo a favor disponible:
+                  </span>
+                  <span>{formatCOP(selectedClient.saldoAFavor)}</span>
+                </div>
+                <label className="flex items-center gap-2 text-emerald-100/90 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={usarSaldoAFavor}
+                    onChange={(e) => setUsarSaldoAFavor(e.target.checked)}
+                    className="accent-emerald-500"
+                  />
+                  <span>Descontar automáticamente en esta compra</span>
+                </label>
               </div>
             )}
           </div>
@@ -556,10 +781,11 @@ export default function DispatchPOSView({
               </label>
               <select
                 value={domiciliarioId}
-                onChange={(e) => setDomiciliarioId(e.target.value)}
+                onChange={(e) => handleCourierSelectChange(e.target.value)}
                 className="w-full p-2 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs font-medium text-white"
               >
                 <option value="">Retiro en Bodega</option>
+                <option value="__DELIVERY_APP__">Delivery App (Externo)</option>
                 {domiciliariosList.map((d) => (
                   <option key={d.id} value={d.id}>
                     {d.nombre}
@@ -582,6 +808,135 @@ export default function DispatchPOSView({
               />
             </div>
           </div>
+
+          {isDeliveryApp && (
+            <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 space-y-2.5 text-xs">
+              <p className="font-bold text-purple-200">Pago del servicio Delivery App</p>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDeliveryAppPago('CLIENTE')}
+                  className={`py-2 px-2.5 rounded-lg font-bold border transition ${
+                    deliveryAppPago === 'CLIENTE'
+                      ? 'bg-orange-500 text-white border-orange-400'
+                      : 'bg-[#0f1229] text-slate-300 border-purple-500/20'
+                  }`}
+                >
+                  Pagado por el cliente
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDeliveryAppPago('DESPACHO')}
+                  className={`py-2 px-2.5 rounded-lg font-bold border transition ${
+                    deliveryAppPago === 'DESPACHO'
+                      ? 'bg-purple-600 text-white border-purple-400'
+                      : 'bg-[#0f1229] text-slate-300 border-purple-500/20'
+                  }`}
+                >
+                  Pagado desde despacho
+                </button>
+              </div>
+              {deliveryAppPago === 'CLIENTE' ? (
+                <p className="text-[11px] text-slate-400">
+                  El cliente paga el domicilio directamente al repartidor de la app (no suma al cobro de bodega).
+                </p>
+              ) : (
+                <div className="space-y-2">
+                  <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={cobrarDomicilioDeliveryApp}
+                      onChange={(e) => setCobrarDomicilioDeliveryApp(e.target.checked)}
+                      className="accent-purple-500"
+                    />
+                    <span>Sumar este costo de domicilio al total a cobrar al cliente</span>
+                  </label>
+                  {totals.costoDomicilioDespacho > 0 && (
+                    <div className="flex items-center justify-between gap-2 pt-1">
+                      <span className="text-slate-300">Sale de caja (Gasto Operativo):</span>
+                      <select
+                        value={deliveryAppMedioGasto}
+                        onChange={(e) => setDeliveryAppMedioGasto(e.target.value)}
+                        className="p-1.5 bg-[#0f1229] border border-purple-500/30 rounded-lg text-xs text-white"
+                      >
+                        <option value="Efectivo">Efectivo</option>
+                        <option value="Transferencia">Transferencia</option>
+                      </select>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {assignedCourier && (
+            <div className="bg-[#161a38]/90 border border-orange-500/30 rounded-xl p-3 space-y-2 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <label
+                  htmlFor="pos-orden-ruta"
+                  className="font-bold text-orange-300 flex items-center gap-1.5"
+                >
+                  <ArrowUpDown className="w-3.5 h-3.5" /> Orden de Ruta · {assignedCourier.nombre}
+                </label>
+                <span className="text-[11px] text-slate-400">
+                  {activeCourierOrders.length} en ruta
+                </span>
+              </div>
+              <select
+                id="pos-orden-ruta"
+                value={clampedPos}
+                onChange={(e) => setPosicionRuta(Number(e.target.value))}
+                className="w-full p-2 bg-[#0f1229] border border-orange-500/30 rounded-lg text-xs font-semibold text-white"
+              >
+                {Array.from({ length: maxRoutePosition }, (_, idx) => {
+                  const pos = idx + 1;
+                  const label =
+                    pos === 1
+                      ? 'Parada #1 (Entregar primero)'
+                      : pos === maxRoutePosition
+                        ? `Parada #${pos} (Al final de la ruta)`
+                        : `Parada #${pos}`;
+                  return (
+                    <option key={pos} value={pos}>
+                      {label}
+                    </option>
+                  );
+                })}
+              </select>
+              {activeCourierOrders.length > 0 && (
+                <div className="space-y-1 max-h-24 overflow-y-auto pt-1">
+                  {[
+                    ...activeCourierOrders.slice(0, clampedPos - 1).map((o) => ({
+                      id: o.id,
+                      label: `${o.consecutivo} · ${o.clienteNombre}`,
+                      isNew: false
+                    })),
+                    {
+                      id: 'new',
+                      label: `Nuevo despacho · ${selectedClient?.nombre || 'Cliente Mostrador'}`,
+                      isNew: true
+                    },
+                    ...activeCourierOrders.slice(clampedPos - 1).map((o) => ({
+                      id: o.id,
+                      label: `${o.consecutivo} · ${o.clienteNombre}`,
+                      isNew: false
+                    }))
+                  ].map((item, idx) => (
+                    <div
+                      key={item.id}
+                      className={`px-2 py-1 rounded-lg truncate ${
+                        item.isNew
+                          ? 'bg-orange-500/20 text-orange-200 border border-orange-500/40 font-bold'
+                          : 'bg-[#0f1229] text-slate-400'
+                      }`}
+                    >
+                      #{idx + 1} · {item.label}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
 
           <div>
             <label
@@ -629,12 +984,53 @@ export default function DispatchPOSView({
                   type="number"
                   inputMode="numeric"
                   min="0"
-                  max={totals.totalFinal}
+                  max={totals.totalACobrar}
                   step="1"
                   value={abonoInicial}
                   onChange={(e) => setAbonoInicial(e.target.value)}
                   className="w-full p-2 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
                 />
+              </div>
+            )}
+            {medioPago === 'Transferencia' && totals.montoPagadoHoy > 0 && (
+              <div className="mt-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-bold text-purple-200 flex items-center gap-1.5">
+                    <Camera className="w-3.5 h-3.5 text-orange-400" />
+                    Soporte fotográfico de transferencia
+                    {deliveryMode === 'RETIRO' ? ' *' : ' (Opcional en bodega)'}
+                  </span>
+                  {transferProofDataUrl && (
+                    <button
+                      type="button"
+                      onClick={() => setTransferProofDataUrl('')}
+                      className="text-rose-300 hover:text-rose-200 inline-flex items-center gap-0.5 font-semibold"
+                    >
+                      <X className="w-3.5 h-3.5" /> Quitar
+                    </button>
+                  )}
+                </div>
+                <label className="block w-full text-center py-2 px-3 rounded-lg bg-[#0f1229] hover:bg-purple-600/20 border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
+                  {compressingProof
+                    ? 'Procesando fotografía...'
+                    : transferProofDataUrl
+                      ? 'Cambiar fotografía de soporte'
+                      : 'Tomar o adjuntar fotografía del comprobante'}
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={handleProofFileChange}
+                    disabled={compressingProof}
+                    className="hidden"
+                  />
+                </label>
+                {transferProofDataUrl && (
+                  <img
+                    src={transferProofDataUrl}
+                    alt="Soporte de transferencia"
+                    className="max-h-32 mx-auto rounded-lg border border-purple-500/25 object-contain"
+                  />
+                )}
               </div>
             )}
           </div>
@@ -680,10 +1076,32 @@ export default function DispatchPOSView({
                 <span>{formatCOP(totals.domicilioCosto)}</span>
               </div>
             )}
-            <div className="flex justify-between text-lg font-black text-white pt-1">
-              <span>Total a Pagar</span>
-              <span className="text-orange-400">{formatCOP(totals.totalFinal)}</span>
+            {isDeliveryApp &&
+              deliveryAppPago === 'CLIENTE' &&
+              totals.domicilioCostoReferencia > 0 && (
+                <div className="flex justify-between text-xs text-slate-400">
+                  <span>Domicilio App (paga cliente)</span>
+                  <span>{formatCOP(totals.domicilioCostoReferencia)}</span>
+                </div>
+              )}
+            <div className="flex justify-between text-base font-bold text-white pt-1">
+              <span>{totals.saldoAFavorAplicado > 0 ? 'Total Compra' : 'Total a Pagar'}</span>
+              <span className={totals.saldoAFavorAplicado > 0 ? 'text-white' : 'text-orange-400 font-black text-lg'}>
+                {formatCOP(totals.totalFinal)}
+              </span>
             </div>
+            {totals.saldoAFavorAplicado > 0 && (
+              <>
+                <div className="flex justify-between text-xs font-bold text-emerald-400">
+                  <span>Saldo a Favor Descontado</span>
+                  <span>-{formatCOP(totals.saldoAFavorAplicado)}</span>
+                </div>
+                <div className="flex justify-between text-lg font-black text-white pt-0.5">
+                  <span>Valor a Cobrar</span>
+                  <span className="text-orange-400">{formatCOP(totals.totalACobrar)}</span>
+                </div>
+              </>
+            )}
             {totals.saldoCredito > 0 && (
               <div className="flex justify-between text-xs font-semibold text-purple-300">
                 <span>Saldo a Crédito (CxC):</span>
@@ -695,7 +1113,7 @@ export default function DispatchPOSView({
           <button
             type="button"
             onClick={handleConfirmOrder}
-            disabled={saving || cart.length === 0}
+            disabled={saving || compressingProof || cart.length === 0}
             className="w-full py-3.5 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-40 text-white font-bold rounded-xl shadow-lg shadow-purple-900/40 transition"
           >
             {saving ? 'Procesando...' : 'Confirmar Despacho'}

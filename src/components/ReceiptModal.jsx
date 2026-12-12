@@ -76,7 +76,7 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
         <div><strong>Cliente:</strong> ${escapeHtml(order.clienteNombre || 'Cliente Mostrador')}</div>
         ${order.clienteTelefono ? `<div><strong>Teléfono:</strong> ${escapeHtml(order.clienteTelefono)}</div>` : ''}
         ${order.clienteDireccion ? `<div><strong>Dirección:</strong> ${escapeHtml(order.clienteDireccion)}</div>` : ''}
-        <div><strong>Despachador:</strong> ${escapeHtml(order.despachador || '-')} &middot; <strong>Entrega:</strong> ${escapeHtml(order.domiciliario || 'Retiro en Bodega')}</div>
+        <div><strong>Despachador:</strong> ${escapeHtml(order.despachador || '-')} &middot; <strong>Entrega:</strong> ${escapeHtml(order.domiciliario || 'Retiro en Bodega')}${order.tipoEntrega === 'DELIVERY_APP' ? ` (${escapeHtml(order.deliveryAppPago === 'DESPACHO' ? 'Pagado desde despacho' : 'Pagado por el cliente')})` : ''}</div>
       </div>
 
       <table>
@@ -98,7 +98,9 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
         ${Number(order.descuentoTarifa) > 0 ? `<div class="totals-row"><span>Tarifa Especial:</span><span>-${escapeHtml(formatCOP(order.descuentoTarifa))}</span></div>` : ''}
         ${Number(order.descuentoUnico) > 0 ? `<div class="totals-row"><span>Descuento:</span><span>-${escapeHtml(formatCOP(order.descuentoUnico))}</span></div>` : ''}
         ${Number(order.domicilioCosto) > 0 ? `<div class="totals-row"><span>Domicilio:</span><span>${escapeHtml(formatCOP(order.domicilioCosto))}</span></div>` : ''}
-        <div class="totals-row total-final"><span>TOTAL:</span><span>${escapeHtml(formatCOP(order.total))}</span></div>
+        ${order.tipoEntrega === 'DELIVERY_APP' && order.deliveryAppPago === 'CLIENTE' && Number(order.domicilioCostoReferencia) > 0 ? `<div class="totals-row"><span>Domicilio App (paga cliente):</span><span>${escapeHtml(formatCOP(order.domicilioCostoReferencia))}</span></div>` : ''}
+        <div class="totals-row total-final"><span>TOTAL COMPRA:</span><span>${escapeHtml(formatCOP(order.total))}</span></div>
+        ${Number(order.saldoAFavorAplicado) > 0 ? `<div class="totals-row" style="font-weight:700;color:#047857;"><span>Saldo a Favor Aplicado:</span><span>-${escapeHtml(formatCOP(order.saldoAFavorAplicado))}</span></div><div class="totals-row" style="font-weight:800;"><span>TOTAL A COBRAR:</span><span>${escapeHtml(formatCOP(order.totalACobrar ?? Math.max(0, (Number(order.total) || 0) - (Number(order.saldoAFavorAplicado) || 0))))}</span></div>` : ''}
         <div class="totals-row"><span>Pagado (${escapeHtml(order.medioPago || 'Efectivo')}):</span><span>${escapeHtml(formatCOP(order.montoPagado))}</span></div>
         ${Number(order.saldoPendiente) > 0 ? `<div class="totals-row" style="font-weight:700;color:#b45309;"><span>Saldo Pendiente:</span><span>${escapeHtml(formatCOP(order.saldoPendiente))}</span></div>` : ''}
       </div>
@@ -198,6 +200,12 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
             <p>
               <strong>Despachador:</strong> {order.despachador || '-'} ·{' '}
               <strong>Entrega:</strong> {order.domiciliario || 'Retiro en Bodega'}
+              {order.tipoEntrega === 'DELIVERY_APP' && (
+                <span>
+                  {' '}
+                  ({order.deliveryAppPago === 'DESPACHO' ? 'Pagado desde despacho' : 'Pagado por el cliente'})
+                </span>
+              )}
             </p>
           </div>
 
@@ -249,10 +257,38 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
                 <span>{formatCOP(order.domicilioCosto)}</span>
               </div>
             )}
+            {order.tipoEntrega === 'DELIVERY_APP' &&
+              order.deliveryAppPago === 'CLIENTE' &&
+              Number(order.domicilioCostoReferencia) > 0 && (
+                <div className="flex justify-between text-slate-500">
+                  <span>Domicilio App (paga cliente)</span>
+                  <span>{formatCOP(order.domicilioCostoReferencia)}</span>
+                </div>
+              )}
             <div className="flex justify-between text-base font-black text-slate-900 border-t-2 border-slate-900 pt-1">
-              <span>TOTAL</span>
+              <span>TOTAL COMPRA</span>
               <span>{formatCOP(order.total)}</span>
             </div>
+            {Number(order.saldoAFavorAplicado) > 0 && (
+              <>
+                <div className="flex justify-between font-bold text-emerald-700">
+                  <span>Saldo a Favor Aplicado</span>
+                  <span>-{formatCOP(order.saldoAFavorAplicado)}</span>
+                </div>
+                <div className="flex justify-between text-sm font-black text-slate-900">
+                  <span>TOTAL A COBRAR</span>
+                  <span>
+                    {formatCOP(
+                      order.totalACobrar ??
+                        Math.max(
+                          0,
+                          (Number(order.total) || 0) - (Number(order.saldoAFavorAplicado) || 0)
+                        )
+                    )}
+                  </span>
+                </div>
+              </>
+            )}
             <div className="flex justify-between text-slate-700">
               <span>Pagado ({order.medioPago})</span>
               <span>{formatCOP(order.montoPagado)}</span>

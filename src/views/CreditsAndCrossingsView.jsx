@@ -362,6 +362,11 @@ export default function CreditsAndCrossingsView({
                     <p className="text-lg font-black text-purple-300 mt-1">
                       Debe: {formatCOP(c.saldoCxC || 0)}
                     </p>
+                    {Number(c.saldoAFavor) > 0 && (
+                      <p className="text-xs font-bold text-emerald-400 mt-0.5">
+                        Saldo a favor: {formatCOP(c.saldoAFavor)}
+                      </p>
+                    )}
                   </div>
                   <button
                     type="button"

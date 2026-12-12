@@ -33,21 +33,25 @@ Aplicación web **React + Vite** conectada directamente al proyecto de producci�
   - Los despachos incluyen un campo opcional de **Observaciones** visible para el domiciliario en entregas y exportado en CSV.
 - **Nuevas capacidades operativas y logísticas**:
   - **Carga masiva y plantillas Excel/CSV** (`BulkImportModal`): plantillas descargables en `.xlsx` y `.csv` con vista previa y validación por lotes para productos/stock, clientes y proveedores (proveedores solo Administrador; despachadores pueden crear productos nuevos con costo inicial `0`).
-  - **Comprobante de compra** (`ReceiptModal`): generación e impresión/PDF (vía iframe oculto) y envío por WhatsApp habilitados únicamente para **Administrador** y **Despachador** desde Despacho POS y Entregas, con datos fiscales y pie configurables en Configuración.
-  - **Notificaciones PWA de pedidos** (`public/manifest.webmanifest`, `public/sw.js`): alerta sonora, vibración y notificación del navegador para `Domiciliario` al llegar nuevos pedidos pendientes.
+  - **Comprobante de compra** (`ReceiptModal`): generación e impresión/PDF (vía iframe oculto) y envío por WhatsApp habilitados únicamente para **Administrador** y **Despachador** desde Despacho POS y Entregas, con datos fiscales, pie configurables, modalidad Delivery App y desglose de saldo a favor.
+  - **Orden de ruta y Delivery App** (`DispatchPOSView`, `DeliveriesView`): permite asignar la secuencia de paradas (`Parada #1, #2...`) al despachar o reordenarla después con `↑/↓`, sincronizándola en vivo con el domiciliario; además incluye opción **Delivery App (Externo)** indicando si lo paga el cliente o desde despacho.
+  - **Notificaciones PWA bidireccionales** (`public/manifest.webmanifest`, `public/sw.js`, `notifications.js`): alertas sonoras, vibración y notificaciones del navegador cuando se asigna, prioriza o anula un pedido para el `Domiciliario`, y cuando el domiciliario cambia estados, abona excedentes o reporta novedades para el `Despachador` y `Administrador`.
+  - **Soporte fotográfico obligatorio en Transferencias** (`paymentProofs`, `PaymentProofModal`): compresión automática en el cliente y regla obligatoria de adjuntar fotografía del comprobante cuando el medio de pago es **Transferencia**.
+  - **Confirmación de entrega, bloc de notas, novedades y Saldo a Favor** (`DeliveriesView`, `DispatchPOSView`): el domiciliario confirma si recibió el valor completo o anota novedades/cambios; si paga de más, el excedente queda como **Saldo a Favor** del cliente y se descuenta automáticamente en su próxima compra; si hay novedad de valor o medio, notifica a bodega para ajustar el pedido.
+  - **Borrado de despachos anulados**: el `Administrador` puede eliminar registros ya marcados como `Anulado`, conservando íntegros sus contra-asientos en auditoría.
   - **Enlace de ubicación del cliente (`ubicacionUrl`)**: campo `http(s)://` guardado en clientes y editable por pedido con acceso directo a Google Maps o Waze en tarjetas de entregas y maestros.
-  - **Mapa en tiempo real de domiciliarios** (`LiveMapView`): seguimiento GPS durante el turno (`courierLocations/{uid}`) visible para el `Administrador` sobre OpenStreetMap (Leaflet).
+  - **Mapa en tiempo real de domiciliarios** (`LiveMapView`, `useCourierShiftAndLocation.js`): seguimiento GPS de mínima latencia (cada `1 s` en movimientos y latido cada `2 s`) sobre OpenStreetMap (Leaflet) mientras el turno está activo.
   - **Turnos y liquidación de domiciliarios** (`CourierPayrollView`): cálculo automático por turno (`18:00–23:59` `$50.000 COP`, `00:00–06:00` `$70.000 COP`, configurables en `config/settings`) más todos los domicilios asignados que no hayan sido anulados ni borrados por el Administrador, con descuento automático y obligatorio como `GASTO_OPERATIVO`.
   - **Malla semanal de turnos** (`SchedulesView`): plantilla semanal Excel/CSV de **Miércoles a Domingo** (extensible hasta **Martes** cuando el lunes sea festivo) y editor en línea (`schedules/{weekStart}_{uid}`) visible para `Despachador` y `Domiciliario` en **Mi Horario Semanal**.
-  - **Reglas de Firestore** (`firestore.rules`): validación de `ubicacionUrl`, tarifas de turno y permisos por rol para las colecciones `courierLocations`, `shifts`, `settlements` y `schedules`.
+  - **Reglas de Firestore** (`firestore.rules`): validación de `ubicacionUrl`, `paymentProofs`, ajustes de pedidos, `saldoAFavor`, orden de ruta, tarifas de turno y permisos por rol para `courierLocations`, `shifts`, `settlements` y `schedules`.
 
 ### Matriz de permisos por rol
 
 | Rol | Inventario / Productos | Clientes / CxC | Despachos y Entregas | Finanzas / Proveedores / Usuarios / Auditoría |
 | :--- | :--- | :--- | :--- | :--- |
-| **Administrador** | Ver, crear, editar costos/precios/stock, archivar y eliminar | Ver, crear, editar, eliminar y cobrar abonos | Ver todo, despachar con observaciones, marcar en ruta, confirmar y anular | Acceso completo |
-| **Despachador** | Ver stock y crear productos nuevos (costo inicial `$0`, sin editar precios/costos ni eliminar) | Ver, crear clientes nuevos y registrar abonos a CxC | Despachar con observaciones, asignar domiciliario y marcar `En Ruta` | Sin acceso |
-| **Domiciliario** | Sin acceso | Sin acceso directo (solo abono atómico al entregar) | Ver solo pedidos asignados a su `UID` (incluidas observaciones), pasar a `En Ruta` y confirmar entrega | Sin acceso |
+| **Administrador** | Ver, crear, editar costos/precios/stock, archivar y eliminar | Ver, crear, editar, eliminar y cobrar abonos | Ver todo, despachar, organizar rutas, confirmar, ajustar novedades, anular y borrar anulados | Acceso completo |
+| **Despachador** | Ver stock y crear productos nuevos (costo inicial `$0`, sin editar precios/costos ni eliminar) | Ver, crear clientes nuevos y registrar abonos a CxC | Despachar, organizar rutas, confirmar Delivery App, resolver novedades y marcar `En Ruta` | Sin acceso |
+| **Domiciliario** | Sin acceso | Sin acceso directo (solo abono CxC / saldo a favor atómico al entregar) | Ver solo pedidos asignados en orden de ruta, pasar a `En Ruta`, adjuntar soporte y confirmar entrega/novedades | Sin acceso |
 
 ---
 
