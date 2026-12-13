@@ -572,7 +572,7 @@ export default function DeliveriesView({
     const totalReceived = cashAmt + transferAmt;
     const cleanNotes = String(notes || '').trim().slice(0, 500);
 
-    if (transferAmt > 0 && !proofUrl) {
+    if (isDom && transferAmt > 0 && !proofUrl) {
       return showToast(
         'Debes adjuntar la fotografía del soporte de transferencia para el monto recibido por transferencia',
         'warning'
@@ -1186,17 +1186,6 @@ export default function DeliveriesView({
       targetTransferRaw < 0
     ) {
       return showToast('Ingresa valores pagados válidos', 'warning');
-    }
-
-    if (
-      targetTransferRaw > 0 &&
-      !adjustModalOrder.tieneSoportePago &&
-      !adjustProofDataUrl
-    ) {
-      return showToast(
-        'Carga el soporte fotográfico de la transferencia antes de aplicar este ajuste',
-        'warning'
-      );
     }
 
     setSaving(true);
@@ -2656,7 +2645,8 @@ export default function DeliveriesView({
                           Confirmar Entrega
                         </button>
                       )}
-                    {canEditUndeliveredOrder && isActiveOrder && (
+                    {((canEditUndeliveredOrder && isActiveOrder) ||
+                      (isAdmin && o.estado === 'Entregado')) && (
                       <button
                         type="button"
                         disabled={isBusy}
@@ -2911,7 +2901,7 @@ export default function DeliveriesView({
                     <span className="font-bold text-purple-200 flex items-center gap-1.5">
                       <Camera className="w-4 h-4 text-orange-400" />
                       Soporte fotográfico de transferencia{' '}
-                      {deliverEffectiveAmount > 0 ? '*' : '(Opcional)'}
+                      {isDom && deliverEffectiveAmount > 0 ? '*' : '(Opcional)'}
                     </span>
                     {proofDataUrl && (
                       <button
@@ -3255,7 +3245,7 @@ export default function DeliveriesView({
               <div className="bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
                 <span className="font-bold text-purple-200 flex items-center gap-1.5">
                   <Camera className="w-4 h-4 text-orange-400" />
-                  Soporte fotográfico de transferencia *
+                  Soporte fotográfico de transferencia (Opcional)
                 </span>
                 <label className="block w-full text-center py-2 px-3 rounded-lg bg-[#0f1229] border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
                   {compressingAdjustProof

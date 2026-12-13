@@ -103,8 +103,18 @@ export default function EditOrderModal({
     setDescuentoUnicoValor(String(Math.max(0, Math.round(Number(order.descuentoUnico) || 0))));
     setMotivoDescuento(order.motivoDescuento || '');
 
-    const detailMethod = order.tipoPagoDetalle || order.medioPago || 'Efectivo';
-    setMedioPago(detailMethod);
+    const rawDetailMethod = order.tipoPagoDetalle || order.medioPago || 'Efectivo';
+    const isDeliveredFullyPaid =
+      order.estado === 'Entregado' &&
+      (Number(order.saldoPendiente) || 0) === 0 &&
+      (Number(order.montoPagado) || 0) > 0;
+    const initialMethod =
+      isDeliveredFullyPaid && (rawDetailMethod === 'Mixto' || rawDetailMethod === 'Crédito')
+        ? order.medioPago === 'Transferencia'
+          ? 'Transferencia'
+          : 'Efectivo'
+        : rawDetailMethod;
+    setMedioPago(initialMethod);
     setAbonoInicial(String(Math.max(0, Math.round(Number(order.montoPagado) || 0))));
     setAbonoInicialMedio(
       order.medioPago === 'Transferencia' || (Number(order.montoPagadoTransferencia) || 0) > 0
@@ -354,9 +364,13 @@ export default function EditOrderModal({
         if (!liveOrderSnap.exists()) throw new Error('El despacho ya no existe');
         const liveOrder = liveOrderSnap.data();
 
-        if (liveOrder.estado !== 'Pendiente' && liveOrder.estado !== 'En Ruta') {
+        const isAlreadyDelivered = liveOrder.estado === 'Entregado';
+        if (liveOrder.estado === 'Anulado') {
+          throw new Error('Este pedido está Anulado; edítalo desde la opción de entregas anuladas.');
+        }
+        if (!isAdmin && liveOrder.estado !== 'Pendiente' && liveOrder.estado !== 'En Ruta') {
           throw new Error(
-            'Este pedido ya fue marcado como Entregado o Anulado y ya no puede editarse.'
+            'Este pedido ya fue marcado como Entregado y solo el Administrador puede editarlo.'
           );
         }
 
@@ -399,20 +413,22 @@ export default function EditOrderModal({
             ? await tx.get(nextClientRef)
             : prevClientSnap;
 
-        // Validar ruta si cambió a un nuevo domiciliario
+        // Validar ruta si cambió a un nuevo domiciliario (solo en pedidos activos)
         const courierChanged =
           (liveOrder.domiciliarioId || null) !== (assignedCourier?.id || null);
-        let nextOrderRoutePos = liveOrder.ordenRuta ?? null;
-        if (!assignedCourier) {
-          nextOrderRoutePos = null;
-        } else if (courierChanged || !nextOrderRoutePos) {
-          const currentCourierCount = orders.filter(
-            (o) =>
-              o.id !== order.id &&
-              o.domiciliarioId === assignedCourier.id &&
-              isActiveDeliveryOrder(o)
-          ).length;
-          nextOrderRoutePos = currentCourierCount + 1;
+        let nextOrderRoutePos = isAlreadyDelivered ? null : liveOrder.ordenRuta ?? null;
+        if (!isAlreadyDelivered) {
+          if (!assignedCourier) {
+            nextOrderRoutePos = null;
+          } else if (courierChanged || !nextOrderRoutePos) {
+            const currentCourierCount = orders.filter(
+              (o) =>
+                o.id !== order.id &&
+                o.domiciliarioId === assignedCourier.id &&
+                isActiveDeliveryOrder(o)
+            ).length;
+            nextOrderRoutePos = currentCourierCount + 1;
+          }
         }
 
         // Validar stock por cada producto modificado
@@ -585,7 +601,18 @@ export default function EditOrderModal({
           Math.round(liveTotals.costoTotalMercancia * prop),
           config.porcentajeOperativo
         );
-        const prevReparto = liveOrder.reparto || {};
+        const prevCovered = prevPaid + prevFavorApplied;
+        const prevTotalOrder = Number(liveOrder.total) || 0;
+        const prevCostOrder = Number(liveOrder.costoTotalMercancia) || 0;
+        const prevProp =
+          prevTotalOrder > 0 ? Math.min(1, prevCovered / prevTotalOrder) : 0;
+        const prevReparto = isAlreadyDelivered
+          ? calcularRepartoFinanciero(
+              prevCovered,
+              Math.round(prevCostOrder * prevProp),
+              config.porcentajeOperativo
+            )
+          : liveOrder.reparto || {};
         const deltaReposicion =
           nextReparto.costoReposicion - (Number(prevReparto.costoReposicion) || 0);
         const deltaOperativo = nextReparto.montoOperativo - (Number(prevReparto.montoOperativo) || 0);
@@ -621,8 +648,22 @@ export default function EditOrderModal({
           deltaOperativo !== 0 ||
           deltaUtilidad !== 0;
 
-        const nextEstado =
-          courierChanged || !assignedCourier ? 'Pendiente' : liveOrder.estado;
+        const nextEstado = isAlreadyDelivered
+          ? 'Entregado'
+          : courierChanged || !assignedCourier
+            ? 'Pendiente'
+            : liveOrder.estado;
+
+        const deliveredPaymentSyncPatch = isAlreadyDelivered
+          ? {
+              valorRecibidoEntrega: liveTotals.montoPagadoHoy,
+              montoRecibidoEfectivoEntrega: nextCash,
+              montoRecibidoTransferenciaEntrega: nextTransfer,
+              medioRecibidoEntrega:
+                medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
+              recaudoEfectivoEntrega: assignedCourier ? nextCash : 0
+            }
+          : {};
 
         const cleanObs = observaciones.trim().slice(0, 500);
         const stockReductionsObj = {};
@@ -678,6 +719,7 @@ export default function EditOrderModal({
           ultimaEdicionPor: activeOperator.nombre,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id,
+          ...deliveredPaymentSyncPatch,
           ...(needsAdjustMov
             ? { movimientosAjusteIds: [...prevAdjustIds, adjustMovRef.id] }
             : {})
@@ -769,9 +811,28 @@ export default function EditOrderModal({
       maxWidth="max-w-2xl"
     >
       <form onSubmit={handleSubmit} className="space-y-4 text-xs">
-        <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-purple-100">
-          Editable únicamente mientras el domiciliario no haya confirmado la entrega (estado actual:{' '}
-          <strong className="text-orange-300">{order.estado}</strong>). El inventario y los saldos se ajustan automáticamente.
+        <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-purple-100 space-y-1">
+          {order.estado === 'Entregado' ? (
+            <>
+              <p>
+                <strong className="text-orange-300">Modo Administrador · Entrega completada:</strong>{' '}
+                Al guardar, el estado seguirá como <strong>Entregado</strong> y se ajustarán
+                automáticamente el inventario, los saldos del cliente y la caja.
+              </p>
+              {order.liquidacionId && (
+                <p className="text-[11px] text-amber-200">
+                  Este pedido ya figura en una liquidación de nómina cerrada; cambiar el domiciliario
+                  o costo de domicilio no modificará liquidaciones anteriores.
+                </p>
+              )}
+            </>
+          ) : (
+            <p>
+              Editable antes de la entrega (estado actual:{' '}
+              <strong className="text-orange-300">{order.estado}</strong>). El inventario y los
+              saldos se ajustan automáticamente.
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

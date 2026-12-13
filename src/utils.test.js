@@ -25,6 +25,8 @@ import {
   formatDateTimeWithSeconds,
   formatDistanceMeters,
   formatFirestoreError,
+  formatScheduleWeekBanner,
+  formatScheduleWeekOptionLabel,
   formatShiftDateWithWeekday,
   getCourierDeliveryInstruction,
   getDefaultShiftType,
@@ -32,9 +34,11 @@ import {
   getOrderExpectedDeliveryCollection,
   getScheduleDays,
   getScheduleWeekStart,
+  isShiftPastAssignedSchedule,
   isWithinPeriod,
   nextConsecutivo,
   normalizeWhatsAppPhone,
+  parseMultiWeekScheduleMatrix,
   parseScheduleImportRows,
   sanitizeLocationUrl,
   validateBulkImportRows
@@ -991,5 +995,186 @@ describe('v2.8 utilities: WhatsApp, GPS Geocerca, Timestamps y Productos Manuale
     const sunday = formatShiftDateWithWeekday({ inicioAt: '2026-12-13T18:00:00-05:00' });
     expect(sunday.weekday.toLowerCase()).toContain('domingo');
     expect(sunday.label.toLowerCase()).toContain('domingo');
+  });
+
+  it('formatea encabezados SEMANA N y etiquetas del selector incluyendo cambio de año', () => {
+    expect(formatScheduleWeekBanner(1, '2026-12-16')).toBe(
+      'SEMANA 1 · 16 DIC 2026 — 22 DIC 2026'
+    );
+    expect(formatScheduleWeekBanner(3, '2026-12-30')).toBe(
+      'SEMANA 3 · 30 DIC 2026 — 05 ENE 2027'
+    );
+    expect(formatScheduleWeekOptionLabel('2026-12-16')).toBe('16 Dic – 22 Dic 2026');
+    expect(formatScheduleWeekOptionLabel('2026-12-30')).toBe('30 Dic 2026 – 05 Ene 2027');
+  });
+
+  it('importa plantilla apilada de múltiples semanas con fechas DD/MM, DAY OFF, guiones y banner omitido en Semana 1', () => {
+    const staff = [
+      { uid: 'L0lh8NVpdtfl85bPVV0SADrkLMl2', nombre: 'David L.', rol: 'Despachador', activo: true },
+      { uid: 'rrhYkBx8sGYRwRTCeUwvXFpWduC2', nombre: 'Cesar', rol: 'Domiciliario', activo: true },
+      { uid: 'zvl7P9SgC5Ml3A7Gw4Lnhu3RxnV2', nombre: 'David M.', rol: 'Domiciliario', activo: true }
+    ];
+
+    const matrix = [
+      // Semana 1 sin fila SEMANA 1 (como en la plantilla adjunta)
+      [
+        'UID',
+        'Usuario',
+        'Rol',
+        'Miércoles\n16/12',
+        'Jueves\n17/12',
+        'Viernes\n18/12',
+        'Sábado\n19/12',
+        'Domingo\n20/12',
+        'Lunes\n21/12',
+        'Martes\n22/12',
+        'Notas'
+      ],
+      [
+        'L0lh8NVpdtfl85bPVV0SADrkLMl2',
+        'David L.',
+        'Despachador',
+        '22:00–06:00',
+        '22:00–06:00',
+        '22:00–06:00',
+        '22:00–06:00',
+        '16:00–23:59',
+        'DAY OFF',
+        'DAY OFF',
+        'Domingo: 16:00–23:59'
+      ],
+      [
+        'rrhYkBx8sGYRwRTCeUwvXFpWduC2',
+        'Cesar',
+        'Domiciliario',
+        '—',
+        '18:00–23:59',
+        '—',
+        '—',
+        '—',
+        'DAY OFF',
+        'DAY OFF',
+        ''
+      ],
+      [],
+      ['SEMANA 2 · 23 DIC 2026 — 29 DIC 2026'],
+      [
+        'UID',
+        'Usuario',
+        'Rol',
+        'Miércoles\n23/12',
+        'Jueves\n24/12',
+        'Viernes\n25/12',
+        'Sábado\n26/12',
+        'Domingo\n27/12',
+        'Lunes\n28/12',
+        'Martes\n29/12',
+        'Notas'
+      ],
+      [
+        'rrhYkBx8sGYRwRTCeUwvXFpWduC2',
+        'Cesar',
+        'Domiciliario',
+        '18:00–23:59',
+        '—',
+        '—',
+        '—',
+        '18:00–23:59',
+        'DAY OFF',
+        'DAY OFF',
+        ''
+      ],
+      [],
+      ['SEMANA 3 · 30 DIC 2026 — 05 ENE 2027'],
+      [
+        'UID',
+        'Usuario',
+        'Rol',
+        'Miércoles\n30/12',
+        'Jueves\n31/12',
+        'Viernes\n01/01',
+        'Sábado\n02/01',
+        'Domingo\n03/01',
+        'Lunes\n04/01',
+        'Martes\n05/01',
+        'Notas'
+      ],
+      [
+        'zvl7P9SgC5Ml3A7Gw4Lnhu3RxnV2',
+        'David M.',
+        'Domiciliario',
+        '—',
+        '18:00–23:59',
+        '—',
+        '—',
+        '—',
+        '18:00–23:59',
+        'DAY OFF',
+        'Lunes festivo trabajado'
+      ]
+    ];
+
+    const parsed = parseMultiWeekScheduleMatrix(matrix, staff, '2026-12-09');
+    expect(parsed.weeks).toHaveLength(3);
+    expect(parsed.totalMatched).toBe(4);
+    expect(parsed.totalUnmatched).toBe(0);
+
+    expect(parsed.weeks[0].weekStart).toBe('2026-12-16');
+    expect(parsed.weeks[0].weekEnd).toBe('2026-12-22');
+    expect(parsed.weeks[0].incluyeLunesFestivo).toBe(false);
+    expect(parsed.weeks[0].matched[1].dias.miercoles).toBe('');
+    expect(parsed.weeks[0].matched[1].dias.jueves).toBe('18:00–23:59');
+    expect(parsed.weeks[0].matched[1].dias.lunes).toBe('DAY OFF');
+
+    expect(parsed.weeks[1].weekStart).toBe('2026-12-23');
+    expect(parsed.weeks[1].weekEnd).toBe('2026-12-29');
+    expect(parsed.weeks[1].incluyeLunesFestivo).toBe(false);
+
+    expect(parsed.weeks[2].weekStart).toBe('2026-12-30');
+    expect(parsed.weeks[2].weekEnd).toBe('2027-01-05');
+    expect(parsed.weeks[2].incluyeLunesFestivo).toBe(true);
+    expect(parsed.weeks[2].matched[0].dias.lunes).toBe('18:00–23:59');
+  });
+
+  it('detecta si un turno activo de domiciliario superó su horario asignado', () => {
+    const nightShift = {
+      estado: 'ACTIVO',
+      tipoTurno: 'NOCHE_18_24',
+      fechaClave: '2026-12-13',
+      inicioAt: '2026-12-13T18:05:00-05:00'
+    };
+    expect(
+      isShiftPastAssignedSchedule(nightShift, new Date('2026-12-13T22:30:00-05:00')).isOverdue
+    ).toBe(false);
+    const nightOverdue = isShiftPastAssignedSchedule(
+      nightShift,
+      new Date('2026-12-14T00:15:00-05:00')
+    );
+    expect(nightOverdue.isOverdue).toBe(true);
+    expect(nightOverdue.expectedEndLabel).toBe('23:59');
+
+    const earlyMadrugadaShift = {
+      estado: 'ACTIVO',
+      tipoTurno: 'MADRUGADA_00_06',
+      fechaClave: '2026-12-13',
+      inicioAt: '2026-12-13T23:50:00-05:00'
+    };
+    expect(
+      isShiftPastAssignedSchedule(earlyMadrugadaShift, new Date('2026-12-14T02:00:00-05:00'))
+        .isOverdue
+    ).toBe(false);
+    const madrugadaOverdue = isShiftPastAssignedSchedule(
+      earlyMadrugadaShift,
+      new Date('2026-12-14T06:20:00-05:00')
+    );
+    expect(madrugadaOverdue.isOverdue).toBe(true);
+    expect(madrugadaOverdue.expectedEndLabel).toBe('06:00');
+
+    expect(
+      isShiftPastAssignedSchedule(
+        { ...nightShift, estado: 'FINALIZADO' },
+        new Date('2026-12-15T10:00:00-05:00')
+      ).isOverdue
+    ).toBe(false);
   });
 });

@@ -325,10 +325,7 @@ service cloud.firestore {
       }
 
       function dispatcherCanCreateOrder(targetOrderId, d) {
-        let needsProof = d.get('tieneSoportePago', false) == true
-          || (d.get('estado', '') == 'Entregado'
-            && numOrZero(d.get('montoPagado', 0)) > 0
-            && (d.get('medioPago', '') == 'Transferencia' || numOrZero(d.get('montoPagadoTransferencia', 0)) > 0));
+        let needsProof = d.get('tieneSoportePago', false) == true;
         return d.get('despachadorId', '') == request.auth.uid
           && d.get('ultimoCambioPorId', '') == request.auth.uid
           && d.get('estado', '') in ['Pendiente', 'Entregado']
@@ -345,9 +342,6 @@ service cloud.firestore {
         let prevEstado = resource.data.get('estado', '');
         let isConfirming = d.get('estado', '') == 'Entregado' && prevEstado != 'Entregado';
         let addingProof = d.get('tieneSoportePago', false) == true && resource.data.get('tieneSoportePago', false) != true;
-        let transferAmt = ('montoRecibidoTransferenciaEntrega' in d)
-          ? numOrZero(d.montoRecibidoTransferenciaEntrega)
-          : (d.get('medioRecibidoEntrega', '') == 'Transferencia' ? numOrZero(d.get('valorRecibidoEntrega', 0)) : 0);
         return d.get('estado', '') != 'Anulado'
           && d.get('ultimoCambioPorId', '') == request.auth.uid
           && !changed.hasAny(['liquidacionId', 'domicilioExcluido', 'fechaAnulacion', 'anuladoPor'])
@@ -368,8 +362,7 @@ service cloud.firestore {
           && (!('notasEntrega' in changed) || isValidOptionalString(d.get('notasEntrega', null), 500))
           && (!('observaciones' in changed) || isValidOptionalString(d.get('observaciones', null), 500))
           && (!addingProof || hasPaymentProof(targetOrderId))
-          && (!isConfirming || (resource.data.get('tipoEntrega', '') in ['DELIVERY_APP', 'RETIRO_BODEGA']
-            && (transferAmt == 0 || hasPaymentProof(targetOrderId))));
+          && (!isConfirming || resource.data.get('tipoEntrega', '') in ['DELIVERY_APP', 'RETIRO_BODEGA']);
       }
 
       function courierDeliveryValid(targetOrderId, d) {
@@ -615,9 +608,15 @@ service cloud.firestore {
 
       allow get: if callerRole() == 'Administrador' || (isOwner(courierId) && callerRole() == 'Domiciliario');
       allow list, delete: if callerRole() == 'Administrador';
-      allow create, update: if isOwner(courierId)
+      allow create: if isOwner(courierId)
         && callerRole() == 'Domiciliario'
         && isValidLocation(courierId);
+      allow update: if (isOwner(courierId)
+          && callerRole() == 'Domiciliario'
+          && isValidLocation(courierId))
+        || (callerRole() == 'Administrador'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['active', 'shiftId', 'updatedAt'])
+          && request.resource.data.get('active', true) == false);
     }
 
     // =========================================================================

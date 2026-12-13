@@ -1188,8 +1188,10 @@ export default function App() {
             <LiveMapView
               courierLocations={courierLocations}
               staff={effectiveStaff}
+              shifts={shifts}
               orders={orders}
               config={config}
+              activeOperator={activeOperator}
               showToast={showToast}
             />
           </Suspense>

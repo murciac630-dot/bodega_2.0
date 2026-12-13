@@ -334,18 +334,6 @@ export default function DispatchPOSView({
       transferProofDataUrl && effectiveInitialMethod === 'Transferencia' && totals.montoPagadoHoy > 0
     );
 
-    if (
-      estadoInicial === 'Entregado' &&
-      effectiveInitialMethod === 'Transferencia' &&
-      totals.montoPagadoHoy > 0 &&
-      !transferProofDataUrl
-    ) {
-      return showToast(
-        'Debes cargar la fotografía del soporte de transferencia para confirmar este pago',
-        'warning'
-      );
-    }
-
     const finalClientName = selectedClient?.nombre || manualClientNombre.trim() || 'Cliente Mostrador';
     const finalClientAddress =
       selectedClient?.direccion ||
@@ -1252,8 +1240,7 @@ export default function DispatchPOSView({
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-purple-200 flex items-center gap-1.5">
                       <Camera className="w-3.5 h-3.5 text-orange-400" />
-                      Soporte fotográfico de transferencia
-                      {deliveryMode === 'RETIRO' ? ' *' : ' (Opcional en bodega)'}
+                      Soporte fotográfico de transferencia (Opcional · solo si ya pagó antes de la entrega)
                     </span>
                     {transferProofDataUrl && (
                       <button

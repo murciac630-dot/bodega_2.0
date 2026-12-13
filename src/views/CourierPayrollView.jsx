@@ -1,5 +1,16 @@
 import React, { useMemo, useState } from 'react';
-import { CheckCircle2, Clock, Download, Plus, RotateCcw, Trash2, Truck, Wallet } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  Download,
+  Plus,
+  Power,
+  RotateCcw,
+  Trash2,
+  Truck,
+  Wallet
+} from 'lucide-react';
 import { addDoc, deleteDoc, doc, updateDoc, writeBatch } from 'firebase/firestore';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
@@ -12,6 +23,7 @@ import {
   formatFirestoreError,
   formatShiftDateWithWeekday,
   getBogotaDateKey,
+  isShiftPastAssignedSchedule,
   nextConsecutivo
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
@@ -36,6 +48,7 @@ export default function CourierPayrollView({
   const [settleScope, setSettleScope] = useState('SEMANAL');
   const [settleMethod, setSettleMethod] = useState('Efectivo');
   const [settleNotes, setSettleNotes] = useState('');
+  const [confirmEndShift, setConfirmEndShift] = useState(null);
   const [confirmDeleteShift, setConfirmDeleteShift] = useState(null);
   const [confirmExcludeOrder, setConfirmExcludeOrder] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -148,24 +161,42 @@ export default function CourierPayrollView({
     }
   };
 
-  const handleEndCourierShift = async (shift) => {
+  const handleEndCourierShift = async () => {
+    if (!confirmEndShift) return;
+    const shift = confirmEndShift;
     setBusy(true);
     try {
       const nowIso = new Date().toISOString();
       await updateDoc(getDocRef('shifts', shift.id), {
         estado: 'FINALIZADO',
-        finAt: nowIso
+        finAt: nowIso,
+        finalizadoPorAdmin: true,
+        finalizadoPor: activeOperator.nombre
       });
+      if (shift.domiciliarioId) {
+        try {
+          await updateDoc(getDocRef('courierLocations', shift.domiciliarioId), {
+            active: false,
+            shiftId: null,
+            updatedAt: nowIso
+          });
+        } catch (locErr) {
+          if (locErr?.code !== 'not-found') {
+            console.warn('No se pudo desactivar ubicación GPS del domiciliario:', locErr);
+          }
+        }
+      }
       logSystemActivity({
         operator: activeOperator,
         accion: 'FIN_TURNO_ADMIN',
         categoria: 'NOMINA',
-        descripcion: `Turno de ${shift.domiciliarioNombre} finalizado manualmente por administrador`,
+        descripcion: `Turno de ${shift.domiciliarioNombre} (${SHIFT_TYPES[shift.tipoTurno]?.shortLabel || shift.tipoTurno}) finalizado manualmente por administrador`,
         referenciaId: shift.id,
         config,
         fecha: nowIso
       });
-      showToast(`Turno de ${shift.domiciliarioNombre} finalizado`);
+      setConfirmEndShift(null);
+      showToast(`Turno de ${shift.domiciliarioNombre} finalizado por administrador`);
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'No fue posible finalizar el turno'), 'error');
@@ -385,6 +416,19 @@ export default function CourierPayrollView({
       }
 
       await batch.commit();
+      if (targetShifts.some((s) => s.estado === 'ACTIVO')) {
+        try {
+          await updateDoc(getDocRef('courierLocations', courier.id), {
+            active: false,
+            shiftId: null,
+            updatedAt: nowIso
+          });
+        } catch (locErr) {
+          if (locErr?.code !== 'not-found') {
+            console.warn('No se pudo desactivar ubicación GPS tras liquidar:', locErr);
+          }
+        }
+      }
       logSystemActivity({
         operator: activeOperator,
         accion: isDomiExtraScope ? 'LIQUIDACION_DOMI_EXTRA' : 'LIQUIDACION_DOMICILIARIO',
@@ -547,19 +591,39 @@ export default function CourierPayrollView({
                       )}
                     </div>
                     {activeShift ? (
-                      <div className="mt-1 flex items-center gap-2">
-                        <span className="inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
-                          ● Turno activo: {SHIFT_TYPES[activeShift.tipoTurno]?.shortLabel}
-                        </span>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => handleEndCourierShift(activeShift)}
-                          className="text-[11px] font-semibold text-amber-300 hover:text-amber-200 underline"
-                        >
-                          Finalizar turno
-                        </button>
-                      </div>
+                      (() => {
+                        const scheduleStatus = isShiftPastAssignedSchedule(activeShift);
+                        return (
+                          <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                            <span
+                              className={`inline-flex items-center gap-1 text-[11px] font-bold px-2 py-0.5 rounded-md border ${
+                                scheduleStatus.isOverdue
+                                  ? 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                                  : 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                              }`}
+                            >
+                              {scheduleStatus.isOverdue && (
+                                <AlertTriangle className="w-3 h-3 shrink-0" />
+                              )}
+                              {scheduleStatus.isOverdue
+                                ? `Horario vencido (fin ${scheduleStatus.expectedEndLabel})`
+                                : `Turno activo: ${SHIFT_TYPES[activeShift.tipoTurno]?.shortLabel}`}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={busy}
+                              onClick={() => setConfirmEndShift(activeShift)}
+                              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border transition ${
+                                scheduleStatus.isOverdue
+                                  ? 'bg-rose-600 hover:bg-rose-500 border-rose-400/50 text-white'
+                                  : 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-500/40 text-amber-200'
+                              }`}
+                            >
+                              <Power className="w-3 h-3" /> Finalizar turno
+                            </button>
+                          </div>
+                        );
+                      })()
                     ) : (
                       <p className="text-xs text-slate-500 mt-1">Sin turno activo actualmente</p>
                     )}
@@ -1055,6 +1119,20 @@ export default function CourierPayrollView({
           );
         })()}
       </Modal>
+
+      <ConfirmModal
+        isOpen={!!confirmEndShift}
+        onClose={() => setConfirmEndShift(null)}
+        onConfirm={handleEndCourierShift}
+        title="Finalizar turno de domiciliario"
+        message={
+          confirmEndShift
+            ? `¿Finalizar el turno activo de ${confirmEndShift.domiciliarioNombre} (${SHIFT_TYPES[confirmEndShift.tipoTurno]?.shortLabel || confirmEndShift.tipoTurno}, iniciado ${formatDateTime(confirmEndShift.inicioAt)})? Esto cerrará su turno y desactivará su rastreo GPS en vivo.`
+            : ''
+        }
+        confirmLabel="Sí, finalizar turno"
+        busy={busy}
+      />
 
       <ConfirmModal
         isOpen={!!confirmDeleteShift}

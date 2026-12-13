@@ -1206,6 +1206,447 @@ const DAY_HEADER_ALIASES = {
   martes: ['martes', 'mar']
 };
 
+const SPANISH_MONTHS_UPPER = [
+  'ENE',
+  'FEB',
+  'MAR',
+  'ABR',
+  'MAY',
+  'JUN',
+  'JUL',
+  'AGO',
+  'SEP',
+  'OCT',
+  'NOV',
+  'DIC'
+];
+
+const SPANISH_MONTHS_TITLE = [
+  'Ene',
+  'Feb',
+  'Mar',
+  'Abr',
+  'May',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dic'
+];
+
+const SPANISH_MONTH_TO_INDEX = {
+  ENE: 1,
+  ENERO: 1,
+  FEB: 2,
+  FEBRERO: 2,
+  MAR: 3,
+  MARZO: 3,
+  ABR: 4,
+  ABRIL: 4,
+  MAY: 5,
+  MAYO: 5,
+  JUN: 6,
+  JUNIO: 6,
+  JUL: 7,
+  JULIO: 7,
+  AGO: 8,
+  AGOSTO: 8,
+  SEP: 9,
+  SEPT: 9,
+  SEPTIEMBRE: 9,
+  SETIEMBRE: 9,
+  OCT: 10,
+  OCTUBRE: 10,
+  NOV: 11,
+  NOVIEMBRE: 11,
+  DIC: 12,
+  DICIEMBRE: 12
+};
+
+const pad2 = (n) => String(n).padStart(2, '0');
+
+export const formatScheduleHeaderDate = (dateKey) => {
+  const [, month, day] = String(dateKey || '').split('-');
+  return day && month ? `${day}/${month}` : String(dateKey || '');
+};
+
+export const formatScheduleWeekBanner = (weekIndex, weekStart) => {
+  const weekEnd = addDaysToDateKey(weekStart, 6);
+  const [y1, m1, d1] = String(weekStart || '').split('-').map(Number);
+  const [y2, m2, d2] = String(weekEnd || '').split('-').map(Number);
+  if (!y1 || !m1 || !d1 || !y2 || !m2 || !d2) {
+    return `SEMANA ${weekIndex} · ${weekStart}`;
+  }
+  const mon1 = SPANISH_MONTHS_UPPER[m1 - 1] || '';
+  const mon2 = SPANISH_MONTHS_UPPER[m2 - 1] || '';
+  return `SEMANA ${weekIndex} · ${pad2(d1)} ${mon1} ${y1} — ${pad2(d2)} ${mon2} ${y2}`;
+};
+
+export const formatScheduleWeekOptionLabel = (weekStart) => {
+  const weekEnd = addDaysToDateKey(weekStart, 6);
+  const [y1, m1, d1] = String(weekStart || '').split('-').map(Number);
+  const [y2, m2, d2] = String(weekEnd || '').split('-').map(Number);
+  if (!y1 || !m1 || !d1 || !y2 || !m2 || !d2) {
+    return String(weekStart || '');
+  }
+  const mon1 = SPANISH_MONTHS_TITLE[m1 - 1] || '';
+  const mon2 = SPANISH_MONTHS_TITLE[m2 - 1] || '';
+  if (y1 !== y2) {
+    return `${pad2(d1)} ${mon1} ${y1} – ${pad2(d2)} ${mon2} ${y2}`;
+  }
+  return `${pad2(d1)} ${mon1} – ${pad2(d2)} ${mon2} ${y2}`;
+};
+
+export const isRestOrEmptyScheduleValue = (value) => {
+  const raw = String(value ?? '').trim();
+  if (!raw) return true;
+  if (/^[-–—]+$/.test(raw)) return true;
+  const normalized = normalizeHeaderKey(raw);
+  return (
+    normalized === 'dayoff' ||
+    normalized === 'descanso' ||
+    normalized === 'libre' ||
+    normalized === 'off' ||
+    normalized === 'sinturno' ||
+    normalized === 'na'
+  );
+};
+
+const cleanImportedScheduleCell = (value) => {
+  const raw = String(value ?? '').trim();
+  if (!raw || /^[-–—]+$/.test(raw)) return '';
+  return raw;
+};
+
+const parseBannerDateToken = (dayStr, monthStr, yearStr) => {
+  const day = Number(dayStr);
+  const year = Number(yearStr);
+  const monthKey = String(monthStr || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-zA-Z]/g, '')
+    .toUpperCase();
+  const month = SPANISH_MONTH_TO_INDEX[monthKey];
+  if (!day || !month || !year || day < 1 || day > 31 || year < 2000 || year > 2100) {
+    return null;
+  }
+  return `${year}-${pad2(month)}-${pad2(day)}`;
+};
+
+export const parseScheduleWeekBanner = (cellValue) => {
+  const text = String(cellValue ?? '').trim();
+  if (!text) return null;
+  const match = text.match(
+    /(?:SEMANA\s*(\d+)\s*[·•:\-|]?\s*)?(\d{1,2})\s+([A-Za-zÁÉÍÓÚáéíóú]+)\s+(\d{4})\s*[—–\-]+\s*(\d{1,2})\s+([A-Za-zÁÉÍÓÚáéíóú]+)\s+(\d{4})/i
+  );
+  if (!match) return null;
+  const weekStart = parseBannerDateToken(match[2], match[3], match[4]);
+  const weekEnd = parseBannerDateToken(match[5], match[6], match[7]);
+  if (!weekStart) return null;
+  return {
+    weekNumber: match[1] ? Number(match[1]) : null,
+    weekStart,
+    weekEnd: weekEnd || addDaysToDateKey(weekStart, 6)
+  };
+};
+
+const detectDayKeyFromHeader = (headerText) => {
+  const raw = String(headerText ?? '').trim();
+  if (!raw) return null;
+  // Strip trailing DD/MM or DD/MM/YYYY date line if present
+  const withoutDates = raw.replace(/\d{1,2}\s*[/.\-]\s*\d{1,2}(?:\s*[/.\-]\s*\d{2,4})?/g, '');
+  const key = normalizeHeaderKey(withoutDates);
+  for (const [dayKey, aliases] of Object.entries(DAY_HEADER_ALIASES)) {
+    if (aliases.includes(key)) {
+      const dateMatch = raw.match(/(\d{1,2})\s*[/.\-]\s*(\d{1,2})(?:\s*[/.\-]\s*(\d{2,4}))?/);
+      return {
+        dayKey,
+        dateHint: dateMatch
+          ? {
+              day: Number(dateMatch[1]),
+              month: Number(dateMatch[2]),
+              year: dateMatch[3]
+                ? Number(dateMatch[3].length === 2 ? `20${dateMatch[3]}` : dateMatch[3])
+                : null
+            }
+          : null
+      };
+    }
+  }
+  return null;
+};
+
+const parseScheduleHeaderRow = (cells = []) => {
+  const colMap = {
+    uid: -1,
+    usuario: -1,
+    rol: -1,
+    notas: -1,
+    days: {},
+    miercolesHint: null
+  };
+
+  cells.forEach((cell, idx) => {
+    const raw = String(cell ?? '').trim();
+    if (!raw) return;
+    const norm = normalizeHeaderKey(raw);
+    if (norm === 'uid' || norm === 'id') {
+      if (colMap.uid === -1) colMap.uid = idx;
+      return;
+    }
+    if (['usuario', 'nombre', 'empleado', 'colaborador'].includes(norm)) {
+      if (colMap.usuario === -1) colMap.usuario = idx;
+      return;
+    }
+    if (norm === 'rol' || norm === 'cargo') {
+      if (colMap.rol === -1) colMap.rol = idx;
+      return;
+    }
+    if (['notas', 'nota', 'observaciones', 'observacion'].includes(norm)) {
+      if (colMap.notas === -1) colMap.notas = idx;
+      return;
+    }
+    const dayInfo = detectDayKeyFromHeader(raw);
+    if (dayInfo) {
+      colMap.days[dayInfo.dayKey] = idx;
+      if (dayInfo.dayKey === 'miercoles' && dayInfo.dateHint) {
+        colMap.miercolesHint = dayInfo.dateHint;
+      }
+    }
+  });
+
+  const hasStaffCol = colMap.uid !== -1 || colMap.usuario !== -1;
+  const dayCount = Object.keys(colMap.days).length;
+  return hasStaffCol && dayCount >= 3 ? colMap : null;
+};
+
+const resolveDateFromDayMonthHint = (hint, anchorDateKey) => {
+  if (!hint || !hint.day || !hint.month) return null;
+  if (hint.year) {
+    return `${hint.year}-${pad2(hint.month)}-${pad2(hint.day)}`;
+  }
+  const anchorMs = new Date(`${anchorDateKey}T12:00:00Z`).getTime();
+  const anchorYear = Number(String(anchorDateKey || '').slice(0, 4)) || new Date().getUTCFullYear();
+  let bestKey = null;
+  let bestDiff = Infinity;
+  for (const year of [anchorYear - 1, anchorYear, anchorYear + 1]) {
+    const candidate = `${year}-${pad2(hint.month)}-${pad2(hint.day)}`;
+    const ms = new Date(`${candidate}T12:00:00Z`).getTime();
+    if (Number.isNaN(ms)) continue;
+    const diff = Math.abs(ms - anchorMs);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestKey = candidate;
+    }
+  }
+  return bestKey;
+};
+
+export const parseMultiWeekScheduleMatrix = (
+  matrix = [],
+  staffList = [],
+  fallbackWeekStart = getScheduleWeekStart()
+) => {
+  const activeStaff = staffList.filter(
+    (member) =>
+      member.activo !== false &&
+      (member.rol === 'Despachador' || member.rol === 'Domiciliario')
+  );
+  const byUid = new Map(activeStaff.map((m) => [m.uid, m]));
+  const byName = new Map(activeStaff.map((m) => [normalizeTextKey(m.nombre), m]));
+
+  const rawBlocks = [];
+  let pendingBanner = null;
+  let currentBlock = null;
+
+  matrix.forEach((rawRow, rowIdx) => {
+    const cells = Array.isArray(rawRow) ? rawRow : [];
+    const nonEmptyCells = cells.filter((c) => String(c ?? '').trim() !== '');
+    if (nonEmptyCells.length === 0) return;
+
+    // Detect week banner row (typically merged in first non-empty cell)
+    if (nonEmptyCells.length <= 2) {
+      for (const c of nonEmptyCells) {
+        const banner = parseScheduleWeekBanner(c);
+        if (banner) {
+          pendingBanner = banner;
+          currentBlock = null;
+          return;
+        }
+      }
+    }
+
+    // Detect column header row
+    const headerMap = parseScheduleHeaderRow(cells);
+    if (headerMap) {
+      currentBlock = {
+        banner: pendingBanner,
+        headerMap,
+        rows: []
+      };
+      pendingBanner = null;
+      rawBlocks.push(currentBlock);
+      return;
+    }
+
+    // Data row belonging to current block
+    if (currentBlock) {
+      currentBlock.rows.push({ rowNumber: rowIdx + 1, cells });
+    }
+  });
+
+  // Resolve weekStart for every block (inferring omitted Week 1 banner from next banner / DD/MM header)
+  const resolvedWeekStarts = rawBlocks.map((block) => block.banner?.weekStart || null);
+
+  for (let i = 0; i < rawBlocks.length; i += 1) {
+    if (resolvedWeekStarts[i]) continue;
+    const hint = rawBlocks[i].headerMap.miercolesHint;
+    let anchor = fallbackWeekStart;
+
+    // Prefer nearest subsequent block with explicit banner date
+    for (let j = i + 1; j < rawBlocks.length; j += 1) {
+      if (resolvedWeekStarts[j]) {
+        anchor = addDaysToDateKey(resolvedWeekStarts[j], -7 * (j - i));
+        break;
+      }
+    }
+    // Otherwise look backward to previous resolved block
+    if (anchor === fallbackWeekStart && i > 0 && resolvedWeekStarts[i - 1]) {
+      anchor = addDaysToDateKey(resolvedWeekStarts[i - 1], 7);
+    }
+
+    if (hint) {
+      resolvedWeekStarts[i] = resolveDateFromDayMonthHint(hint, anchor) || anchor;
+    } else {
+      resolvedWeekStarts[i] = anchor;
+    }
+  }
+
+  const weeksByStart = new Map();
+
+  rawBlocks.forEach((block, blockIdx) => {
+    const weekStart = resolvedWeekStarts[blockIdx] || fallbackWeekStart;
+    const weekEnd = addDaysToDateKey(weekStart, 6);
+    const matched = [];
+    const unmatched = [];
+    const { headerMap } = block;
+
+    block.rows.forEach(({ rowNumber, cells }) => {
+      const uidVal = headerMap.uid !== -1 ? String(cells[headerMap.uid] ?? '').trim() : '';
+      const userVal =
+        headerMap.usuario !== -1 ? String(cells[headerMap.usuario] ?? '').trim() : '';
+
+      if (!uidVal && !userVal) return;
+
+      const member =
+        (uidVal ? byUid.get(uidVal) : null) ||
+        (userVal ? byName.get(normalizeTextKey(userVal)) : null) ||
+        null;
+
+      if (!member) {
+        unmatched.push({
+          rowNumber,
+          label: userVal || uidVal || '(fila sin usuario)'
+        });
+        return;
+      }
+
+      const dias = {};
+      for (const day of WEEK_DAYS) {
+        const colIdx = headerMap.days[day.key];
+        dias[day.key] =
+          colIdx !== undefined ? cleanImportedScheduleCell(cells[colIdx]) : '';
+      }
+      const notas =
+        headerMap.notas !== -1 ? String(cells[headerMap.notas] ?? '').trim() : '';
+
+      matched.push({
+        uid: member.uid,
+        nombre: member.nombre,
+        rol: member.rol,
+        dias,
+        notas
+      });
+    });
+
+    if (matched.length === 0 && unmatched.length === 0) return;
+
+    const existing = weeksByStart.get(weekStart);
+    if (existing) {
+      const byMemberUid = new Map(existing.matched.map((m) => [m.uid, m]));
+      matched.forEach((m) => byMemberUid.set(m.uid, m));
+      existing.matched = Array.from(byMemberUid.values());
+      existing.unmatched.push(...unmatched);
+      existing.incluyeLunesFestivo = existing.matched.some(
+        (entry) =>
+          !isRestOrEmptyScheduleValue(entry.dias.lunes) ||
+          !isRestOrEmptyScheduleValue(entry.dias.martes)
+      );
+    } else {
+      const incluyeLunesFestivo = matched.some(
+        (entry) =>
+          !isRestOrEmptyScheduleValue(entry.dias.lunes) ||
+          !isRestOrEmptyScheduleValue(entry.dias.martes)
+      );
+      weeksByStart.set(weekStart, {
+        weekStart,
+        weekEnd,
+        incluyeLunesFestivo,
+        matched,
+        unmatched
+      });
+    }
+  });
+
+  const weeks = Array.from(weeksByStart.values()).sort((a, b) =>
+    a.weekStart.localeCompare(b.weekStart)
+  );
+  const totalMatched = weeks.reduce((sum, w) => sum + w.matched.length, 0);
+  const totalUnmatched = weeks.reduce((sum, w) => sum + w.unmatched.length, 0);
+
+  return { weeks, totalMatched, totalUnmatched };
+};
+
+export const isShiftPastAssignedSchedule = (shift, nowDate = new Date()) => {
+  if (!shift || shift.estado !== 'ACTIVO') {
+    return { isOverdue: false, expectedEndLabel: '', overdueMinutes: 0 };
+  }
+  const inicioDate = shift.inicioAt ? new Date(shift.inicioAt) : null;
+  const inicioMs = inicioDate && !Number.isNaN(inicioDate.getTime()) ? inicioDate.getTime() : null;
+  const baseDateKey =
+    typeof shift.fechaClave === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(shift.fechaClave)
+      ? shift.fechaClave
+      : inicioDate && !Number.isNaN(inicioDate.getTime())
+        ? getBogotaDateKey(inicioDate)
+        : getBogotaDateKey(nowDate);
+
+  const isMadrugada = shift.tipoTurno === 'MADRUGADA_00_06';
+  const expectedEndLabel = isMadrugada ? '06:00' : '23:59';
+  let endDateKey = baseDateKey;
+  let expectedEndMs = new Date(
+    `${endDateKey}T${isMadrugada ? '06:00:00' : '23:59:59'}-05:00`
+  ).getTime();
+
+  // If a courier clocked in before midnight for the 00:00-06:00 shift, expected end is 06:00 next day
+  if (isMadrugada && inicioMs !== null && inicioMs > expectedEndMs) {
+    endDateKey = addDaysToDateKey(baseDateKey, 1);
+    expectedEndMs = new Date(`${endDateKey}T06:00:00-05:00`).getTime();
+  }
+
+  const nowMs = nowDate.getTime();
+  const isOverdue = Number.isFinite(expectedEndMs) && nowMs > expectedEndMs;
+  const overdueMinutes = isOverdue ? Math.max(1, Math.round((nowMs - expectedEndMs) / 60000)) : 0;
+
+  return {
+    isOverdue,
+    expectedEndLabel,
+    expectedEndDateKey: endDateKey,
+    overdueMinutes
+  };
+};
+
 export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
   const activeStaff = staffList.filter(
     (member) =>
@@ -1243,9 +1684,9 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
 
     const dias = {};
     for (const day of WEEK_DAYS) {
-      dias[day.key] = String(
+      dias[day.key] = cleanImportedScheduleCell(
         pickField(row, DAY_HEADER_ALIASES[day.key] || [day.key])
-      ).trim();
+      );
     }
     const notas = String(pickField(row, ['notas', 'nota', 'observaciones'])).trim();
 
@@ -1259,7 +1700,9 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
   });
 
   const hasExtendedDays = matched.some(
-    (entry) => Boolean(entry.dias.lunes) || Boolean(entry.dias.martes)
+    (entry) =>
+      !isRestOrEmptyScheduleValue(entry.dias.lunes) ||
+      !isRestOrEmptyScheduleValue(entry.dias.martes)
   );
 
   return { matched, unmatched, hasExtendedDays };
