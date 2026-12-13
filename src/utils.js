@@ -1,4 +1,5 @@
 const BUSINESS_TIME_ZONE = 'America/Bogota';
+export const APP_VERSION = 'v2.7';
 
 const COP_FORMATTER = new Intl.NumberFormat('es-CO', {
   style: 'currency',
@@ -171,10 +172,19 @@ const FIREBASE_ERROR_MESSAGES = {
   'not-found': 'El documento solicitado no existe en Firestore.'
 };
 
-export const formatFirestoreError = (err, fallback = 'Ocurrió un error inesperado') => {
+export const formatFirestoreError = (
+  err,
+  fallback = 'Ocurrió un error inesperado',
+  context = ''
+) => {
   if (!err) return fallback;
   const code = typeof err.code === 'string' ? err.code : '';
   if (code && FIREBASE_ERROR_MESSAGES[code]) {
+    if (code === 'permission-denied') {
+      return context
+        ? `${FIREBASE_ERROR_MESSAGES[code]} (${context} · ${APP_VERSION})`
+        : `${FIREBASE_ERROR_MESSAGES[code]} (${APP_VERSION})`;
+    }
     return FIREBASE_ERROR_MESSAGES[code];
   }
   return err.message || fallback;
@@ -488,7 +498,8 @@ export const getCourierDeliveryInstruction = (order) => {
   }
 
   const amount = explicitExpected !== null ? explicitExpected : pending > 0 ? pending : totalACobrar;
-  const medioEsperado = order.medioEsperadoEntrega || order.medioPago || 'Efectivo';
+  const rawMedio = order.medioEsperadoEntrega || order.medioPago || 'Efectivo';
+  const medioEsperado = rawMedio === 'Mixto' ? 'Efectivo' : rawMedio;
   return {
     type: 'COBRAR_TOTAL',
     label: medioEsperado === 'Transferencia' ? 'COBRAR TRANSFERENCIA' : 'COBRAR EN ENTREGA',

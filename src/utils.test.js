@@ -449,6 +449,12 @@ describe('buildCsvContent, compareByDateDesc, nextConsecutivo y formatFirestoreE
   it('traduce códigos comunes de Firebase Auth y Firestore', () => {
     expect(formatFirestoreError({ code: 'auth/invalid-credential' })).toContain('Correo o contraseña');
     expect(formatFirestoreError({ code: 'permission-denied' })).toContain('permisos');
+    expect(
+      formatFirestoreError({ code: 'permission-denied' }, 'Fallo', 'Confirmar entrega')
+    ).toContain('Confirmar entrega');
+    expect(
+      formatFirestoreError({ code: 'permission-denied' }, 'Fallo', 'Confirmar entrega')
+    ).toContain('v2.7');
     expect(formatFirestoreError({ message: 'Error personalizado' })).toBe('Error personalizado');
     expect(formatFirestoreError(null, 'Fallo genérico')).toBe('Fallo genérico');
   });
@@ -796,6 +802,15 @@ describe('rutas de entrega, recaudo esperado y soportes de pago', () => {
     expect(cobrarSinSoporte.type).toBe('COBRAR_TOTAL');
     expect(cobrarSinSoporte.amount).toBe(50000);
     expect(cobrarSinSoporte.medioEsperado).toBe('Transferencia');
+
+    const mixtoHeredado = getCourierDeliveryInstruction({
+      total: 44997,
+      montoPagado: 44997,
+      saldoPendiente: 0,
+      medioPago: 'Mixto'
+    });
+    expect(mixtoHeredado.type).toBe('COBRAR_TOTAL');
+    expect(mixtoHeredado.medioEsperado).toBe('Efectivo');
   });
 
   it('valida data URLs de fotografías de soporte de transferencia y rechaza formatos inseguros', () => {

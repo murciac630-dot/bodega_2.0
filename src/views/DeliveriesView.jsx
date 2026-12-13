@@ -195,7 +195,10 @@ export default function DeliveriesView({
       showToast(`Ruta actualizada: ${order.consecutivo} ahora es Parada #${targetIdx + 1}`);
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'No fue posible reorganizar la ruta'), 'error');
+      showToast(
+        formatFirestoreError(err, 'No fue posible reorganizar la ruta', 'Reordenar ruta'),
+        'error'
+      );
     } finally {
       setBusyOrderId(null);
     }
@@ -218,7 +221,7 @@ export default function DeliveriesView({
       showToast(`Pedido ${order.consecutivo} marcado como ${newStatus}`);
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'Error actualizando estado'), 'error');
+      showToast(formatFirestoreError(err, 'Error actualizando estado', 'Salir a ruta'), 'error');
     } finally {
       setBusyOrderId(null);
     }
@@ -383,7 +386,10 @@ export default function DeliveriesView({
       );
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'No fue posible cargar el soporte de pago'), 'error');
+      showToast(
+        formatFirestoreError(err, 'No fue posible cargar el soporte de pago', 'Cargar soporte'),
+        'error'
+      );
     } finally {
       setSaving(false);
     }
@@ -416,6 +422,7 @@ export default function DeliveriesView({
       deliverEffectiveMethod === 'Transferencia' &&
       deliverEffectiveAmount > 0 &&
       (!deliverModalOrder.tieneSoportePago ||
+        !deliverModalOrder.soporteCargadoEnBodega ||
         deliverInstruction.type === 'COBRAR_EXCEDENTE' ||
         deliverInstruction.type === 'SOLO_ENTREGAR');
 
@@ -445,6 +452,7 @@ export default function DeliveriesView({
         }
 
         const clientRef = liveOrder.clienteId ? getDocRef('clients', liveOrder.clienteId) : null;
+        const liveClientSnap = !isDom && clientRef ? await tx.get(clientRef) : null;
 
         const { valorEsperado: liveExpected, medioEsperado: liveExpectedMethod } =
           getOrderExpectedDeliveryCollection(liveOrder);
@@ -475,7 +483,10 @@ export default function DeliveriesView({
         let nextMontoPagado = paidBefore;
         let nextCash = cashBefore;
         let nextTransfer = transferBefore;
-        let nextMedioPago = liveOrder.medioPago || finalMethod;
+        let nextMedioPago =
+          liveOrder.medioPago && liveOrder.medioPago !== 'Mixto'
+            ? liveOrder.medioPago
+            : finalMethod;
         let nextRecaudoEfectivo = Number(liveOrder.recaudoEfectivoEntrega) || 0;
         let collectedForOrder = 0;
         let creditSurplus = 0;
@@ -596,10 +607,20 @@ export default function DeliveriesView({
 
         tx.update(orderRef, orderUpdatePatch);
 
-        // Actualización atómica sin lectura previa (el domiciliario no tiene lectura PII sobre clientes).
+        // Actualización atómica sin lectura previa para domiciliarios (sin lectura PII sobre clientes).
         if (clientRef && (collectedForOrder > 0 || creditSurplus > 0)) {
           const clientPatch = { ultimoAbonoPedidoId: deliverModalOrder.id };
-          if (collectedForOrder > 0) clientPatch.saldoCxC = increment(-collectedForOrder);
+          if (collectedForOrder > 0) {
+            if (!isDom && liveClientSnap?.exists()) {
+              const liveCxC = Math.max(0, Math.round(Number(liveClientSnap.data()?.saldoCxC) || 0));
+              const safeReduction = Math.min(liveCxC, collectedForOrder);
+              if (safeReduction > 0) {
+                clientPatch.saldoCxC = liveCxC - safeReduction;
+              }
+            } else {
+              clientPatch.saldoCxC = increment(-collectedForOrder);
+            }
+          }
           if (creditSurplus > 0) clientPatch.saldoAFavor = increment(creditSurplus);
           tx.update(clientRef, clientPatch);
         }
@@ -678,7 +699,7 @@ export default function DeliveriesView({
       showToast(toastMessage, toastType);
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'Error confirmando entrega'), 'error');
+      showToast(formatFirestoreError(err, 'Error confirmando entrega', 'Confirmar entrega'), 'error');
     } finally {
       setSaving(false);
     }
@@ -981,7 +1002,10 @@ export default function DeliveriesView({
       showToast(`Pedido ${adjustModalOrder.consecutivo} ajustado correctamente`);
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'No fue posible aplicar el ajuste al pedido'), 'error');
+      showToast(
+        formatFirestoreError(err, 'No fue posible aplicar el ajuste al pedido', 'Ajustar pedido'),
+        'error'
+      );
     } finally {
       setSaving(false);
     }
@@ -1215,7 +1239,7 @@ export default function DeliveriesView({
       showToast(`Pedido ${order.consecutivo} anulado con contra-asiento`, 'warning');
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'Error al anular pedido'), 'error');
+      showToast(formatFirestoreError(err, 'Error al anular pedido', 'Anular despacho'), 'error');
     } finally {
       setSaving(false);
     }
@@ -1252,7 +1276,10 @@ export default function DeliveriesView({
       showToast(`Despacho anulado ${target.consecutivo} eliminado definitivamente`, 'warning');
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'No fue posible eliminar el despacho anulado'), 'error');
+      showToast(
+        formatFirestoreError(err, 'No fue posible eliminar el despacho anulado', 'Borrar anulado'),
+        'error'
+      );
     } finally {
       setSaving(false);
     }
@@ -1378,7 +1405,10 @@ export default function DeliveriesView({
       showToast(`Entrega anulada ${code} actualizada y auditada`);
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'No fue posible editar la entrega anulada'), 'error');
+      showToast(
+        formatFirestoreError(err, 'No fue posible editar la entrega anulada', 'Editar anulado'),
+        'error'
+      );
     } finally {
       setSaving(false);
     }

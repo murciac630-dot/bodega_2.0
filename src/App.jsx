@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { auth, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
 import {
+  APP_VERSION,
   buildCsvContent,
   compareByDateDesc,
   computeFinancialKpis,
@@ -708,7 +709,7 @@ export default function App() {
         <div className="p-4 border-t border-purple-500/15 text-xs text-slate-400 flex items-center justify-between">
           <span className="flex items-center gap-1.5">
             <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            En línea · {config.nombreBodega || 'FERCO FARMA'} · v2.6
+            En línea · {config.nombreBodega || 'FERCO FARMA'} · {APP_VERSION}
           </span>
           {isAdmin && (
             <span className="text-orange-300/90 font-semibold">
@@ -719,7 +720,12 @@ export default function App() {
       </aside>
 
       <header className="md:hidden bg-[#0b0d21]/95 backdrop-blur-md border-b border-purple-500/20 px-4 py-3 flex items-center justify-between sticky top-0 z-30">
-        <FercoLogo size="sm" showText />
+        <div className="flex items-center gap-2 min-w-0">
+          <FercoLogo size="sm" showText />
+          <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+            {APP_VERSION}
+          </span>
+        </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
@@ -792,13 +798,22 @@ export default function App() {
                 );
               })}
             </div>
-            <button
-              type="button"
-              onClick={handleLogout}
-              className="mt-4 w-full py-2.5 bg-rose-500/15 text-rose-300 border border-rose-500/30 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
-            >
-              <LogOut className="w-4 h-4" /> Cerrar Sesión
-            </button>
+            <div className="pt-3 mt-3 border-t border-purple-500/15 space-y-2">
+              <p className="text-[11px] text-slate-400 flex items-center justify-between">
+                <span className="flex items-center gap-1.5">
+                  <span className="w-2 h-2 rounded-full bg-emerald-400" />
+                  Versión instalada
+                </span>
+                <span className="font-bold text-emerald-300">{APP_VERSION}</span>
+              </p>
+              <button
+                type="button"
+                onClick={handleLogout}
+                className="w-full py-2.5 bg-rose-500/15 text-rose-300 border border-rose-500/30 rounded-xl text-sm font-bold flex items-center justify-center gap-2"
+              >
+                <LogOut className="w-4 h-4" /> Cerrar Sesión
+              </button>
+            </div>
           </div>
         </div>
       )}

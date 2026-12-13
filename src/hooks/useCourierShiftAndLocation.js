@@ -247,8 +247,12 @@ export function useCourierShiftAndLocation({
 
       const valorTurno =
         tipoTurno === 'MADRUGADA_00_06'
-          ? Number(config?.tarifaTurnoMadrugada ?? meta.defaultRate)
-          : Number(config?.tarifaTurnoNoche ?? meta.defaultRate);
+          ? typeof config?.tarifaTurnoMadrugada === 'number'
+            ? config.tarifaTurnoMadrugada
+            : meta.defaultRate
+          : typeof config?.tarifaTurnoNoche === 'number'
+            ? config.tarifaTurnoNoche
+            : meta.defaultRate;
 
       setShiftBusy(true);
       try {
@@ -267,7 +271,7 @@ export function useCourierShiftAndLocation({
         showToast(`Turno ${meta.shortLabel} iniciado. GPS en vivo activado.`);
       } catch (err) {
         console.error(err);
-        showToast(formatFirestoreError(err, 'No fue posible iniciar el turno'), 'error');
+        showToast(formatFirestoreError(err, 'No fue posible iniciar el turno', 'Iniciar turno'), 'error');
       } finally {
         setShiftBusy(false);
       }
@@ -288,7 +292,7 @@ export function useCourierShiftAndLocation({
       showToast('Turno finalizado correctamente');
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'No fue posible finalizar el turno'), 'error');
+      showToast(formatFirestoreError(err, 'No fue posible finalizar el turno', 'Finalizar turno'), 'error');
     } finally {
       setShiftBusy(false);
     }
