@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  APP_VERSION,
+  DEFAULT_DISPATCH_CENTER,
+  DEFAULT_INACTIVITY_MINUTES,
   addDaysToDateKey,
+  buildClientWhatsAppChatUrl,
   buildCsvContent,
   buildMapsDirectionsUrl,
   buildWhatsAppReceiptText,
   buildWhatsAppUrl,
   calcularRepartoFinanciero,
   calculateCourierSettlement,
+  calculateDistanceMeters,
   calculatePosTotals,
   compareByDateDesc,
   compareOrdersForDeliveryRoute,
@@ -15,6 +20,8 @@ import {
   escapeHtml,
   formatCOP,
   formatDateTime,
+  formatDateTimeWithSeconds,
+  formatDistanceMeters,
   formatFirestoreError,
   getCourierDeliveryInstruction,
   getDefaultShiftType,
@@ -24,10 +31,12 @@ import {
   getScheduleWeekStart,
   isWithinPeriod,
   nextConsecutivo,
+  normalizeWhatsAppPhone,
   parseScheduleImportRows,
   sanitizeLocationUrl,
   validateBulkImportRows
 } from './utils';
+import { buildActivityLogPayload, getDispatchCenter } from './utils/activityLog';
 import { isValidProofDataUrl } from './utils/imageProof';
 
 describe('calcularRepartoFinanciero', () => {
@@ -454,7 +463,7 @@ describe('buildCsvContent, compareByDateDesc, nextConsecutivo y formatFirestoreE
     ).toContain('Confirmar entrega');
     expect(
       formatFirestoreError({ code: 'permission-denied' }, 'Fallo', 'Confirmar entrega')
-    ).toContain('v2.7');
+    ).toContain(APP_VERSION);
     expect(formatFirestoreError({ message: 'Error personalizado' })).toBe('Error personalizado');
     expect(formatFirestoreError(null, 'Fallo genérico')).toBe('Fallo genérico');
   });
@@ -821,5 +830,95 @@ describe('rutas de entrega, recaudo esperado y soportes de pago', () => {
     expect(isValidProofDataUrl('data:image/svg+xml;base64,' + 'D'.repeat(40))).toBe(false);
     expect(isValidProofDataUrl('javascript:alert(1)')).toBe(false);
     expect(isValidProofDataUrl('data:image/jpeg;base64,' + 'A'.repeat(460000))).toBe(false);
+  });
+});
+
+describe('v2.8 utilities: WhatsApp, GPS Geocerca, Timestamps y Productos Manuales', () => {
+  it('mantiene APP_VERSION v2.8 y constantes por defecto de Centro de Despachos e inactividad', () => {
+    expect(APP_VERSION).toBe('v2.8');
+    expect(DEFAULT_DISPATCH_CENTER.direccion).toBe('Cl. 3 Oe. #27-45');
+    expect(DEFAULT_DISPATCH_CENTER.lat).toBeCloseTo(3.4366288, 5);
+    expect(DEFAULT_DISPATCH_CENTER.lng).toBeCloseTo(-76.5452908, 5);
+    expect(DEFAULT_INACTIVITY_MINUTES).toBe(15);
+  });
+
+  it('normaliza números colombianos e internacionales y construye URL directa wa.me', () => {
+    expect(normalizeWhatsAppPhone('3001234567')).toBe('573001234567');
+    expect(normalizeWhatsAppPhone('310 555-1234')).toBe('573105551234');
+    expect(normalizeWhatsAppPhone('+57 300 123 4567')).toBe('573001234567');
+    expect(normalizeWhatsAppPhone('+1 305 555 0199')).toBe('13055550199');
+    expect(normalizeWhatsAppPhone('123')).toBe('');
+    expect(normalizeWhatsAppPhone('')).toBe('');
+
+    expect(buildClientWhatsAppChatUrl('3001234567')).toBe('https://wa.me/573001234567');
+    expect(buildClientWhatsAppChatUrl('300 123 4567', 'Hola cliente')).toBe(
+      'https://wa.me/573001234567?text=Hola%20cliente'
+    );
+    expect(buildClientWhatsAppChatUrl('123', 'Hola')).toBeNull();
+  });
+
+  it('calcula distancias Haversine en metros y formatea metros/kilómetros', () => {
+    expect(calculateDistanceMeters(3.4366288, -76.5452908, 3.4366288, -76.5452908)).toBe(0);
+    const north111 = calculateDistanceMeters(3.4366288, -76.5452908, 3.4376288, -76.5452908);
+    expect(north111).toBeGreaterThanOrEqual(105);
+    expect(north111).toBeLessThanOrEqual(115);
+    expect(calculateDistanceMeters('bad', -76, 3, -76)).toBeNull();
+
+    expect(formatDistanceMeters(0)).toBe('0 m');
+    expect(formatDistanceMeters(145)).toBe('145 m');
+    expect(formatDistanceMeters(1500)).toBe('1.50 km');
+    expect(formatDistanceMeters(null)).toBe('-');
+  });
+
+  it('formatea fecha y hora exacta con segundos', () => {
+    const formatted = formatDateTimeWithSeconds('2026-12-12T19:05:09.000Z');
+    expect(formatted).toContain('09');
+    expect(formatted.split(':').length).toBeGreaterThanOrEqual(3);
+    expect(formatDateTimeWithSeconds('')).toBe('-');
+    expect(formatDateTimeWithSeconds('invalid')).toBe('-');
+  });
+
+  it('calcula totales POS mezclando productos de inventario y productos manuales', () => {
+    const res = calculatePosTotals({
+      cart: [
+        { productId: 'p1', nombre: 'Prod Inventario', precioUnitario: 10000, costoUnitario: 6000, cantidad: 2 },
+        { productId: 'manual_123', nombre: 'Insumo Manual', precioUnitario: 5000, costoUnitario: 2000, cantidad: 3, esManual: true }
+      ],
+      medioPago: 'Efectivo'
+    });
+    expect(res.subtotal).toBe(35000);
+    expect(res.costoTotalMercancia).toBe(18000);
+    expect(res.totalFinal).toBe(35000);
+    expect(res.montoPagadoHoy).toBe(35000);
+  });
+
+  it('construye payload de activityLogs detectando geocerca del Centro de Despachos Cl. 3 Oe. #27-45', () => {
+    const center = getDispatchCenter({});
+    expect(center.direccion).toBe('Cl. 3 Oe. #27-45');
+
+    const inside = buildActivityLogPayload({
+      operator: { id: 'domi1', nombre: 'Domi 1', rol: 'Domiciliario' },
+      accion: 'SALIR_A_RUTA',
+      categoria: 'GPS_DOMICILIARIO',
+      descripcion: 'Salió a ruta DES-1',
+      coords: { lat: 3.4366288, lng: -76.5452908, accuracy: 12 },
+      gpsEstado: 'OK',
+      config: {}
+    });
+    expect(inside.distanciaCentroMetros).toBe(0);
+    expect(inside.enCentroDespacho).toBe(true);
+    expect(inside.detalleUbicacion).toContain('Cl. 3 Oe. #27-45');
+
+    const outside = buildActivityLogPayload({
+      operator: { id: 'domi1', nombre: 'Domi 1', rol: 'Domiciliario' },
+      accion: 'INICIO_TURNO',
+      categoria: 'GPS_DOMICILIARIO',
+      descripcion: 'Inició turno',
+      coords: { lat: 3.45, lng: -76.54, accuracy: 20 },
+      gpsEstado: 'OK',
+      config: {}
+    });
+    expect(outside.enCentroDespacho).toBe(false);
+    expect(outside.distanciaCentroMetros).toBeGreaterThan(1000);
   });
 });

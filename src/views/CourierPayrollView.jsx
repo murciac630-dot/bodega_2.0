@@ -13,6 +13,7 @@ import {
   getBogotaDateKey,
   nextConsecutivo
 } from '../utils';
+import { logSystemActivity } from '../utils/activityLog';
 
 export default function CourierPayrollView({
   staff,
@@ -110,7 +111,7 @@ export default function CourierPayrollView({
     setBusy(true);
     try {
       const nowIso = new Date().toISOString();
-      await addDoc(getColRef('shifts'), {
+      const shiftRef = await addDoc(getColRef('shifts'), {
         domiciliarioId: manualModalCourier.id,
         domiciliarioNombre: manualModalCourier.nombre,
         tipoTurno: manualShiftType,
@@ -122,6 +123,15 @@ export default function CourierPayrollView({
         liquidacionId: null,
         manual: true,
         registradoPor: activeOperator.nombre
+      });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'TURNO_MANUAL',
+        categoria: 'NOMINA',
+        descripcion: `Turno manual registrado para ${manualModalCourier.nombre} (${manualShiftType} · ${formatCOP(rate)})`,
+        referenciaId: shiftRef.id,
+        config,
+        fecha: nowIso
       });
       setManualModalCourier(null);
       showToast(`Turno registrado para ${manualModalCourier.nombre}`);
@@ -136,9 +146,19 @@ export default function CourierPayrollView({
   const handleEndCourierShift = async (shift) => {
     setBusy(true);
     try {
+      const nowIso = new Date().toISOString();
       await updateDoc(getDocRef('shifts', shift.id), {
         estado: 'FINALIZADO',
-        finAt: new Date().toISOString()
+        finAt: nowIso
+      });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'FIN_TURNO_ADMIN',
+        categoria: 'NOMINA',
+        descripcion: `Turno de ${shift.domiciliarioNombre} finalizado manualmente por administrador`,
+        referenciaId: shift.id,
+        config,
+        fecha: nowIso
       });
       showToast(`Turno de ${shift.domiciliarioNombre} finalizado`);
     } catch (err) {
@@ -151,9 +171,18 @@ export default function CourierPayrollView({
 
   const handleDeleteShift = async () => {
     if (!confirmDeleteShift) return;
+    const targetShift = confirmDeleteShift;
     setBusy(true);
     try {
-      await deleteDoc(getDocRef('shifts', confirmDeleteShift.id));
+      await deleteDoc(getDocRef('shifts', targetShift.id));
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'TURNO_ELIMINADO',
+        categoria: 'NOMINA',
+        descripcion: `Turno eliminado de ${targetShift.domiciliarioNombre || 'Domiciliario'} (${targetShift.fechaClave || ''})`,
+        referenciaId: targetShift.id,
+        config
+      });
       setConfirmDeleteShift(null);
       showToast('Turno eliminado', 'warning');
     } catch (err) {
@@ -166,12 +195,24 @@ export default function CourierPayrollView({
 
   const handleExcludeOrder = async () => {
     if (!confirmExcludeOrder) return;
+    const targetOrder = confirmExcludeOrder;
     setBusy(true);
     try {
-      await updateDoc(getDocRef('orders', confirmExcludeOrder.id), {
+      const nowIso = new Date().toISOString();
+      await updateDoc(getDocRef('orders', targetOrder.id), {
         domicilioExcluido: true,
         domicilioExcluidoPor: activeOperator.nombre,
-        domicilioExcluidoAt: new Date().toISOString()
+        domicilioExcluidoAt: nowIso
+      });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'DOMICILIO_EXCLUIDO',
+        categoria: 'NOMINA',
+        descripcion: `Domicilio ${targetOrder.consecutivo || targetOrder.id} borrado de liquidación (${targetOrder.domiciliario || ''})`,
+        referenciaId: targetOrder.id,
+        referenciaCodigo: targetOrder.consecutivo || null,
+        config,
+        fecha: nowIso
       });
       setConfirmExcludeOrder(null);
       showToast('Domicilio borrado de la liquidación del domiciliario', 'warning');
@@ -190,6 +231,15 @@ export default function CourierPayrollView({
         domicilioExcluido: false,
         domicilioExcluidoPor: null,
         domicilioExcluidoAt: null
+      });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'DOMICILIO_RESTAURADO',
+        categoria: 'NOMINA',
+        descripcion: `Domicilio ${order.consecutivo || order.id} restaurado en liquidación`,
+        referenciaId: order.id,
+        referenciaCodigo: order.consecutivo || null,
+        config
       });
       showToast('Domicilio restaurado en la liquidación');
     } catch (err) {
@@ -296,6 +346,16 @@ export default function CourierPayrollView({
       }
 
       await batch.commit();
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'LIQUIDACION_DOMICILIARIO',
+        categoria: 'NOMINA',
+        descripcion: `Liquidación ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(totalPagar)} (${unsettledShifts.length} turnos, ${payableOrders.length} domicilios)`,
+        referenciaId: settlementRef.id,
+        referenciaCodigo: consecutivo,
+        config,
+        fecha: nowIso
+      });
       setSettleCourierId(null);
       showToast(`Liquidación ${consecutivo} aplicada para ${courier.nombre}`);
     } catch (err) {

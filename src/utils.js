@@ -1,5 +1,12 @@
 const BUSINESS_TIME_ZONE = 'America/Bogota';
-export const APP_VERSION = 'v2.7';
+export const APP_VERSION = 'v2.8';
+export const DEFAULT_INACTIVITY_MINUTES = 15;
+export const DEFAULT_DISPATCH_CENTER = {
+  direccion: 'Cl. 3 Oe. #27-45',
+  lat: 3.4366288,
+  lng: -76.5452908,
+  radioMetros: 150
+};
 
 const COP_FORMATTER = new Intl.NumberFormat('es-CO', {
   style: 'currency',
@@ -20,6 +27,15 @@ const BOGOTA_DATETIME_FORMATTER = new Intl.DateTimeFormat('es-CO', {
   month: 'short',
   hour: '2-digit',
   minute: '2-digit'
+});
+
+const BOGOTA_DATETIME_SECONDS_FORMATTER = new Intl.DateTimeFormat('es-CO', {
+  timeZone: BUSINESS_TIME_ZONE,
+  day: '2-digit',
+  month: 'short',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit'
 });
 
 const BOGOTA_HOUR_FORMATTER = new Intl.DateTimeFormat('en-GB', {
@@ -74,6 +90,34 @@ export const formatDateTime = (isoString) => {
   const date = new Date(isoString);
   if (Number.isNaN(date.getTime())) return '-';
   return BOGOTA_DATETIME_FORMATTER.format(date);
+};
+
+export const formatDateTimeWithSeconds = (isoString) => {
+  if (!isoString) return '-';
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return '-';
+  return BOGOTA_DATETIME_SECONDS_FORMATTER.format(date);
+};
+
+export const calculateDistanceMeters = (lat1, lng1, lat2, lng2) => {
+  if (![lat1, lng1, lat2, lng2].every((n) => typeof n === 'number' && Number.isFinite(n))) {
+    return null;
+  }
+  const toRad = (deg) => (deg * Math.PI) / 180;
+  const earthRadiusMeters = 6371000;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return Math.round(earthRadiusMeters * c);
+};
+
+export const formatDistanceMeters = (meters) => {
+  if (typeof meters !== 'number' || !Number.isFinite(meters) || meters < 0) return '-';
+  if (meters < 1000) return `${Math.round(meters)} m`;
+  return `${(meters / 1000).toFixed(2)} km`;
 };
 
 export const isWithinPeriod = (isoString, period, now = new Date()) => {
@@ -688,14 +732,31 @@ export const buildWhatsAppReceiptText = (order, config = {}) => {
   return lines.join('\n');
 };
 
-export const buildWhatsAppUrl = (phone, text) => {
-  const rawDigits = String(phone ?? '').replace(/\D/g, '');
-  let normalized = rawDigits;
-  if (rawDigits.length === 10 && rawDigits.startsWith('3')) {
-    normalized = `57${rawDigits}`;
+export const normalizeWhatsAppPhone = (phone) => {
+  let digits = String(phone ?? '').replace(/\D/g, '');
+  if (digits.startsWith('00') && digits.length > 9) {
+    digits = digits.slice(2);
   }
+  if (digits.length === 10 && (digits.startsWith('3') || digits.startsWith('60'))) {
+    digits = `57${digits}`;
+  }
+  if (digits.length < 7 || digits.length > 15) return '';
+  return digits;
+};
+
+export const buildClientWhatsAppChatUrl = (phone, text = '') => {
+  const normalized = normalizeWhatsAppPhone(phone);
+  if (!normalized) return null;
+  const trimmedText = String(text ?? '').trim();
+  return trimmedText
+    ? `https://wa.me/${normalized}?text=${encodeURIComponent(trimmedText)}`
+    : `https://wa.me/${normalized}`;
+};
+
+export const buildWhatsAppUrl = (phone, text) => {
+  const normalized = normalizeWhatsAppPhone(phone);
   const encoded = encodeURIComponent(text || '');
-  return normalized.length >= 7
+  return normalized
     ? `https://wa.me/${normalized}?text=${encoded}`
     : `https://wa.me/?text=${encoded}`;
 };

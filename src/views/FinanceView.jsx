@@ -10,6 +10,7 @@ import {
   isWithinPeriod,
   nextConsecutivo
 } from '../utils';
+import { logSystemActivity } from '../utils/activityLog';
 
 export default function FinanceView({
   kpis,
@@ -42,10 +43,12 @@ export default function FinanceView({
     }
     setSaving(true);
     try {
-      await addDoc(getColRef('movements'), {
+      const nowIso = new Date().toISOString();
+      const cleanConcepto = concepto.trim();
+      const movRef = await addDoc(getColRef('movements'), {
         consecutivo: nextConsecutivo('MOV'),
         tipo: 'GASTO_OPERATIVO',
-        descripcion: `[${categoria}] ${concepto.trim()}`,
+        descripcion: `[${categoria}] ${cleanConcepto}`,
         monto: val,
         costoReposicion: 0,
         montoOperativo: -val,
@@ -53,7 +56,16 @@ export default function FinanceView({
         medioPago,
         usuario: activeOperator.nombre,
         rol: activeOperator.rol,
-        fecha: new Date().toISOString()
+        fecha: nowIso
+      });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'GASTO_REGISTRADO',
+        categoria: 'FINANZAS',
+        descripcion: `Gasto operativo registrado [${categoria}]: ${cleanConcepto} (${formatCOP(val)} · ${medioPago})`,
+        referenciaId: movRef.id,
+        config,
+        fecha: nowIso
       });
       setConcepto('');
       setMonto('');

@@ -1,16 +1,18 @@
 import React, { useState } from 'react';
-import { Check, Copy, Plus } from 'lucide-react';
-import { runTransaction, updateDoc } from 'firebase/firestore';
-import { Modal } from '../components/ui';
-import { db, getDocRef } from '../firebase';
-import { formatFirestoreError } from '../utils';
+import { Check, Copy, Plus, Trash2 } from 'lucide-react';
+import { doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
+import { ConfirmModal, Modal } from '../components/ui';
+import { db, getColRef, getDocRef } from '../firebase';
+import { formatFirestoreError, nextConsecutivo } from '../utils';
+import { buildActivityLogPayload, logSystemActivity } from '../utils/activityLog';
 
-export default function UsersManagementView({ staff, activeOperator, showToast }) {
+export default function UsersManagementView({ staff, activeOperator, config, showToast }) {
   const [modalOpen, setModalOpen] = useState(false);
   const [form, setForm] = useState({ uid: '', nombre: '', rol: 'Domiciliario', activo: true });
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
+  const [confirmDeleteUser, setConfirmDeleteUser] = useState(null);
 
   const openNew = () => {
     setForm({ uid: '', nombre: '', rol: 'Domiciliario', activo: true });
@@ -71,6 +73,14 @@ export default function UsersManagementView({ staff, activeOperator, showToast }
 
       if (form.id) {
         await updateDoc(getDocRef('staff', form.id), payload);
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'USUARIO_EDITADO',
+          categoria: 'USUARIOS',
+          descripcion: `Usuario editado: ${cleanName} (${form.rol})`,
+          referenciaId: cleanUid,
+          config
+        });
         showToast('Usuario actualizado');
       } else {
         const staffRef = getDocRef('staff', cleanUid);
@@ -80,6 +90,14 @@ export default function UsersManagementView({ staff, activeOperator, showToast }
             throw new Error('Ese UID ya está registrado en el personal');
           }
           tx.set(staffRef, payload);
+        });
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'USUARIO_CREADO',
+          categoria: 'USUARIOS',
+          descripcion: `Usuario vinculado: ${cleanName} (${form.rol})`,
+          referenciaId: cleanUid,
+          config
         });
         showToast('Perfil de usuario vinculado a Firebase Authentication');
       }
@@ -98,15 +116,80 @@ export default function UsersManagementView({ staff, activeOperator, showToast }
     }
     setTogglingId(member.id);
     try {
-      await updateDoc(getDocRef('staff', member.id), { activo: member.activo === false });
+      const nextActive = member.activo === false;
+      await updateDoc(getDocRef('staff', member.id), { activo: nextActive });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'USUARIO_ESTADO',
+        categoria: 'USUARIOS',
+        descripcion: `${member.nombre} ${nextActive ? 'reactivado' : 'desactivado'}`,
+        referenciaId: member.id,
+        config
+      });
       showToast(
-        member.activo === false ? `${member.nombre} reactivado` : `${member.nombre} desactivado`
+        nextActive ? `${member.nombre} reactivado` : `${member.nombre} desactivado`
       );
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error cambiando estado del usuario'), 'error');
     } finally {
       setTogglingId(null);
+    }
+  };
+
+  const handleDeleteDeactivatedUser = async () => {
+    const member = confirmDeleteUser;
+    if (!member) return;
+    if (member.id === activeOperator.id) {
+      return showToast('No puedes eliminar tu propio usuario activo', 'warning');
+    }
+    if (member.activo !== false) {
+      return showToast('Desactiva primero al usuario antes de eliminarlo definitivamente', 'warning');
+    }
+
+    setSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const batch = writeBatch(db);
+      batch.delete(getDocRef('staff', member.id));
+      batch.delete(getDocRef('courierLocations', member.id));
+      batch.set(doc(getColRef('movements')), {
+        consecutivo: nextConsecutivo('DEL'),
+        tipo: 'ELIMINACION_USUARIO',
+        descripcion: `Eliminación de usuario desactivado ${member.nombre} (${member.rol}) [UID: ${member.id}]`,
+        monto: 0,
+        costoReposicion: 0,
+        montoOperativo: 0,
+        montoUtilidad: 0,
+        medioPago: 'Sistema',
+        usuario: activeOperator.nombre,
+        rol: 'Administrador',
+        fecha: nowIso,
+        referenciaId: member.id
+      });
+      batch.set(
+        doc(getColRef('activityLogs')),
+        buildActivityLogPayload({
+          operator: activeOperator,
+          accion: 'USUARIO_ELIMINADO',
+          categoria: 'USUARIOS',
+          descripcion: `Usuario desactivado eliminado: ${member.nombre} (${member.rol})`,
+          referenciaId: member.id,
+          config,
+          fecha: nowIso
+        })
+      );
+      await batch.commit();
+      setConfirmDeleteUser(null);
+      showToast(
+        `Usuario ${member.nombre} eliminado del ERP (si deseas borrar su correo, hazlo en Firebase Console → Authentication)`,
+        'warning'
+      );
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible eliminar el usuario desactivado', 'Eliminar usuario'), 'error');
+    } finally {
+      setSaving(false);
     }
   };
 
@@ -180,9 +263,20 @@ export default function UsersManagementView({ staff, activeOperator, showToast }
                   >
                     Editar
                   </button>
+                  {!isActive && s.id !== activeOperator.id && (
+                    <button
+                      type="button"
+                      disabled={isToggling || saving}
+                      onClick={() => setConfirmDeleteUser(s)}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-600/20 text-rose-200 border border-rose-500/40 hover:bg-rose-600/35 text-xs font-semibold inline-flex items-center gap-1 disabled:opacity-50"
+                      title="Eliminar usuario desactivado del sistema"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" /> Eliminar
+                    </button>
+                  )}
                   <button
                     type="button"
-                    disabled={isToggling}
+                    disabled={isToggling || saving}
                     onClick={() => toggleActive(s)}
                     className={`px-2.5 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 ${
                       isActive
@@ -253,6 +347,16 @@ export default function UsersManagementView({ staff, activeOperator, showToast }
           </button>
         </form>
       </Modal>
+
+      <ConfirmModal
+        isOpen={!!confirmDeleteUser}
+        onClose={() => !saving && setConfirmDeleteUser(null)}
+        onConfirm={handleDeleteDeactivatedUser}
+        title="Eliminar Usuario Desactivado"
+        message={`¿Eliminar definitivamente del ERP al usuario desactivado "${confirmDeleteUser?.nombre || ''}" (${confirmDeleteUser?.rol || ''})? Los pedidos y movimientos históricos conservarán su referencia y auditoría. Si deseas impedir también futuros inicios de sesión, elimina su correo en Firebase Console → Authentication.`}
+        confirmLabel="Sí, Eliminar Usuario"
+        busy={saving}
+      />
     </div>
   );
 }

@@ -9,6 +9,7 @@ import {
   formatFirestoreError,
   nextConsecutivo
 } from '../utils';
+import { logSystemActivity } from '../utils/activityLog';
 
 export default function CreditsAndCrossingsView({
   clients,
@@ -137,6 +138,15 @@ export default function CreditsAndCrossingsView({
           });
         }
       });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'ABONO_REGISTRADO',
+        categoria: 'CARTERA',
+        descripcion: `Abono a ${isClient ? 'cliente (CxC)' : 'proveedor (CxP)'} ${entity.nombre}: ${formatCOP(val)} (${abonoMedio})`,
+        referenciaId: entity.id,
+        config,
+        fecha: nowIso
+      });
       setAbonoModal(null);
       setAbonoMonto('');
       showToast('Abono registrado correctamente');
@@ -204,6 +214,14 @@ export default function CreditsAndCrossingsView({
           cantidad: qty
         });
       });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'COMPRA_PROVEEDOR',
+        categoria: 'CARTERA',
+        descripcion: `Compra a ${sup.nombre}: ${qty}x ${prod.nombre} (${buyTipo})`,
+        referenciaId: productRef.id,
+        config
+      });
       setBuyQty(1);
       showToast('Entrada de mercancía registrada');
     } catch (err) {
@@ -263,6 +281,14 @@ export default function CreditsAndCrossingsView({
           clienteId: clientRef.id,
           proveedorId: supplierRef.id
         });
+      });
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'CRUCE_CUENTAS',
+        categoria: 'CARTERA',
+        descripcion: `Cruce de cuentas ${sup.nombre} (CxP) <-> ${cli.nombre} (CxC) por ${formatCOP(val)}`,
+        referenciaId: clientRef.id,
+        config
       });
       setCrossMonto('');
       setCrossNota('');

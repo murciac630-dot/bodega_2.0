@@ -96,18 +96,41 @@ const showBrowserNotification = async (title, options) => {
   if (typeof window === 'undefined' || !('Notification' in window)) return;
   if (Notification.permission !== 'granted') return;
 
+  const finalOptions = {
+    icon: './favicon.svg',
+    badge: './favicon.svg',
+    timestamp: Date.now(),
+    ...options
+  };
+
   try {
     if ('serviceWorker' in navigator) {
-      const reg = await navigator.serviceWorker.ready;
+      const reg = await Promise.race([
+        navigator.serviceWorker.ready,
+        new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+      ]);
       if (reg && typeof reg.showNotification === 'function') {
-        await reg.showNotification(title, options);
+        await reg.showNotification(title, finalOptions);
         return;
       }
     }
-    new Notification(title, options);
+    new Notification(title, finalOptions);
   } catch {
-    // Ignore notification display errors
+    try {
+      new Notification(title, finalOptions);
+    } catch {
+      // Ignore notification display errors
+    }
   }
+};
+
+export const sendTestPushNotification = async (role = 'Usuario') => {
+  playOrderAlertSound();
+  await showBrowserNotification('Notificaciones FERCO FARMA activas', {
+    body: `Las alertas push en tiempo real están habilitadas para tu perfil (${role}).`,
+    tag: 'ferco-push-test',
+    renotify: true
+  });
 };
 
 export const notifyNewOrderAssigned = async (order) => {
@@ -127,9 +150,8 @@ export const notifyNewOrderAssigned = async (order) => {
   const body = `${stopPrefix}${order.clienteNombre || 'Cliente'} · ${order.clienteDireccion || 'Sin dirección'}`;
   await showBrowserNotification(title, {
     body,
-    icon: './favicon.svg',
-    badge: './favicon.svg',
     tag: `order-${order.id || order.consecutivo || 'new'}`,
+    vibrate: [220, 100, 220],
     renotify: true
   });
 };
@@ -152,6 +174,9 @@ export const notifyCourierOrderEvent = async (order, kind) => {
   if (kind === 'ANULADO') {
     title = `Pedido anulado: ${order.consecutivo || ''}`.trim();
     body = `${order.clienteNombre || 'Cliente'} fue anulado desde bodega.`;
+  } else if (kind === 'EDITADO') {
+    title = `Pedido editado en bodega: ${order.consecutivo || ''}`.trim();
+    body = `${order.clienteNombre || 'Cliente'} fue actualizado antes de entregar. Revisa el detalle.`;
   } else if (kind === 'PRIORIDAD_1') {
     title = 'Ruta actualizada · Parada #1';
     body = `Entregar primero: ${order.clienteNombre || 'Cliente'} (${order.consecutivo || ''}).`;
@@ -168,9 +193,8 @@ export const notifyCourierOrderEvent = async (order, kind) => {
 
   await showBrowserNotification(title, {
     body,
-    icon: './favicon.svg',
-    badge: './favicon.svg',
-    tag: `courier-event-${order.id || order.consecutivo || 'upd'}`,
+    tag: `courier-event-${kind}-${order.id || order.consecutivo || 'upd'}`,
+    vibrate: [180, 90, 180],
     renotify: true
   });
 };
@@ -195,7 +219,19 @@ export const notifyStaffOrderUpdate = async (order, kind = 'ESTADO') => {
   let title = `Pedido ${order.consecutivo || ''}: ${order.estado || ''}`.trim();
   let body = `${order.domiciliario || 'Entrega'} actualizó a ${order.estado || ''} (${order.clienteNombre || 'Cliente'})`;
 
-  if (kind === 'NOVEDAD') {
+  if (kind === 'NUEVO_DESPACHO') {
+    title = `📦 Nuevo despacho: ${order.consecutivo || ''}`.trim();
+    body = `${order.despachador || 'Bodega'} registró pedido para ${order.clienteNombre || 'Cliente'} (${formatCOP(order.total ?? 0)}) · ${order.domiciliario || 'Retiro'}`;
+  } else if (kind === 'EDITADO') {
+    title = `✏️ Entrega editada: ${order.consecutivo || ''}`.trim();
+    body = `${order.ultimaEdicionPor || order.ultimoCambioPor || 'Bodega'} modificó el pedido de ${order.clienteNombre || 'Cliente'} (${formatCOP(order.total ?? 0)})`;
+  } else if (kind === 'ANULADO') {
+    title = `⛔ Despacho anulado: ${order.consecutivo || ''}`.trim();
+    body = `${order.anuladoPor || 'Administrador'} anuló ${order.consecutivo || ''} (${order.clienteNombre || 'Cliente'})`;
+  } else if (kind === 'SOPORTE_BODEGA') {
+    title = `🧾 Soporte de pago cargado: ${order.consecutivo || ''}`.trim();
+    body = `${order.soportePagoSubidoPor || 'Bodega'} adjuntó comprobante para ${order.clienteNombre || 'Cliente'}`;
+  } else if (kind === 'NOVEDAD') {
     title = `⚠️ Novedad en entrega: ${order.consecutivo || ''}`.trim();
     body = `${order.domiciliario || 'Domiciliario'}: recibió ${order.novedadResumen || 'valor/medio distinto'} · ${order.clienteNombre || 'Cliente'}`;
   } else if (kind === 'SALDO_A_FAVOR') {
@@ -208,9 +244,33 @@ export const notifyStaffOrderUpdate = async (order, kind = 'ESTADO') => {
 
   await showBrowserNotification(title, {
     body,
-    icon: './favicon.svg',
-    badge: './favicon.svg',
     tag: `staff-${kind}-${order.id || order.consecutivo || 'upd'}`,
+    vibrate: isNovelty ? [300, 120, 300, 120, 300] : [180, 80, 180],
+    renotify: true
+  });
+};
+
+export const notifyCourierShiftEvent = async (shift, kind = 'INICIO_TURNO') => {
+  if (!shift) return;
+  playOrderAlertSound();
+  const started = kind === 'INICIO_TURNO';
+  const title = started
+    ? `🟢 Domiciliario inició turno: ${shift.domiciliarioNombre || 'Domiciliario'}`
+    : `🔴 Domiciliario finalizó turno: ${shift.domiciliarioNombre || 'Domiciliario'}`;
+  const body = `Franja: ${shift.tipoTurno === 'MADRUGADA_00_06' ? '00:00 - 06:00' : '18:00 - 23:59'}`;
+  await showBrowserNotification(title, {
+    body,
+    tag: `shift-${kind}-${shift.id || 'upd'}`,
+    renotify: true
+  });
+};
+
+export const notifyScheduleUpdated = async (schedule) => {
+  if (!schedule) return;
+  playOrderAlertSound();
+  await showBrowserNotification('📅 Horario semanal actualizado', {
+    body: `Se publicó o actualizó tu malla de turnos de la semana ${schedule.weekStart || ''}.`,
+    tag: `schedule-${schedule.weekStart || 'upd'}`,
     renotify: true
   });
 };

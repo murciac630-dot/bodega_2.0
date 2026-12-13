@@ -8,6 +8,7 @@ export default function LoginScreen({
   user,
   ownProfile,
   profileError,
+  sessionNotice,
   onLogin,
   onResetPassword,
   onLogout,
@@ -159,6 +160,12 @@ export default function LoginScreen({
           </div>
         ) : (
           <form onSubmit={submit} className="mt-7 space-y-4">
+            {sessionNotice && (
+              <div className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2">
+                <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                <span>{sessionNotice}</span>
+              </div>
+            )}
             <div>
               <label htmlFor="login-email" className="block text-xs text-slate-400 mb-1.5">
                 Correo electrónico
@@ -218,7 +225,7 @@ export default function LoginScreen({
               </button>
             </div>
             <p className="text-[11px] text-slate-500 text-center">
-              Autenticación y control de acceso en tiempo real mediante Firebase Authentication y Firestore.
+              Sesión protegida en memoria: se cierra automáticamente al refrescar, cerrar el navegador o por inactividad.
             </p>
           </form>
         )}

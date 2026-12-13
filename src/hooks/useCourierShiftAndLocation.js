@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { addDoc, setDoc, updateDoc } from 'firebase/firestore';
-import { getColRef, getDocRef } from '../firebase';
+import { doc, setDoc, writeBatch } from 'firebase/firestore';
+import { db, getColRef, getDocRef } from '../firebase';
 import { SHIFT_TYPES, formatFirestoreError, getBogotaDateKey } from '../utils';
+import { buildActivityLogPayload, captureCurrentPosition } from '../utils/activityLog';
 
 const MIN_WRITE_INTERVAL_MS = 1000;
 const POLL_HEARTBEAT_MS = 2000;
+const CACHED_GPS_MAX_AGE_MS = 90000;
 
 export function useCourierShiftAndLocation({
   user,
@@ -27,6 +29,14 @@ export function useCourierShiftAndLocation({
   const pendingCoordsRef = useRef(null);
   const lastFixMsRef = useRef(0);
   const lastWriteRef = useRef({ at: 0, lat: null, lng: null });
+  const lastKnownCoordsRef = useRef(null);
+
+  const getCachedCoords = useCallback(() => {
+    const cached = lastKnownCoordsRef.current;
+    if (!cached) return null;
+    if (Date.now() - cached.at > CACHED_GPS_MAX_AGE_MS) return null;
+    return cached;
+  }, []);
 
   const activeShift = useMemo(() => {
     if (!isDomiciliario || !activeOperator) return null;
@@ -132,6 +142,12 @@ export function useCourierShiftAndLocation({
       const now = Date.now();
       lastFixMsRef.current = now;
       const roundedAccuracy = Math.round(coords.accuracy || 0);
+      lastKnownCoordsRef.current = {
+        lat: coords.latitude,
+        lng: coords.longitude,
+        accuracy: roundedAccuracy,
+        at: now
+      };
       setLastFixAt(new Date(now).toISOString());
       setAccuracy(roundedAccuracy);
 
@@ -256,8 +272,19 @@ export function useCourierShiftAndLocation({
 
       setShiftBusy(true);
       try {
+        const { coords, gpsEstado } = await captureCurrentPosition({
+          fallbackCoords: getCachedCoords(),
+          timeoutMs: 4500
+        });
+        if (coords) {
+          lastKnownCoordsRef.current = { ...coords, at: Date.now() };
+        }
         const nowIso = new Date().toISOString();
-        await addDoc(getColRef('shifts'), {
+        const shiftRef = doc(getColRef('shifts'));
+        const logRef = doc(getColRef('activityLogs'));
+        const batch = writeBatch(db);
+
+        batch.set(shiftRef, {
           domiciliarioId: user.uid,
           domiciliarioNombre: activeOperator.nombre,
           tipoTurno,
@@ -268,7 +295,29 @@ export function useCourierShiftAndLocation({
           liquidacionId: null,
           fechaClave: getBogotaDateKey()
         });
-        showToast(`Turno ${meta.shortLabel} iniciado. GPS en vivo activado.`);
+
+        batch.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'INICIO_TURNO',
+            categoria: 'GPS_DOMICILIARIO',
+            descripcion: `Inicio de turno ${meta.shortLabel} registrado por ${activeOperator.nombre}`,
+            referenciaId: shiftRef.id,
+            referenciaCodigo: meta.shortLabel,
+            coords,
+            gpsEstado,
+            config,
+            fecha: nowIso
+          })
+        );
+
+        await batch.commit();
+        showToast(
+          coords
+            ? `Turno ${meta.shortLabel} iniciado. Ubicación y GPS en vivo activados.`
+            : `Turno ${meta.shortLabel} iniciado (sin señal GPS inicial).`
+        );
       } catch (err) {
         console.error(err);
         showToast(formatFirestoreError(err, 'No fue posible iniciar el turno', 'Iniciar turno'), 'error');
@@ -276,17 +325,42 @@ export function useCourierShiftAndLocation({
         setShiftBusy(false);
       }
     },
-    [isDomiciliario, activeOperator, user?.uid, activeShift, config, showToast]
+    [isDomiciliario, activeOperator, user?.uid, activeShift, config, getCachedCoords, showToast]
   );
 
   const endShift = useCallback(async () => {
     if (!activeShift) return;
     setShiftBusy(true);
     try {
-      await updateDoc(getDocRef('shifts', activeShift.id), {
-        estado: 'FINALIZADO',
-        finAt: new Date().toISOString()
+      const { coords, gpsEstado } = await captureCurrentPosition({
+        fallbackCoords: getCachedCoords(),
+        timeoutMs: 3500
       });
+      const nowIso = new Date().toISOString();
+      const shiftLabel = SHIFT_TYPES[activeShift.tipoTurno]?.shortLabel || activeShift.tipoTurno;
+      const batch = writeBatch(db);
+
+      batch.update(getDocRef('shifts', activeShift.id), {
+        estado: 'FINALIZADO',
+        finAt: nowIso
+      });
+      batch.set(
+        doc(getColRef('activityLogs')),
+        buildActivityLogPayload({
+          operator: activeOperator,
+          accion: 'FIN_TURNO',
+          categoria: 'GPS_DOMICILIARIO',
+          descripcion: `Fin de turno ${shiftLabel} registrado por ${activeOperator?.nombre || ''}`,
+          referenciaId: activeShift.id,
+          referenciaCodigo: shiftLabel,
+          coords,
+          gpsEstado,
+          config,
+          fecha: nowIso
+        })
+      );
+      await batch.commit();
+
       stopGpsWatch();
       await markLocationInactive();
       showToast('Turno finalizado correctamente');
@@ -296,7 +370,7 @@ export function useCourierShiftAndLocation({
     } finally {
       setShiftBusy(false);
     }
-  }, [activeShift, stopGpsWatch, markLocationInactive, showToast]);
+  }, [activeShift, activeOperator, config, getCachedCoords, stopGpsWatch, markLocationInactive, showToast]);
 
   return {
     activeShift,
@@ -304,6 +378,7 @@ export function useCourierShiftAndLocation({
     lastFixAt,
     accuracy,
     shiftBusy,
+    getCachedCoords,
     startShift,
     endShift,
     stopGpsAndMarkInactive: async () => {

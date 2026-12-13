@@ -14,6 +14,7 @@ import BulkImportModal from '../components/BulkImportModal';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import { formatCOP, formatFirestoreError, nextConsecutivo, sanitizeLocationUrl } from '../utils';
+import { logSystemActivity } from '../utils/activityLog';
 
 export default function MastersView({
   products,
@@ -22,6 +23,7 @@ export default function MastersView({
   orders,
   movements,
   isAdmin,
+  config,
   activeOperator,
   showToast
 }) {
@@ -194,6 +196,14 @@ export default function MastersView({
         fecha: new Date().toISOString()
       });
       await batch.commit();
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'MAESTRO_ELIMINADO',
+        categoria: tab === 'products' ? 'INVENTARIO' : 'MAESTROS',
+        descripcion: `Eliminación de ${tab}: ${record.nombre}`,
+        referenciaId: record.id,
+        config
+      });
       setConfirmDeleteRecord(null);
       showToast('Registro eliminado y acción auditada', 'warning');
     } catch (err) {
@@ -232,6 +242,14 @@ export default function MastersView({
         fecha: new Date().toISOString()
       });
       await batch.commit();
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'PRODUCTO_ESTADO',
+        categoria: 'INVENTARIO',
+        descripcion: `Producto ${nextActive ? 'reactivado' : 'archivado'}: ${product.nombre}`,
+        referenciaId: product.id,
+        config
+      });
       showToast(nextActive ? 'Producto reactivado' : 'Producto archivado');
     } catch (err) {
       console.error(err);
@@ -369,6 +387,28 @@ export default function MastersView({
         delete payload.id;
         await addDoc(getColRef(tab), payload);
       }
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion:
+          tab === 'products'
+            ? form.id
+              ? 'PRODUCTO_EDITADO'
+              : 'PRODUCTO_CREADO'
+            : tab === 'clients'
+              ? form.id
+                ? 'CLIENTE_EDITADO'
+                : 'CLIENTE_CREADO'
+              : form.id
+                ? 'PROVEEDOR_EDITADO'
+                : 'PROVEEDOR_CREADO',
+        categoria: tab === 'products' ? 'INVENTARIO' : 'MAESTROS',
+        descripcion: `${form.id ? 'Actualización' : 'Creación'} de ${
+          tab === 'products' ? 'producto' : tab === 'clients' ? 'cliente' : 'proveedor'
+        }: ${payload.nombre}`,
+        referenciaId: form.id || null,
+        config
+      });
 
       setModalOpen(false);
       showToast('Registro guardado');
@@ -888,6 +928,7 @@ export default function MastersView({
         existingSuppliers={suppliers}
         isAdmin={isAdmin}
         activeOperator={activeOperator}
+        config={config}
         showToast={showToast}
       />
     </div>

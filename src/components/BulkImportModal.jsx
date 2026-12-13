@@ -4,6 +4,7 @@ import { doc, writeBatch } from 'firebase/firestore';
 import { Modal } from './ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import { formatFirestoreError, nextConsecutivo, validateBulkImportRows } from '../utils';
+import { logSystemActivity } from '../utils/activityLog';
 import { downloadSpreadsheet, parseSpreadsheetFile } from '../utils/spreadsheet';
 
 const BATCH_ITEM_LIMIT = 150;
@@ -17,6 +18,7 @@ export default function BulkImportModal({
   existingSuppliers,
   isAdmin,
   activeOperator,
+  config,
   showToast
 }) {
   const [fileName, setFileName] = useState('');
@@ -216,6 +218,17 @@ export default function BulkImportModal({
         }
 
         await batch.commit();
+      }
+
+      if (activeOperator) {
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'IMPORTACION_MASIVA',
+          categoria: tab === 'products' ? 'INVENTARIO' : 'MAESTROS',
+          descripcion: `Carga masiva (${tab}): ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados`,
+          config,
+          fecha: nowIso
+        });
       }
 
       showToast(

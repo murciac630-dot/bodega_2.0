@@ -13,6 +13,7 @@ rules_version = '2';
 // 10. shifts/{shiftId}: Courier duty shifts (LIQUIDADO immutable; config rate validated)
 // 11. settlements/{settlementId}: Immutable courier payroll settlements (Admin create; courier reads own)
 // 12. schedules/{scheduleId}: Weekly shift rosters (Admin CRUD; staff reads own)
+// 13. activityLogs/{logId}: Append-only timestamp & GPS audit log (all roles create own; Admin reads)
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -86,7 +87,9 @@ service cloud.firestore {
         && request.resource.data.uid == resource.data.uid
         && !(staffId == request.auth.uid
           && (request.resource.data.rol != 'Administrador' || request.resource.data.activo != true));
-      allow delete: if false;
+      allow delete: if callerRole() == 'Administrador'
+        && staffId != request.auth.uid
+        && resource.data.get('activo', true) == false;
     }
 
     // =========================================================================
@@ -96,7 +99,7 @@ service cloud.firestore {
       function isValidConfigPayload(targetId) {
         let d = request.resource.data;
         return targetId == 'settings'
-          && d.keys().size() <= 20
+          && d.keys().size() <= 25
           && d.get('porcentajeOperativo', -1) is number
           && d.porcentajeOperativo >= 0
           && d.porcentajeOperativo <= 100
@@ -104,6 +107,10 @@ service cloud.firestore {
           && validStringLength(d.get('nombreBodega', ''), 1, 120)
           && (!('tarifaTurnoNoche' in d) || d.tarifaTurnoNoche == null || (d.tarifaTurnoNoche is number && d.tarifaTurnoNoche >= 0))
           && (!('tarifaTurnoMadrugada' in d) || d.tarifaTurnoMadrugada == null || (d.tarifaTurnoMadrugada is number && d.tarifaTurnoMadrugada >= 0))
+          && (!('bodegaLat' in d) || d.bodegaLat == null || (d.bodegaLat is number && d.bodegaLat >= -90 && d.bodegaLat <= 90))
+          && (!('bodegaLng' in d) || d.bodegaLng == null || (d.bodegaLng is number && d.bodegaLng >= -180 && d.bodegaLng <= 180))
+          && (!('radioCentroDespachoMetros' in d) || d.radioCentroDespachoMetros == null || (d.radioCentroDespachoMetros is number && d.radioCentroDespachoMetros >= 20 && d.radioCentroDespachoMetros <= 5000))
+          && (!('inactividadMinutos' in d) || d.inactividadMinutos == null || (d.inactividadMinutos is number && d.inactividadMinutos >= 1 && d.inactividadMinutos <= 240))
           && isValidOptionalString(d.get('nitBodega', null), 60)
           && isValidOptionalString(d.get('telefonoBodega', null), 40)
           && isValidOptionalString(d.get('direccionBodega', null), 250)
@@ -140,15 +147,34 @@ service cloud.firestore {
           && d.get('creadoPorId', '') == request.auth.uid;
       }
 
-      function dispatcherDecreasesStock() {
-        let changed = request.resource.data.diff(resource.data).affectedKeys();
-        let nextStock = request.resource.data.get('stock', -1);
-        return resource.data.get('activo', true) != false
-          && changed.hasOnly(['stock', 'ultimoPedidoId'])
-          && request.resource.data.get('ultimoPedidoId', null) is string
+      // Requires caller to verify exists(orderPath) && existsAfter(orderPath) first.
+      function orderAllowsStockReturn(orderPath, targetProductId, returnedQty) {
+        let beforeOrd = get(orderPath).data;
+        let afterOrd = getAfter(orderPath).data;
+        let prevReduced = numOrZero(beforeOrd.get('stockReductions', {}).get(targetProductId, 0));
+        return beforeOrd.get('estado', '') in ['Pendiente', 'En Ruta']
+          && afterOrd.get('estado', '') in ['Pendiente', 'En Ruta']
+          && afterOrd.get('ultimoCambioPorId', '') == request.auth.uid
+          && returnedQty <= prevReduced;
+      }
+
+      function dispatcherUpdatesOrderStock(targetProductId) {
+        let d = request.resource.data;
+        let changed = d.diff(resource.data).affectedKeys();
+        let prevStock = numOrZero(resource.data.get('stock', 0));
+        let nextStock = d.get('stock', -1);
+        let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('ultimoPedidoId', null)));
+        return changed.hasOnly(['stock', 'ultimoPedidoId'])
+          && d.get('ultimoPedidoId', null) is string
           && nextStock is number
           && nextStock >= 0
-          && nextStock < numOrZero(resource.data.get('stock', 0));
+          && (
+            (nextStock < prevStock && resource.data.get('activo', true) != false)
+            || (nextStock > prevStock
+              && exists(orderPath)
+              && existsAfter(orderPath)
+              && orderAllowsStockReturn(orderPath, targetProductId, nextStock - prevStock))
+          );
       }
 
       function canCreateProduct() {
@@ -158,16 +184,16 @@ service cloud.firestore {
           : (role == 'Despachador' && dispatcherCanCreateProduct());
       }
 
-      function canUpdateProduct() {
+      function canUpdateProduct(targetProductId) {
         let role = callerRole();
         return role == 'Administrador'
           ? isValidProductPayload()
-          : (role == 'Despachador' && dispatcherDecreasesStock());
+          : (role == 'Despachador' && dispatcherUpdatesOrderStock(targetProductId));
       }
 
       allow read: if callerRole() in ['Administrador', 'Despachador'];
       allow create: if canCreateProduct();
-      allow update: if canUpdateProduct();
+      allow update: if canUpdateProduct(productId);
       allow delete: if callerRole() == 'Administrador' && numOrZero(resource.data.get('stock', 0)) == 0;
     }
 
@@ -291,7 +317,7 @@ service cloud.firestore {
       }
 
       function isValidOrderBase(d) {
-        return d.keys().size() <= 75
+        return d.keys().size() <= 80
           && d.get('estado', '') in ['Pendiente', 'En Ruta', 'Entregado', 'Anulado']
           && numOrZero(d.get('total', 0)) >= 0
           && numOrZero(d.get('montoPagado', 0)) >= 0
@@ -316,23 +342,30 @@ service cloud.firestore {
 
       function dispatcherCanUpdateOrder(targetOrderId, d) {
         let changed = d.diff(resource.data).affectedKeys();
-        let isConfirming = d.get('estado', '') == 'Entregado' && resource.data.get('estado', '') != 'Entregado';
+        let prevEstado = resource.data.get('estado', '');
+        let isConfirming = d.get('estado', '') == 'Entregado' && prevEstado != 'Entregado';
         let addingProof = d.get('tieneSoportePago', false) == true && resource.data.get('tieneSoportePago', false) != true;
         return d.get('estado', '') != 'Anulado'
           && d.get('ultimoCambioPorId', '') == request.auth.uid
-          && (resource.data.get('estado', '') != 'Entregado'
-            || (resource.data.get('novedadPendiente', false) == true && d.get('novedadPendiente', true) == false))
-          && !changed.hasAny([
-            'items', 'productIds', 'stockReductions',
-            'domiciliarioId', 'domiciliario', 'domicilioCosto',
-            'domicilioCostoReferencia', 'costoDomicilioDespacho',
-            'tipoEntrega', 'deliveryAppPago', 'liquidacionId',
-            'domicilioExcluido', 'fechaAnulacion', 'anuladoPor'
-          ])
+          && !changed.hasAny(['liquidacionId', 'domicilioExcluido', 'fechaAnulacion', 'anuladoPor'])
+          && (
+            prevEstado in ['Pendiente', 'En Ruta']
+              ? ((!('items' in changed) || (d.get('items', null) is list && d.items.size() >= 1 && d.items.size() <= 100))
+                && (!('ubicacionUrl' in changed) || isValidOptionalUrl(d.get('ubicacionUrl', null))))
+              : (prevEstado == 'Entregado'
+                && resource.data.get('novedadPendiente', false) == true
+                && d.get('novedadPendiente', true) == false
+                && !changed.hasAny([
+                  'items', 'productIds', 'stockReductions',
+                  'domiciliarioId', 'domiciliario', 'domicilioCosto',
+                  'domicilioCostoReferencia', 'costoDomicilioDespacho',
+                  'tipoEntrega', 'deliveryAppPago'
+                ]))
+          )
           && (!('notasEntrega' in changed) || isValidOptionalString(d.get('notasEntrega', null), 500))
           && (!('observaciones' in changed) || isValidOptionalString(d.get('observaciones', null), 500))
           && (!addingProof || hasPaymentProof(targetOrderId))
-          && (!isConfirming || (resource.data.get('tipoEntrega', '') == 'DELIVERY_APP'
+          && (!isConfirming || (resource.data.get('tipoEntrega', '') in ['DELIVERY_APP', 'RETIRO_BODEGA']
             && (d.get('medioRecibidoEntrega', '') != 'Transferencia'
               || numOrZero(d.get('valorRecibidoEntrega', 0)) == 0
               || hasPaymentProof(targetOrderId))));
@@ -706,6 +739,42 @@ service cloud.firestore {
         || (callerRole() in ['Despachador', 'Domiciliario'] && resource.data.uid == request.auth.uid);
       allow create, update: if callerRole() == 'Administrador' && isValidSchedulePayload();
       allow delete: if callerRole() == 'Administrador';
+    }
+
+    // =========================================================================
+    // 13. Time History & Courier GPS Action Logs (Append-Only, Admin Read)
+    // =========================================================================
+    match /activityLogs/{logId} {
+      function isValidActivityLog(expectedRole) {
+        let d = request.resource.data;
+        return d.keys().size() <= 20
+          && validStringLength(d.get('accion', ''), 1, 60)
+          && validStringLength(d.get('categoria', ''), 1, 40)
+          && validStringLength(d.get('descripcion', ''), 1, 500)
+          && d.get('usuarioId', '') == request.auth.uid
+          && validStringLength(d.get('usuarioNombre', ''), 1, 120)
+          && d.get('rol', '') == expectedRole
+          && validStringLength(d.get('fecha', ''), 10, 40)
+          && isValidOptionalString(d.get('referenciaId', null), 128)
+          && isValidOptionalString(d.get('referenciaCodigo', null), 80)
+          && isValidOptionalString(d.get('gpsEstado', null), 30)
+          && isValidOptionalString(d.get('detalleUbicacion', null), 200)
+          && (!('lat' in d) || d.lat == null || (d.lat is number && d.lat >= -90 && d.lat <= 90))
+          && (!('lng' in d) || d.lng == null || (d.lng is number && d.lng >= -180 && d.lng <= 180))
+          && (!('accuracy' in d) || d.accuracy == null || (d.accuracy is number && d.accuracy >= 0))
+          && (!('distanciaCentroMetros' in d) || d.distanciaCentroMetros == null || (d.distanciaCentroMetros is number && d.distanciaCentroMetros >= 0))
+          && (!('enCentroDespacho' in d) || d.enCentroDespacho == null || d.enCentroDespacho is bool);
+      }
+
+      function canCreateActivityLog() {
+        let role = callerRole();
+        return role in ['Administrador', 'Despachador', 'Domiciliario']
+          && isValidActivityLog(role);
+      }
+
+      allow read: if callerRole() == 'Administrador';
+      allow create: if canCreateActivityLog();
+      allow update, delete: if false;
     }
 
     // Deny all undeclared paths by default.

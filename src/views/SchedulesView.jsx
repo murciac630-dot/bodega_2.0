@@ -12,6 +12,7 @@ import {
   parseScheduleImportRows
 } from '../utils';
 import { downloadSpreadsheet, parseSpreadsheetFile } from '../utils/spreadsheet';
+import { logSystemActivity } from '../utils/activityLog';
 
 const formatDayLabel = (dateKey) => {
   const [, month, day] = String(dateKey || '').split('-');
@@ -23,6 +24,7 @@ export default function SchedulesView({
   schedules,
   activeOperator,
   isAdmin,
+  config,
   showToast
 }) {
   const currentWeekStart = useMemo(() => getScheduleWeekStart(), []);
@@ -222,7 +224,17 @@ export default function SchedulesView({
           { merge: true }
         );
       }
+      const rowsCount = Object.keys(draftRows).length;
       await batch.commit();
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'MALLA_TURNOS_ACTUALIZADA',
+        categoria: 'HORARIOS',
+        descripcion: `Malla de turnos actualizada (semana ${weekStart}, ${rowsCount} registros)`,
+        referenciaId: weekStart,
+        config,
+        fecha: nowIso
+      });
       setDirty(false);
       showToast(`Malla de turnos de la semana ${formatDayLabel(weekStart)} publicada`);
     } catch (err) {

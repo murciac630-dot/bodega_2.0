@@ -3,8 +3,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import { ExternalLink, MapPin, Navigation, Radio } from 'lucide-react';
 import { SHIFT_TYPES, compareOrdersForDeliveryRoute, escapeHtml, formatDateTime } from '../utils';
-
-const DEFAULT_CENTER = [3.4516, -76.532];
+import { getDispatchCenter } from '../utils/activityLog';
 
 const formatElapsed = (isoString, nowMs) => {
   const ts = Date.parse(isoString);
@@ -17,13 +16,14 @@ const formatElapsed = (isoString, nowMs) => {
   return `Hace ${hrs} h`;
 };
 
-export default function LiveMapView({ courierLocations, staff, orders }) {
+export default function LiveMapView({ courierLocations, staff, orders, config }) {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
   const markersLayerRef = useRef(null);
   const hasAutoFittedRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedCourierId, setSelectedCourierId] = useState(null);
+  const dispatchCenter = useMemo(() => getDispatchCenter(config), [config]);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 1000);
@@ -73,8 +73,8 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
   useEffect(() => {
     if (!mapContainerRef.current || mapRef.current) return undefined;
     const map = L.map(mapContainerRef.current, {
-      center: DEFAULT_CENTER,
-      zoom: 13,
+      center: [dispatchCenter.lat, dispatchCenter.lng],
+      zoom: 14,
       zoomControl: true
     });
 
@@ -93,7 +93,7 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
       markersLayerRef.current = null;
       hasAutoFittedRef.current = false;
     };
-  }, []);
+  }, [dispatchCenter.lat, dispatchCenter.lng]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -101,6 +101,37 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
     if (!map || !layer) return;
 
     layer.clearLayers();
+
+    L.circle([dispatchCenter.lat, dispatchCenter.lng], {
+      radius: dispatchCenter.radioMetros,
+      color: '#a855f7',
+      fillColor: '#a855f7',
+      fillOpacity: 0.1,
+      weight: 2,
+      dashArray: '5 5'
+    }).addTo(layer);
+
+    const centerIcon = L.divIcon({
+      className: 'ferco-center-marker',
+      html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);">
+        <div style="background:#3b0764;color:#fde68a;border:2px solid #f97316;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.45);">
+          ★ Centro de Despachos
+        </div>
+        <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid #f97316;"></div>
+      </div>`,
+      iconSize: [0, 0],
+      iconAnchor: [0, 0]
+    });
+
+    L.marker([dispatchCenter.lat, dispatchCenter.lng], { icon: centerIcon })
+      .bindPopup(
+        `<div style="font-family:sans-serif;color:#0f172a;font-size:12px;">
+          <strong>Centro de Despachos FERCO FARMA</strong><br/>
+          <span>${escapeHtml(dispatchCenter.direccion)}</span>
+        </div>`
+      )
+      .addTo(layer);
+
     const visibleCoords = [];
 
     for (const courier of trackedCouriers) {
@@ -148,12 +179,15 @@ export default function LiveMapView({ courierLocations, staff, orders }) {
     } else if (!selectedCourierId && !hasAutoFittedRef.current) {
       hasAutoFittedRef.current = true;
       if (visibleCoords.length === 1) {
-        map.setView(visibleCoords[0], 15);
+        map.fitBounds([[dispatchCenter.lat, dispatchCenter.lng], visibleCoords[0]], {
+          padding: [40, 40],
+          maxZoom: 16
+        });
       } else {
         map.fitBounds(visibleCoords, { padding: [40, 40], maxZoom: 16 });
       }
     }
-  }, [trackedCouriers, selectedCourierId, nowMs]);
+  }, [trackedCouriers, selectedCourierId, nowMs, dispatchCenter]);
 
   const focusCourier = (courier) => {
     setSelectedCourierId(courier.id);

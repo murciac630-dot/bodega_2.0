@@ -14,6 +14,8 @@ const EVENT_TYPE_OPTIONS = [
   { value: 'AJUSTE_PEDIDO', label: 'Ajustes de Pedidos (Novedades)' },
   { value: 'SALDO_A_FAVOR', label: 'Saldos a Favor de Clientes' },
   { value: 'ELIMINACION_PEDIDO_ANULADO', label: 'Eliminaciones de Pedidos Anulados' },
+  { value: 'EDICION_PEDIDO_ANULADO', label: 'Ediciones de Pedidos Anulados' },
+  { value: 'ELIMINACION_USUARIO', label: 'Eliminaciones de Usuarios' },
   { value: 'GASTO_OPERATIVO', label: 'Gastos Operativos' },
   { value: 'COMPRA_PROVEEDOR', label: 'Compras de Contado' },
   { value: 'COMPRA_CREDITO', label: 'Compras a Crédito' },

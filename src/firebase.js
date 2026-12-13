@@ -1,5 +1,5 @@
 import { getApp, getApps, initializeApp } from 'firebase/app';
-import { getAuth } from 'firebase/auth';
+import { getAuth, inMemoryPersistence, initializeAuth, setPersistence } from 'firebase/auth';
 import {
   collection,
   doc,
@@ -33,7 +33,28 @@ export const app = isFirebaseConfigured
   ? (isNewApp ? initializeApp(firebaseConfig) : getApp())
   : null;
 
-export const auth = app ? getAuth(app) : null;
+const createAuth = (firebaseApp) => {
+  if (!firebaseApp) return null;
+  if (!isNewApp) return getAuth(firebaseApp);
+  try {
+    return initializeAuth(firebaseApp, {
+      persistence: inMemoryPersistence
+    });
+  } catch {
+    return getAuth(firebaseApp);
+  }
+};
+
+export const auth = createAuth(app);
+
+export const ensureMemoryAuthPersistence = async () => {
+  if (!auth) return;
+  try {
+    await setPersistence(auth, inMemoryPersistence);
+  } catch {
+    // Persistence is already bound to memory
+  }
+};
 
 const createFirestore = (firebaseApp) => {
   if (!firebaseApp) return null;

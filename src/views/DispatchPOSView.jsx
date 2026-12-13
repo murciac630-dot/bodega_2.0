@@ -1,7 +1,8 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowUpDown, Camera, FileText, MapPin, Percent, Search, Trash2, Wallet, X } from 'lucide-react';
+import { ArrowUpDown, Camera, FileText, MapPin, Percent, Plus, Search, Trash2, Wallet, X } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import ReceiptModal from '../components/ReceiptModal';
+import { Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
@@ -13,6 +14,7 @@ import {
   nextConsecutivo,
   sanitizeLocationUrl
 } from '../utils';
+import { buildActivityLogPayload } from '../utils/activityLog';
 import { compressPaymentProofImage } from '../utils/imageProof';
 
 export default function DispatchPOSView({
@@ -24,8 +26,17 @@ export default function DispatchPOSView({
   activeOperator,
   showToast
 }) {
+  const isAdmin = activeOperator?.rol === 'Administrador';
   const [selectedClientId, setSelectedClientId] = useState('');
+  const [manualClientNombre, setManualClientNombre] = useState('');
+  const [manualClientTelefono, setManualClientTelefono] = useState('');
+  const [manualClientDireccion, setManualClientDireccion] = useState('');
   const [cart, setCart] = useState([]);
+  const [manualProdModalOpen, setManualProdModalOpen] = useState(false);
+  const [manualProdNombre, setManualProdNombre] = useState('');
+  const [manualProdPrecio, setManualProdPrecio] = useState('');
+  const [manualProdCosto, setManualProdCosto] = useState('0');
+  const [manualProdQty, setManualProdQty] = useState('1');
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [domicilioCosto, setDomicilioCosto] = useState(0);
   const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
@@ -129,6 +140,11 @@ export default function DispatchPOSView({
     const client = clients.find((c) => c.id === nextId);
     setUbicacionUrl(client?.ubicacionUrl || '');
     setUsarSaldoAFavor(true);
+    if (client) {
+      setManualClientNombre('');
+      setManualClientTelefono('');
+      setManualClientDireccion('');
+    }
   };
 
   const handleCourierSelectChange = (nextId) => {
@@ -159,6 +175,50 @@ export default function DispatchPOSView({
     }
   };
 
+  const openManualProductModal = (prefillName = '') => {
+    setManualProdNombre(prefillName);
+    setManualProdPrecio('');
+    setManualProdCosto('0');
+    setManualProdQty('1');
+    setManualProdModalOpen(true);
+  };
+
+  const handleAddManualProduct = (event) => {
+    event.preventDefault();
+    const cleanName = manualProdNombre.trim().slice(0, 200);
+    const price = Math.round(Number(manualProdPrecio));
+    const cost = isAdmin ? Math.round(Number(manualProdCosto) || 0) : 0;
+    const qty = Number(manualProdQty);
+
+    if (!cleanName) {
+      return showToast('Ingresa el nombre del producto manual', 'warning');
+    }
+    if (!Number.isFinite(price) || price < 0) {
+      return showToast('Ingresa un precio de venta válido (>= 0)', 'warning');
+    }
+    if (!Number.isFinite(cost) || cost < 0) {
+      return showToast('Ingresa un costo válido (>= 0)', 'warning');
+    }
+    if (!Number.isInteger(qty) || qty <= 0) {
+      return showToast('La cantidad debe ser un número entero mayor que cero', 'warning');
+    }
+
+    const manualId = `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setCart((prev) => [
+      ...prev,
+      {
+        productId: manualId,
+        nombre: cleanName,
+        precioUnitario: price,
+        costoUnitario: cost,
+        cantidad: qty,
+        esManual: true
+      }
+    ]);
+    setManualProdModalOpen(false);
+    showToast(`Producto manual "${cleanName}" agregado al despacho`);
+  };
+
   const addToCart = (prod) => {
     if (prod.activo === false) {
       return showToast('Producto archivado: no se puede vender', 'warning');
@@ -187,21 +247,24 @@ export default function DispatchPOSView({
           nombre: prod.nombre,
           precioUnitario: Number(prod.precio) || 0,
           costoUnitario: Number(prod.costo) || 0,
-          cantidad: 1
+          cantidad: 1,
+          esManual: false
         }
       ];
     });
   };
 
   const updateQty = (productId, delta) => {
-    const liveProduct = productsById.get(productId);
-    const liveStock = Number(liveProduct?.stock) || 0;
     const currentItem = cart.find((item) => item.productId === productId);
     if (!currentItem) return;
 
     const nextQty = currentItem.cantidad + delta;
-    if (delta > 0 && nextQty > liveStock) {
-      return showToast(`Solo hay ${liveStock} disponibles`, 'warning');
+    if (!currentItem.esManual && delta > 0) {
+      const liveProduct = productsById.get(productId);
+      const liveStock = Number(liveProduct?.stock) || 0;
+      if (nextQty > liveStock) {
+        return showToast(`Solo hay ${liveStock} disponibles`, 'warning');
+      }
     }
 
     setCart((prev) =>
@@ -278,17 +341,29 @@ export default function DispatchPOSView({
       );
     }
 
+    const finalClientName = selectedClient?.nombre || manualClientNombre.trim() || 'Cliente Mostrador';
+    const finalClientAddress =
+      selectedClient?.direccion ||
+      manualClientDireccion.trim() ||
+      (deliveryMode === 'RETIRO' ? 'Retiro en Bodega' : '');
+    const finalClientPhone = selectedClient?.telefono || manualClientTelefono.trim();
+    const inventoryItems = cart.filter((item) => !item.esManual);
+
     setSaving(true);
     try {
       const nowIso = new Date().toISOString();
       const orderRef = doc(getColRef('orders'));
       const movRef = doc(getColRef('movements'));
+      const logRef = doc(getColRef('activityLogs'));
       const gastoDomiRef =
         isDeliveryApp && deliveryAppPago === 'DESPACHO' && totals.costoDomicilioDespacho > 0
           ? doc(getColRef('movements'))
           : null;
       const orderConsecutivo = nextConsecutivo('DES');
-      const productRefs = cart.map((item) => ({ item, ref: getDocRef('products', item.productId) }));
+      const productRefs = inventoryItems.map((item) => ({
+        item,
+        ref: getDocRef('products', item.productId)
+      }));
       const clientRef =
         selectedClient && (totals.saldoCredito > 0 || totals.saldoAFavorAplicado > 0)
           ? getDocRef('clients', selectedClient.id)
@@ -400,11 +475,12 @@ export default function DispatchPOSView({
         const orderPayload = {
           consecutivo: orderConsecutivo,
           clienteId: selectedClient?.id || null,
-          clienteNombre: selectedClient?.nombre || 'Cliente Mostrador',
-          clienteDireccion: selectedClient?.direccion || 'Retiro en Bodega',
-          clienteTelefono: selectedClient?.telefono || '',
+          clienteNombre: finalClientName.slice(0, 200),
+          clienteDireccion: finalClientAddress.slice(0, 250),
+          clienteTelefono: finalClientPhone.slice(0, 40),
           ubicacionUrl: cleanUbicacionUrl,
           items: cart,
+          tieneProductosManuales: cart.some((item) => Boolean(item.esManual)),
           subtotal: totals.subtotal,
           descuentoTarifa: totals.descuentoTarifa,
           descuentoUnico: totals.descuentoUnico,
@@ -442,8 +518,10 @@ export default function DispatchPOSView({
           domiciliarioId: assignedCourier ? assignedCourier.id : null,
           despachadorId: activeOperator.id,
           movimientoId: movRef.id,
-          productIds: cart.map((item) => item.productId),
-          stockReductions: Object.fromEntries(cart.map((item) => [item.productId, item.cantidad])),
+          productIds: inventoryItems.map((item) => item.productId),
+          stockReductions: Object.fromEntries(
+            inventoryItems.map((item) => [item.productId, item.cantidad])
+          ),
           tieneSoportePago: hasBodegaProof,
           soporteCargadoEnBodega: hasBodegaProof,
           soportePagoSubidoAt: hasBodegaProof ? nowIso : null,
@@ -498,7 +576,7 @@ export default function DispatchPOSView({
         tx.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: montoCubiertoHoy > 0 ? 'VENTA' : 'VENTA_CREDITO',
-          descripcion: `Despacho ${orderConsecutivo} - ${selectedClient?.nombre || 'Mostrador'} (${medioPago === 'Mixto' ? `Mixto · ${effectiveInitialMethod}` : medioPago})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
+          descripcion: `Despacho ${orderConsecutivo} - ${finalClientName} (${medioPago === 'Mixto' ? `Mixto · ${effectiveInitialMethod}` : medioPago})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
           observaciones: cleanObservaciones,
           monto: totals.montoPagadoHoy,
           saldoAFavorAplicado: totals.saldoAFavorAplicado,
@@ -529,12 +607,29 @@ export default function DispatchPOSView({
             referenciaId: orderRef.id
           });
         }
+
+        tx.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'DESPACHO_CREADO',
+            categoria: 'DESPACHOS',
+            descripcion: `Despacho ${orderConsecutivo} registrado para ${finalClientName} (${formatCOP(totals.totalFinal)}) · ${domiciliarioNombre}`,
+            referenciaId: orderRef.id,
+            referenciaCodigo: orderConsecutivo,
+            config,
+            fecha: nowIso
+          })
+        );
       });
 
       const createdOrder = { id: orderRef.id, ...createdOrderPayload };
       setLastCreatedOrder(createdOrder);
       setCart([]);
       setSelectedClientId('');
+      setManualClientNombre('');
+      setManualClientTelefono('');
+      setManualClientDireccion('');
       setDomiciliarioId('');
       setDeliveryAppPago('CLIENTE');
       setCobrarDomicilioDeliveryApp(true);
@@ -564,15 +659,24 @@ export default function DispatchPOSView({
       <div className="lg:col-span-7 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <h2 className="text-2xl font-extrabold text-white">Nuevo Despacho POS</h2>
-          <div className="relative flex-1 sm:max-w-xs">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
-            <input
-              type="text"
-              placeholder="Buscar producto o SKU..."
-              value={searchProd}
-              onChange={(e) => setSearchProd(e.target.value)}
-              className="w-full pl-9 pr-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-400"
-            />
+          <div className="flex flex-wrap items-center gap-2 flex-1 sm:justify-end">
+            <div className="relative flex-1 sm:max-w-xs min-w-[180px]">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
+              <input
+                type="text"
+                placeholder="Buscar producto o SKU..."
+                value={searchProd}
+                onChange={(e) => setSearchProd(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm text-white placeholder-slate-500 focus:outline-none focus:border-orange-400"
+              />
+            </div>
+            <button
+              type="button"
+              onClick={() => openManualProductModal(searchProd.trim())}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-orange-500/15 hover:bg-orange-500/25 border border-orange-500/40 text-orange-200 text-xs font-bold whitespace-nowrap transition"
+            >
+              <Plus className="w-4 h-4" /> Producto Manual
+            </button>
           </div>
         </div>
 
@@ -610,8 +714,15 @@ export default function DispatchPOSView({
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           {filteredProducts.length === 0 ? (
-            <div className="sm:col-span-2 bg-[#0f1229] border border-purple-500/20 rounded-2xl p-8 text-center text-sm text-slate-500">
-              No hay productos activos que coincidan con tu búsqueda.
+            <div className="sm:col-span-2 bg-[#0f1229] border border-purple-500/20 rounded-2xl p-8 text-center text-sm text-slate-400 space-y-3">
+              <p>No hay productos activos en inventario que coincidan con tu búsqueda.</p>
+              <button
+                type="button"
+                onClick={() => openManualProductModal(searchProd.trim())}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-orange-600 hover:bg-orange-500 text-white text-xs font-bold"
+              >
+                <Plus className="w-4 h-4" /> Ingresar &quot;{searchProd.trim() || 'Producto'}&quot; manualmente
+              </button>
             </div>
           ) : (
             filteredProducts.map((p) => (
@@ -675,7 +786,7 @@ export default function DispatchPOSView({
               onChange={(e) => handleClientChange(e.target.value)}
               className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
             >
-              <option value="">Cliente Mostrador (Tarifa Estándar)</option>
+              <option value="">Cliente Mostrador / Datos Manuales</option>
               {clients.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.nombre}
@@ -684,6 +795,34 @@ export default function DispatchPOSView({
                 </option>
               ))}
             </select>
+            {!selectedClient && (
+              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 bg-[#161a38]/60 border border-purple-500/20 rounded-xl p-2.5">
+                <input
+                  type="text"
+                  maxLength={200}
+                  value={manualClientNombre}
+                  onChange={(e) => setManualClientNombre(e.target.value)}
+                  placeholder="Nombre cliente (opcional)"
+                  className="p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
+                />
+                <input
+                  type="text"
+                  maxLength={40}
+                  value={manualClientTelefono}
+                  onChange={(e) => setManualClientTelefono(e.target.value)}
+                  placeholder="WhatsApp / Teléfono"
+                  className="p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
+                />
+                <input
+                  type="text"
+                  maxLength={250}
+                  value={manualClientDireccion}
+                  onChange={(e) => setManualClientDireccion(e.target.value)}
+                  placeholder="Dirección entrega (opcional)"
+                  className="sm:col-span-2 p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
+                />
+              </div>
+            )}
             {selectedClient?.tarifaTipo === 'Especial' && (
               <div className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-semibold bg-emerald-500/15 text-emerald-300 px-2.5 py-1 rounded-lg border border-emerald-500/30">
                 <Percent className="w-3.5 h-3.5" /> Tarifa Especial aplicada (-
@@ -714,7 +853,7 @@ export default function DispatchPOSView({
           <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
             {cart.length === 0 ? (
               <p className="text-center text-slate-500 text-sm py-6 bg-[#161a38]/50 rounded-xl border border-dashed border-purple-500/20">
-                Toca los productos para agregarlos al pedido
+                Toca los productos para agregarlos al pedido o usa &quot;Producto Manual&quot;
               </p>
             ) : (
               cart.map((item) => (
@@ -723,7 +862,14 @@ export default function DispatchPOSView({
                   className="flex items-center justify-between gap-2 bg-[#161a38] p-2.5 rounded-xl text-sm border border-purple-500/15"
                 >
                   <div className="min-w-0 flex-1">
-                    <p className="font-semibold text-white truncate">{item.nombre}</p>
+                    <p className="font-semibold text-white truncate flex items-center gap-1.5">
+                      <span className="truncate">{item.nombre}</span>
+                      {item.esManual && (
+                        <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/30">
+                          Manual
+                        </span>
+                      )}
+                    </p>
                     <p className="text-xs text-slate-400">
                       {formatCOP(item.precioUnitario)} x {item.cantidad}
                     </p>
@@ -1180,6 +1326,80 @@ export default function DispatchPOSView({
           </button>
         </div>
       </div>
+
+      <Modal
+        isOpen={manualProdModalOpen}
+        onClose={() => setManualProdModalOpen(false)}
+        title="Agregar Producto Manual al Despacho"
+      >
+        <form onSubmit={handleAddManualProduct} className="space-y-3 text-xs">
+          <div className="bg-orange-500/10 border border-orange-500/30 rounded-xl p-3 text-orange-100">
+            Úsalo cuando el producto aún no esté creado en el inventario. No descontará existencias del catálogo.
+          </div>
+          <div>
+            <label className="text-slate-400 font-semibold block mb-1">Nombre del producto *</label>
+            <input
+              type="text"
+              required
+              maxLength={200}
+              value={manualProdNombre}
+              onChange={(e) => setManualProdNombre(e.target.value)}
+              placeholder="Ej: Producto especial / genérico"
+              className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+            />
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-slate-400 font-semibold block mb-1">Precio venta unitario ($) *</label>
+              <input
+                type="number"
+                inputMode="numeric"
+                required
+                min="0"
+                step="1"
+                value={manualProdPrecio}
+                onChange={(e) => setManualProdPrecio(e.target.value)}
+                placeholder="15000"
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+            </div>
+            <div>
+              <label className="text-slate-400 font-semibold block mb-1">Cantidad *</label>
+              <input
+                type="number"
+                inputMode="numeric"
+                required
+                min="1"
+                step="1"
+                value={manualProdQty}
+                onChange={(e) => setManualProdQty(e.target.value)}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+            </div>
+          </div>
+          {isAdmin && (
+            <div>
+              <label className="text-slate-400 font-semibold block mb-1">Costo unitario ($) (Opcional)</label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min="0"
+                step="1"
+                value={manualProdCosto}
+                onChange={(e) => setManualProdCosto(e.target.value)}
+                placeholder="0"
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              />
+            </div>
+          )}
+          <button
+            type="submit"
+            className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 text-white font-bold rounded-xl"
+          >
+            Agregar al Despacho
+          </button>
+        </form>
+      </Modal>
 
       <ReceiptModal
         isOpen={!!receiptOrder}

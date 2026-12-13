@@ -12,6 +12,7 @@ import {
   CalendarDays,
   Coins,
   FileText,
+  History,
   LayoutDashboard,
   LogOut,
   MapPin,
@@ -25,9 +26,11 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { auth, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
+import { auth, ensureMemoryAuthPersistence, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
 import {
   APP_VERSION,
+  DEFAULT_DISPATCH_CENTER,
+  DEFAULT_INACTIVITY_MINUTES,
   buildCsvContent,
   compareByDateDesc,
   computeFinancialKpis,
@@ -36,15 +39,20 @@ import {
   formatFirestoreError,
   isWithinPeriod
 } from './utils';
+import { logSystemActivity } from './utils/activityLog';
 import {
   getNotificationStatus,
   notifyCourierOrderEvent,
+  notifyCourierShiftEvent,
   notifyNewOrderAssigned,
+  notifyScheduleUpdated,
   notifyStaffOrderUpdate,
   registerServiceWorker,
-  requestNotificationPermission
+  requestNotificationPermission,
+  sendTestPushNotification
 } from './utils/notifications';
 import { useCourierShiftAndLocation } from './hooks/useCourierShiftAndLocation';
+import { useInactivityLogout } from './hooks/useInactivityLogout';
 import { FercoLogo, Toast } from './components/ui';
 import LoginScreen from './views/LoginScreen';
 import DispatchPOSView from './views/DispatchPOSView';
@@ -60,6 +68,7 @@ import SchedulesView from './views/SchedulesView';
 
 const DashboardView = lazy(() => import('./views/DashboardView'));
 const LiveMapView = lazy(() => import('./views/LiveMapView'));
+const TimeHistoryView = lazy(() => import('./views/TimeHistoryView'));
 
 const VALID_ROLES = ['Administrador', 'Despachador', 'Domiciliario'];
 
@@ -70,6 +79,7 @@ export default function App() {
   const [ownProfile, setOwnProfile] = useState(null);
   const [profileReady, setProfileReady] = useState(false);
   const [profileError, setProfileError] = useState(null);
+  const [sessionNotice, setSessionNotice] = useState('');
 
   const [config, setConfig] = useState({
     nombreBodega: 'FERCO FARMA',
@@ -77,9 +87,13 @@ export default function App() {
     porcentajeUtilidad: 40,
     tarifaTurnoNoche: 50000,
     tarifaTurnoMadrugada: 70000,
+    bodegaLat: DEFAULT_DISPATCH_CENTER.lat,
+    bodegaLng: DEFAULT_DISPATCH_CENTER.lng,
+    radioCentroDespachoMetros: DEFAULT_DISPATCH_CENTER.radioMetros,
+    inactividadMinutos: DEFAULT_INACTIVITY_MINUTES,
     nitBodega: '',
     telefonoBodega: '',
-    direccionBodega: '',
+    direccionBodega: DEFAULT_DISPATCH_CENTER.direccion,
     pieComprobante: ''
   });
   const [staffList, setStaffList] = useState([]);
@@ -92,6 +106,7 @@ export default function App() {
   const [shifts, setShifts] = useState([]);
   const [settlements, setSettlements] = useState([]);
   const [schedules, setSchedules] = useState([]);
+  const [activityLogs, setActivityLogs] = useState([]);
 
   const [activeTab, setActiveTab] = useState('dashboard');
   const [periodFilter, setPeriodFilter] = useState('MONTH');
@@ -101,6 +116,9 @@ export default function App() {
   const toastTimerRef = useRef(null);
   const knownCourierOrdersRef = useRef(null);
   const knownStaffOrdersRef = useRef(null);
+  const knownSchedulesRef = useRef(null);
+  const knownAdminShiftsRef = useRef(null);
+  const loggedSessionUidRef = useRef(null);
 
   const showToast = useCallback((message, type = 'success') => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -118,17 +136,32 @@ export default function App() {
     };
   }, []);
 
+  const activeOperator = useMemo(() => {
+    if (!user || !profileReady || !ownProfile) return null;
+    const isValidProfile =
+      ownProfile.id === user.uid &&
+      ownProfile.uid === user.uid &&
+      ownProfile.activo !== false &&
+      VALID_ROLES.includes(ownProfile.rol);
+    return isValidProfile ? ownProfile : null;
+  }, [user, profileReady, ownProfile]);
+
+  const isAdmin = activeOperator?.rol === 'Administrador';
+  const isDespachador = activeOperator?.rol === 'Despachador';
+  const isDomiciliario = activeOperator?.rol === 'Domiciliario';
+
   const handleRequestNotifications = useCallback(async () => {
     const result = await requestNotificationPermission();
     setNotificationState(result);
     if (result === 'granted') {
       showToast('Notificaciones push activadas');
+      await sendTestPushNotification(activeOperator?.rol || 'Usuario');
     } else if (result === 'denied') {
       showToast('Permiso de notificaciones bloqueado en el navegador', 'warning');
     }
-  }, [showToast]);
+  }, [activeOperator?.rol, showToast]);
 
-  // 1. Sesión de Firebase Authentication
+  // 1. Sesión de Firebase Authentication (en memoria: cierra al refrescar o cerrar navegador)
   useEffect(() => {
     if (!isFirebaseConfigured || !auth) {
       setAuthReady(true);
@@ -144,6 +177,11 @@ export default function App() {
       setStaffList([]);
       knownCourierOrdersRef.current = null;
       knownStaffOrdersRef.current = null;
+      knownSchedulesRef.current = null;
+      knownAdminShiftsRef.current = null;
+      if (!currentUser) {
+        loggedSessionUidRef.current = null;
+      }
     });
     return () => unsubscribe();
   }, []);
@@ -176,19 +214,22 @@ export default function App() {
     return () => unsubscribe();
   }, [user]);
 
-  const activeOperator = useMemo(() => {
-    if (!user || !profileReady || !ownProfile) return null;
-    const isValidProfile =
-      ownProfile.id === user.uid &&
-      ownProfile.uid === user.uid &&
-      ownProfile.activo !== false &&
-      VALID_ROLES.includes(ownProfile.rol);
-    return isValidProfile ? ownProfile : null;
-  }, [user, profileReady, ownProfile]);
-
-  const isAdmin = activeOperator?.rol === 'Administrador';
-  const isDespachador = activeOperator?.rol === 'Despachador';
-  const isDomiciliario = activeOperator?.rol === 'Domiciliario';
+  // Registrar entrada al sistema en el historial de tiempos una vez por sesión autenticada
+  useEffect(() => {
+    if (!activeOperator || !isFirebaseConfigured) {
+      if (!activeOperator) loggedSessionUidRef.current = null;
+      return;
+    }
+    if (loggedSessionUidRef.current === activeOperator.id) return;
+    loggedSessionUidRef.current = activeOperator.id;
+    logSystemActivity({
+      operator: activeOperator,
+      accion: 'INICIO_SESION',
+      categoria: 'SESION',
+      descripcion: `Inicio de sesión en el sistema (${activeOperator.rol})`,
+      config
+    });
+  }, [activeOperator, config]);
 
   // 3. Suscripciones en tiempo real según el rol autorizado en Firestore
   useEffect(() => {
@@ -203,8 +244,11 @@ export default function App() {
       setShifts([]);
       setSettlements([]);
       setSchedules([]);
+      setActivityLogs([]);
       knownCourierOrdersRef.current = null;
       knownStaffOrdersRef.current = null;
+      knownSchedulesRef.current = null;
+      knownAdminShiftsRef.current = null;
       return undefined;
     }
 
@@ -219,17 +263,22 @@ export default function App() {
         getDocRef('config', 'settings'),
         (snap) => {
           if (snap.exists()) {
+            const data = snap.data();
             setConfig({
               nombreBodega: 'FERCO FARMA',
               porcentajeOperativo: 60,
               porcentajeUtilidad: 40,
               tarifaTurnoNoche: 50000,
               tarifaTurnoMadrugada: 70000,
+              bodegaLat: DEFAULT_DISPATCH_CENTER.lat,
+              bodegaLng: DEFAULT_DISPATCH_CENTER.lng,
+              radioCentroDespachoMetros: DEFAULT_DISPATCH_CENTER.radioMetros,
+              inactividadMinutos: DEFAULT_INACTIVITY_MINUTES,
               nitBodega: '',
               telefonoBodega: '',
-              direccionBodega: '',
               pieComprobante: '',
-              ...snap.data()
+              ...data,
+              direccionBodega: data.direccionBodega || DEFAULT_DISPATCH_CENTER.direccion
             });
           }
         },
@@ -259,6 +308,7 @@ export default function App() {
 
     if (isDomiciliario) {
       knownCourierOrdersRef.current = null;
+      knownSchedulesRef.current = null;
       unsubs.push(
         onSnapshot(
           query(getColRef('orders'), where('domiciliarioId', '==', user.uid)),
@@ -273,7 +323,8 @@ export default function App() {
               nextMap.set(order.id, {
                 estado: order.estado,
                 ordenRuta: Number(order.ordenRuta) || 0,
-                soporteCargadoEnBodega: Boolean(order.soporteCargadoEnBodega)
+                soporteCargadoEnBodega: Boolean(order.soporteCargadoEnBodega),
+                ultimaEdicionAt: order.ultimaEdicionAt || null
               });
               if (!prevMap) continue;
               const prev = prevMap.get(order.id);
@@ -285,6 +336,13 @@ export default function App() {
               } else if (prev.estado !== 'Anulado' && order.estado === 'Anulado') {
                 notifyCourierOrderEvent(order, 'ANULADO');
                 showToast(`El pedido ${order.consecutivo} fue anulado`, 'warning');
+              } else if (
+                (order.estado === 'Pendiente' || order.estado === 'En Ruta') &&
+                order.ultimaEdicionAt &&
+                order.ultimaEdicionAt !== prev.ultimaEdicionAt
+              ) {
+                notifyCourierOrderEvent(order, 'EDITADO');
+                showToast(`Pedido ${order.consecutivo} fue editado desde bodega. Revisa el detalle.`);
               } else if (
                 (order.estado === 'Pendiente' || order.estado === 'En Ruta') &&
                 order.soporteCargadoEnBodega &&
@@ -325,7 +383,20 @@ export default function App() {
       unsubs.push(
         onSnapshot(
           query(getColRef('schedules'), where('uid', '==', user.uid)),
-          (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            const prevMap = knownSchedulesRef.current;
+            const nextMap = new Map();
+            for (const sch of list) {
+              nextMap.set(sch.id, sch.updatedAt || '');
+              if (prevMap && prevMap.get(sch.id) !== (sch.updatedAt || '')) {
+                notifyScheduleUpdated(sch);
+                showToast(`Tu horario semanal (${sch.weekStart}) fue actualizado`);
+              }
+            }
+            knownSchedulesRef.current = nextMap;
+            setSchedules(list);
+          },
           onErr('horario semanal')
         )
       );
@@ -345,11 +416,23 @@ export default function App() {
               nextMap.set(order.id, {
                 estado: order.estado,
                 novedadPendiente: Boolean(order.novedadPendiente),
-                excedenteSaldoAFavor: Number(order.excedenteSaldoAFavor) || 0
+                excedenteSaldoAFavor: Number(order.excedenteSaldoAFavor) || 0,
+                ultimaEdicionAt: order.ultimaEdicionAt || null,
+                soporteCargadoEnBodega: Boolean(order.soporteCargadoEnBodega)
               });
               if (!prevMap) continue;
               const prev = prevMap.get(order.id);
-              if (!prev || order.ultimoCambioPorId === user.uid) continue;
+              if (order.ultimoCambioPorId === user.uid) continue;
+
+              if (!prev) {
+                if (order.despachadorId !== user.uid) {
+                  notifyStaffOrderUpdate(order, 'NUEVO_DESPACHO');
+                  showToast(
+                    `📦 Nuevo despacho ${order.consecutivo} (${order.clienteNombre}) por ${order.despachador || 'Bodega'}`
+                  );
+                }
+                continue;
+              }
 
               if (order.novedadPendiente && !prev.novedadPendiente) {
                 notifyStaffOrderUpdate(order, 'NOVEDAD');
@@ -370,6 +453,18 @@ export default function App() {
                 showToast(
                   `✅ Pedido Entregado: ${order.consecutivo} (${order.clienteNombre}) · ${order.domiciliario || 'Entrega'}`
                 );
+              } else if (order.estado !== prev.estado && order.estado === 'Anulado') {
+                notifyStaffOrderUpdate(order, 'ANULADO');
+                showToast(
+                  `⛔ Pedido ${order.consecutivo} anulado por ${order.anuladoPor || 'Administrador'}`,
+                  'warning'
+                );
+              } else if (order.soporteCargadoEnBodega && !prev.soporteCargadoEnBodega) {
+                notifyStaffOrderUpdate(order, 'SOPORTE_BODEGA');
+                showToast(`🧾 Soporte de transferencia cargado en ${order.consecutivo}`);
+              } else if (order.ultimaEdicionAt && order.ultimaEdicionAt !== prev.ultimaEdicionAt) {
+                notifyStaffOrderUpdate(order, 'EDITADO');
+                showToast(`✏️ Despacho ${order.consecutivo} fue editado por ${order.ultimaEdicionPor || 'Bodega'}`);
               } else if (order.estado !== prev.estado) {
                 notifyStaffOrderUpdate(order, 'ESTADO');
                 showToast(
@@ -386,10 +481,24 @@ export default function App() {
     }
 
     if (isDespachador) {
+      knownSchedulesRef.current = null;
       unsubs.push(
         onSnapshot(
           query(getColRef('schedules'), where('uid', '==', user.uid)),
-          (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          (snap) => {
+            const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+            const prevMap = knownSchedulesRef.current;
+            const nextMap = new Map();
+            for (const sch of list) {
+              nextMap.set(sch.id, sch.updatedAt || '');
+              if (prevMap && prevMap.get(sch.id) !== (sch.updatedAt || '')) {
+                notifyScheduleUpdated(sch);
+                showToast(`Tu horario semanal (${sch.weekStart}) fue actualizado`);
+              }
+            }
+            knownSchedulesRef.current = nextMap;
+            setSchedules(list);
+          },
           onErr('horario semanal')
         )
       );
@@ -413,6 +522,7 @@ export default function App() {
     }
 
     if (isAdmin) {
+      knownAdminShiftsRef.current = null;
       unsubs.push(
         onSnapshot(
           getColRef('suppliers'),
@@ -442,10 +552,27 @@ export default function App() {
       unsubs.push(
         onSnapshot(
           getColRef('shifts'),
-          (snap) =>
-            setShifts(
-              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
-            ),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort(compareByDateDesc);
+            const prevMap = knownAdminShiftsRef.current;
+            const nextMap = new Map();
+            for (const sh of list) {
+              nextMap.set(sh.id, sh.estado);
+              if (!prevMap) continue;
+              const prevStatus = prevMap.get(sh.id);
+              if (!prevStatus && sh.estado === 'ACTIVO') {
+                notifyCourierShiftEvent(sh, 'INICIO_TURNO');
+                showToast(`🟢 ${sh.domiciliarioNombre} inició turno`);
+              } else if (prevStatus === 'ACTIVO' && sh.estado === 'FINALIZADO') {
+                notifyCourierShiftEvent(sh, 'FIN_TURNO');
+                showToast(`🔴 ${sh.domiciliarioNombre} finalizó turno`);
+              }
+            }
+            knownAdminShiftsRef.current = nextMap;
+            setShifts(list);
+          },
           onErr('turnos')
         )
       );
@@ -466,11 +593,22 @@ export default function App() {
           onErr('malla de turnos')
         )
       );
+      unsubs.push(
+        onSnapshot(
+          getColRef('activityLogs'),
+          (snap) =>
+            setActivityLogs(
+              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+            ),
+          onErr('historial de tiempos')
+        )
+      );
     } else {
       setSuppliers([]);
       setMovements([]);
       setCourierLocations([]);
       setSettlements([]);
+      setActivityLogs([]);
       if (!isDomiciliario) setShifts([]);
     }
 
@@ -490,6 +628,8 @@ export default function App() {
     if (!isFirebaseConfigured || !auth) {
       throw new Error('Firebase no está configurado. Revisa src/firebase.js');
     }
+    setSessionNotice('');
+    await ensureMemoryAuthPersistence();
     await signInWithEmailAndPassword(auth, email.trim(), password);
   }, []);
 
@@ -500,17 +640,49 @@ export default function App() {
     await sendPasswordResetEmail(auth, email.trim());
   }, []);
 
-  const handleLogout = useCallback(async () => {
-    try {
-      await shiftControls.stopGpsAndMarkInactive();
-      await signOut(auth);
-      setMobileMenuOpen(false);
-      showToast('Sesión cerrada correctamente', 'warning');
-    } catch (err) {
-      console.error('Error cerrando sesión:', err);
-      showToast('No fue posible cerrar la sesión', 'error');
+  const handleLogout = useCallback(
+    async (reasonOrEvent) => {
+      const reasonNotice = typeof reasonOrEvent === 'string' ? reasonOrEvent : '';
+      try {
+        if (activeOperator) {
+          await logSystemActivity({
+            operator: activeOperator,
+            accion: 'CIERRE_SESION',
+            categoria: 'SESION',
+            descripcion: reasonNotice
+              ? `Cierre automático por inactividad (${activeOperator.rol})`
+              : `Cierre manual de sesión (${activeOperator.rol})`,
+            config
+          });
+        }
+        await shiftControls.stopGpsAndMarkInactive();
+        await signOut(auth);
+        setMobileMenuOpen(false);
+        setSessionNotice(reasonNotice);
+        showToast(reasonNotice || 'Sesión cerrada correctamente', 'warning');
+      } catch (err) {
+        console.error('Error cerrando sesión:', err);
+        showToast('No fue posible cerrar la sesión', 'error');
+      }
+    },
+    [activeOperator, config, shiftControls, showToast]
+  );
+
+  useInactivityLogout({
+    enabled: Boolean(activeOperator),
+    timeoutMinutes: config?.inactividadMinutos ?? DEFAULT_INACTIVITY_MINUTES,
+    onWarn: (remainingSeconds) => {
+      showToast(
+        `Tu sesión se cerrará en ${remainingSeconds} s por inactividad. Toca la pantalla para continuar.`,
+        'warning'
+      );
+    },
+    onExpire: (mins) => {
+      handleLogout(
+        `Tu sesión se cerró automáticamente por inactividad (${mins} min). Ingresa nuevamente tus credenciales.`
+      );
     }
-  }, [shiftControls, showToast]);
+  });
 
   const filteredMovements = useMemo(
     () => movements.filter((m) => isWithinPeriod(m.fecha, periodFilter)),
@@ -612,6 +784,7 @@ export default function App() {
         roles: ['Administrador', 'Despachador']
       },
       { id: 'audit', label: 'Libro Auditoría', icon: FileText, roles: ['Administrador'] },
+      { id: 'timehistory', label: 'Historial Tiempos', icon: History, roles: ['Administrador'] },
       { id: 'users', label: 'Usuarios y Roles', icon: Users, roles: ['Administrador'] },
       { id: 'settings', label: 'Configuración', icon: Settings, roles: ['Administrador'] }
     ];
@@ -642,6 +815,7 @@ export default function App() {
           user={user}
           ownProfile={ownProfile}
           profileError={profileError}
+          sessionNotice={sessionNotice}
           onLogin={handleLogin}
           onResetPassword={handleResetPassword}
           onLogout={handleLogout}
@@ -706,16 +880,27 @@ export default function App() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-purple-500/15 text-xs text-slate-400 flex items-center justify-between">
-          <span className="flex items-center gap-1.5">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-            En línea · {config.nombreBodega || 'FERCO FARMA'} · {APP_VERSION}
-          </span>
-          {isAdmin && (
-            <span className="text-orange-300/90 font-semibold">
-              {config.porcentajeOperativo}/{config.porcentajeUtilidad}%
-            </span>
+        <div className="p-4 border-t border-purple-500/15 text-xs text-slate-400 space-y-2">
+          {notificationState === 'granted' && (
+            <button
+              type="button"
+              onClick={() => sendTestPushNotification(activeOperator.rol)}
+              className="w-full py-1.5 px-2.5 rounded-lg bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-500/25 text-emerald-300 text-[11px] font-bold flex items-center justify-center gap-1.5"
+            >
+              <Bell className="w-3.5 h-3.5" /> Push activo · Probar alerta
+            </button>
           )}
+          <div className="flex items-center justify-between">
+            <span className="flex items-center gap-1.5">
+              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+              En línea · {config.nombreBodega || 'FERCO FARMA'} · {APP_VERSION}
+            </span>
+            {isAdmin && (
+              <span className="text-orange-300/90 font-semibold">
+                {config.porcentajeOperativo}/{config.porcentajeUtilidad}%
+              </span>
+            )}
+          </div>
         </div>
       </aside>
 
@@ -727,6 +912,29 @@ export default function App() {
           </span>
         </div>
         <div className="flex items-center gap-2">
+          {notificationState === 'granted' ? (
+            <button
+              type="button"
+              onClick={() => sendTestPushNotification(activeOperator.rol)}
+              title="Probar notificación push"
+              aria-label="Probar notificación push"
+              className="p-2 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/25"
+            >
+              <Bell className="w-4 h-4" />
+            </button>
+          ) : (
+            notificationState === 'default' && (
+              <button
+                type="button"
+                onClick={handleRequestNotifications}
+                title="Activar notificaciones push"
+                aria-label="Activar notificaciones push"
+                className="p-2 rounded-lg bg-purple-600/25 text-purple-200 border border-purple-500/35"
+              >
+                <Bell className="w-4 h-4" />
+              </button>
+            )
+          )}
           <button
             type="button"
             onClick={handleLogout}
@@ -826,8 +1034,10 @@ export default function App() {
               {notificationState === 'denied'
                 ? 'Las notificaciones del navegador están bloqueadas; habilítalas en el candado de la barra de dirección para recibir alertas en tiempo real.'
                 : isDomiciliario
-                  ? 'Activa las notificaciones push para enterarte al instante cuando te asignen pedidos o carguen soportes de pago.'
-                  : 'Activa las notificaciones push para recibir alertas inmediatas cuando un pedido sea Entregado o reporte novedades.'}
+                  ? 'Activa las notificaciones push para enterarte al instante cuando te asignen pedidos, modifiquen tu entrega o actualicen tu horario.'
+                  : isAdmin
+                    ? 'Activa las notificaciones push para enterarte al instante de nuevos despachos, entregas, novedades e inicio/fin de turno de domiciliarios.'
+                    : 'Activa las notificaciones push para recibir alertas inmediatas de entregas, novedades, cambios en pedidos y horarios.'}
             </span>
             {notificationState !== 'denied' && (
               <button
@@ -835,7 +1045,7 @@ export default function App() {
                 onClick={handleRequestNotifications}
                 className="px-3 py-1.5 rounded-xl bg-purple-600 hover:bg-purple-500 text-white font-bold shrink-0"
               >
-                Activar Alertas
+                Activar Alertas Push
               </button>
             )}
           </div>
@@ -878,6 +1088,7 @@ export default function App() {
           <DeliveriesView
             orders={orders}
             movements={movements}
+            products={products}
             clients={clients}
             staff={effectiveStaff}
             config={config}
@@ -902,6 +1113,7 @@ export default function App() {
               courierLocations={courierLocations}
               staff={effectiveStaff}
               orders={orders}
+              config={config}
               showToast={showToast}
             />
           </Suspense>
@@ -925,6 +1137,7 @@ export default function App() {
             schedules={schedules}
             activeOperator={activeOperator}
             isAdmin={isAdmin}
+            config={config}
             showToast={showToast}
           />
         )}
@@ -961,6 +1174,7 @@ export default function App() {
             orders={orders}
             movements={movements}
             isAdmin={isAdmin}
+            config={config}
             activeOperator={activeOperator}
             showToast={showToast}
           />
@@ -970,16 +1184,35 @@ export default function App() {
           <AuditLedgerView movements={movements} onExportCSV={handleExportCSV} />
         )}
 
+        {activeTab === 'timehistory' && isAdmin && (
+          <Suspense
+            fallback={
+              <div className="py-16 flex flex-col items-center justify-center text-slate-400">
+                <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
+                <span className="text-sm">Cargando historial de tiempos y mapa GPS...</span>
+              </div>
+            }
+          >
+            <TimeHistoryView
+              activityLogs={activityLogs}
+              staff={effectiveStaff}
+              config={config}
+              showToast={showToast}
+            />
+          </Suspense>
+        )}
+
         {activeTab === 'users' && isAdmin && (
           <UsersManagementView
             staff={effectiveStaff}
             activeOperator={activeOperator}
+            config={config}
             showToast={showToast}
           />
         )}
 
         {activeTab === 'settings' && isAdmin && (
-          <SettingsView config={config} showToast={showToast} />
+          <SettingsView config={config} activeOperator={activeOperator} showToast={showToast} />
         )}
       </main>
 

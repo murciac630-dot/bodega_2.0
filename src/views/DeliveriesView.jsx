@@ -11,6 +11,7 @@ import {
   FileText,
   Image as ImageIcon,
   MapPin,
+  MessageCircle,
   MessageSquareText,
   Navigation,
   NotebookPen,
@@ -23,12 +24,14 @@ import {
   X
 } from 'lucide-react';
 import { doc, increment, runTransaction, writeBatch } from 'firebase/firestore';
+import EditOrderModal from '../components/EditOrderModal';
 import PaymentProofModal from '../components/PaymentProofModal';
 import ReceiptModal from '../components/ReceiptModal';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   SHIFT_TYPES,
+  buildClientWhatsAppChatUrl,
   buildMapsDirectionsUrl,
   calcularRepartoFinanciero,
   calculateCourierSettlement,
@@ -45,11 +48,13 @@ import {
   nextConsecutivo,
   sanitizeLocationUrl
 } from '../utils';
+import { buildActivityLogPayload, captureCurrentPosition } from '../utils/activityLog';
 import { compressPaymentProofImage } from '../utils/imageProof';
 
 export default function DeliveriesView({
   orders,
   movements,
+  products = [],
   clients = [],
   staff = [],
   config,
@@ -65,14 +70,16 @@ export default function DeliveriesView({
   const canGenerateReceipt = isAdmin || isDesp;
   const canReorderRoutes = isAdmin || isDesp;
   const canResolveNovelties = isAdmin || isDesp;
+  const canEditUndeliveredOrder = isAdmin || isDesp;
   const canOrderBeConfirmedByOperator = (o) =>
-    isDom || isAdmin || (isDesp && o.tipoEntrega === 'DELIVERY_APP');
+    isDom || isAdmin || (isDesp && (o.tipoEntrega === 'DELIVERY_APP' || o.tipoEntrega === 'RETIRO_BODEGA'));
 
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [filterCourierId, setFilterCourierId] = useState('ALL');
   const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
   const [confirmDeleteAnnulledOrder, setConfirmDeleteAnnulledOrder] = useState(null);
   const [editAnnulledOrder, setEditAnnulledOrder] = useState(null);
+  const [editOrderTarget, setEditOrderTarget] = useState(null);
   const [annulledForm, setAnnulledForm] = useState({
     clienteId: '',
     clienteNombre: '',
@@ -191,6 +198,19 @@ export default function DeliveriesView({
           ultimoCambioPorId: activeOperator.id
         });
       });
+      batch.set(
+        doc(getColRef('activityLogs')),
+        buildActivityLogPayload({
+          operator: activeOperator,
+          accion: 'RUTA_REORDENADA',
+          categoria: 'DESPACHOS',
+          descripcion: `Ruta reordenada: ${order.consecutivo} movido a Parada #${targetIdx + 1}`,
+          referenciaId: order.id,
+          referenciaCodigo: order.consecutivo,
+          config,
+          fecha: nowIso
+        })
+      );
       await batch.commit();
       showToast(`Ruta actualizada: ${order.consecutivo} ahora es Parada #${targetIdx + 1}`);
     } catch (err) {
@@ -207,6 +227,15 @@ export default function DeliveriesView({
   const updateOrderStatus = async (order, newStatus) => {
     setBusyOrderId(order.id);
     try {
+      const { coords, gpsEstado } =
+        newStatus === 'En Ruta'
+          ? await captureCurrentPosition({
+              fallbackCoords: shiftControls?.getCachedCoords?.(),
+              timeoutMs: 4000
+            })
+          : { coords: null, gpsEstado: null };
+      const nowIso = new Date().toISOString();
+
       await runTransaction(db, async (tx) => {
         const ref = getDocRef('orders', order.id);
         const snap = await tx.get(ref);
@@ -217,6 +246,21 @@ export default function DeliveriesView({
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id
         });
+        tx.set(
+          doc(getColRef('activityLogs')),
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: newStatus === 'En Ruta' ? 'SALIR_A_RUTA' : 'CAMBIO_ESTADO',
+            categoria: newStatus === 'En Ruta' ? 'GPS_DOMICILIARIO' : 'DESPACHOS',
+            descripcion: `Pedido ${order.consecutivo} (${order.clienteNombre || 'Cliente'}) marcado como ${newStatus} por ${activeOperator.nombre}`,
+            referenciaId: order.id,
+            referenciaCodigo: order.consecutivo,
+            coords,
+            gpsEstado,
+            config,
+            fecha: nowIso
+          })
+        );
       });
       showToast(`Pedido ${order.consecutivo} marcado como ${newStatus}`);
     } catch (err) {
@@ -292,6 +336,7 @@ export default function DeliveriesView({
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', supportModalOrder.id);
       const adjustMovRef = doc(getColRef('movements'));
+      const logRef = doc(getColRef('activityLogs'));
       let resultPending = 0;
 
       await runTransaction(db, async (tx) => {
@@ -374,6 +419,20 @@ export default function DeliveriesView({
             referenciaId: supportModalOrder.id
           });
         }
+
+        tx.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'SOPORTE_CARGADO',
+            categoria: 'ENTREGAS',
+            descripcion: `Soporte de pago cargado en bodega para ${liveOrder.consecutivo} (${liveOrder.clienteNombre})`,
+            referenciaId: supportModalOrder.id,
+            referenciaCodigo: liveOrder.consecutivo,
+            config,
+            fecha: nowIso
+          })
+        );
       });
 
       const targetOrderCode = supportModalOrder.consecutivo;
@@ -435,10 +494,18 @@ export default function DeliveriesView({
 
     setSaving(true);
     try {
+      let gpsCapture = { coords: null, gpsEstado: null };
+      if (isDom) {
+        gpsCapture = await captureCurrentPosition({
+          fallbackCoords: shiftControls?.getCachedCoords?.() || null,
+          timeoutMs: 2500
+        });
+      }
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', deliverModalOrder.id);
       const movRef = doc(getColRef('movements'));
       const saldoMovRef = doc(getColRef('movements'));
+      const logRef = doc(getColRef('activityLogs'));
 
       let toastMessage = '';
       let toastType = 'success';
@@ -685,6 +752,22 @@ export default function DeliveriesView({
           });
         }
 
+        tx.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'ENTREGA_CONFIRMADA',
+            categoria: isDom ? 'GPS_DOMICILIARIO' : 'ENTREGAS',
+            descripcion: `Entrega confirmada ${liveOrder.consecutivo} (${liveOrder.clienteNombre}) · Recibido: ${formatCOP(finalAmount)} (${finalMethod})${flagNovelty ? ' [CON NOVEDAD]' : ''}`,
+            referenciaId: deliverModalOrder.id,
+            referenciaCodigo: liveOrder.consecutivo,
+            coords: gpsCapture.coords,
+            gpsEstado: gpsCapture.gpsEstado,
+            config,
+            fecha: nowIso
+          })
+        );
+
         if (flagNovelty) {
           toastMessage = `Entrega ${liveOrder.consecutivo} confirmada con novedad reportada al despachador/administrador`;
           toastType = 'warning';
@@ -752,6 +835,7 @@ export default function DeliveriesView({
       const orderRef = getDocRef('orders', adjustModalOrder.id);
       const adjustMovRef = doc(getColRef('movements'));
       const saldoMovRef = doc(getColRef('movements'));
+      const logRef = doc(getColRef('activityLogs'));
       const selectedClientObj = adjustClientId
         ? clients.find((c) => c.id === adjustClientId) || null
         : null;
@@ -996,6 +1080,20 @@ export default function DeliveriesView({
             clienteId: nextClientId
           });
         }
+
+        tx.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'AJUSTE_PEDIDO',
+            categoria: 'ENTREGAS',
+            descripcion: `Ajuste / novedad resuelta ${liveOrder.consecutivo} (${selectedClientObj?.nombre || liveOrder.clienteNombre}) · Pagado: ${formatCOP(targetPaidAppliedToOrder)} (${adjustMethod})`,
+            referenciaId: adjustModalOrder.id,
+            referenciaCodigo: liveOrder.consecutivo,
+            config,
+            fecha: nowIso
+          })
+        );
       });
 
       setAdjustModalOrder(null);
@@ -1019,6 +1117,7 @@ export default function DeliveriesView({
     try {
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', order.id);
+      const logRef = doc(getColRef('activityLogs'));
 
       await runTransaction(db, async (tx) => {
         const liveOrderSnap = await tx.get(orderRef);
@@ -1070,6 +1169,9 @@ export default function DeliveriesView({
 
         const productQtyMap = new Map();
         for (const item of liveOrder.items || []) {
+          if (item.esManual === true || !item.productId || String(item.productId).startsWith('manual_')) {
+            continue;
+          }
           const prev = productQtyMap.get(item.productId) || {
             nombre: item.nombre,
             cantidad: 0
@@ -1233,6 +1335,20 @@ export default function DeliveriesView({
             movimientoRevertidoId: snap.id
           });
         }
+
+        tx.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'DESPACHO_ANULADO',
+            categoria: 'DESPACHOS',
+            descripcion: `Anulación de despacho ${liveOrder.consecutivo} (${liveOrder.clienteNombre})`,
+            referenciaId: order.id,
+            referenciaCodigo: liveOrder.consecutivo,
+            config,
+            fecha: nowIso
+          })
+        );
       });
 
       setConfirmCancelOrder(null);
@@ -1254,6 +1370,7 @@ export default function DeliveriesView({
 
     setSaving(true);
     try {
+      const nowIso = new Date().toISOString();
       const batch = writeBatch(db);
       batch.delete(getDocRef('orders', target.id));
       batch.delete(getDocRef('paymentProofs', target.id));
@@ -1268,9 +1385,22 @@ export default function DeliveriesView({
         medioPago: 'Sistema',
         usuario: activeOperator.nombre,
         rol: 'Administrador',
-        fecha: new Date().toISOString(),
+        fecha: nowIso,
         referenciaId: target.id
       });
+      batch.set(
+        doc(getColRef('activityLogs')),
+        buildActivityLogPayload({
+          operator: activeOperator,
+          accion: 'DESPACHO_ELIMINADO',
+          categoria: 'DESPACHOS',
+          descripcion: `Despacho anulado eliminado definitivamente ${target.consecutivo || target.id} (${target.clienteNombre || 'Cliente'})`,
+          referenciaId: target.id,
+          referenciaCodigo: target.consecutivo || null,
+          config,
+          fecha: nowIso
+        })
+      );
       await batch.commit();
       setConfirmDeleteAnnulledOrder(null);
       showToast(`Despacho anulado ${target.consecutivo} eliminado definitivamente`, 'warning');
@@ -1353,6 +1483,7 @@ export default function DeliveriesView({
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', editAnnulledOrder.id);
       const auditRef = doc(getColRef('movements'));
+      const logRef = doc(getColRef('activityLogs'));
 
       await runTransaction(db, async (tx) => {
         const liveSnap = await tx.get(orderRef);
@@ -1398,6 +1529,20 @@ export default function DeliveriesView({
           fecha: nowIso,
           referenciaId: orderRef.id
         });
+
+        tx.set(
+          logRef,
+          buildActivityLogPayload({
+            operator: activeOperator,
+            accion: 'DESPACHO_EDITADO',
+            categoria: 'DESPACHOS',
+            descripcion: `Edición de despacho anulado ${liveOrder.consecutivo || editAnnulledOrder.id} (${cleanClientName})`,
+            referenciaId: orderRef.id,
+            referenciaCodigo: liveOrder.consecutivo || null,
+            config,
+            fecha: nowIso
+          })
+        );
       });
 
       const code = editAnnulledOrder.consecutivo || editAnnulledOrder.id;
@@ -1646,6 +1791,10 @@ export default function DeliveriesView({
             const pendingAmount = Math.max(0, Number(o.saldoPendiente) || 0);
             const isBusy = busyOrderId === o.id;
             const mapsUrl = buildMapsDirectionsUrl(o.ubicacionUrl, o.clienteDireccion);
+            const whatsappChatUrl = buildClientWhatsAppChatUrl(
+              o.clienteTelefono,
+              `Hola ${o.clienteNombre || ''}, te escribe ${activeOperator?.nombre || 'tu domiciliario'} de ${config?.nombreBodega || 'FERCO FARMA'} por tu pedido ${o.consecutivo || ''}.`.trim()
+            );
             const routeInfo = routeMap.get(o.id);
             const expectedInfo = getOrderExpectedDeliveryCollection(o);
             const deliveryInstruction = getCourierDeliveryInstruction(o);
@@ -1756,6 +1905,16 @@ export default function DeliveriesView({
                         <Phone className="w-3.5 h-3.5 shrink-0" /> {o.clienteTelefono}
                       </a>
                     )}
+                    {whatsappChatUrl && (
+                      <a
+                        href={whatsappChatUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-xs font-bold text-white hover:bg-green-500 inline-flex items-center gap-1 bg-green-600 border border-green-400/40 px-2.5 py-1 rounded-lg shadow-sm"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5 shrink-0" /> WhatsApp
+                      </a>
+                    )}
                     {mapsUrl && (
                       <a
                         href={mapsUrl}
@@ -1791,8 +1950,15 @@ export default function DeliveriesView({
                   <div className="mt-2.5 bg-[#161a38] rounded-xl p-2.5 text-xs space-y-1 border border-purple-500/15">
                     {(o.items || []).map((it, idx) => (
                       <div key={idx} className="flex justify-between text-slate-300">
-                        <span>
-                          {it.cantidad}x {it.nombre}
+                        <span className="inline-flex items-center gap-1.5 flex-wrap">
+                          <span>
+                            {it.cantidad}x {it.nombre}
+                          </span>
+                          {(it.esManual || String(it.productId || '').startsWith('manual_')) && (
+                            <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30">
+                              Manual
+                            </span>
+                          )}
                         </span>
                         <span className="font-semibold text-white">
                           {formatCOP(it.precioUnitario * it.cantidad)}
@@ -1937,17 +2103,22 @@ export default function DeliveriesView({
                           Confirmar Entrega
                         </button>
                       )}
-                    {((canResolveNovelties && o.novedadPendiente && o.estado !== 'Anulado') ||
-                      (isAdmin && o.estado === 'Entregado')) && (
+                    {canEditUndeliveredOrder && isActiveOrder && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setEditOrderTarget(o)}
+                        className="px-3 py-2 bg-indigo-600/25 hover:bg-indigo-600/35 border border-indigo-400/40 text-indigo-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" /> Editar
+                      </button>
+                    )}
+                    {canResolveNovelties && o.novedadPendiente && o.estado !== 'Anulado' && (
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => openAdjustModal(o)}
-                        className={`px-3 py-2 text-xs font-bold rounded-xl inline-flex items-center gap-1 ${
-                          o.novedadPendiente
-                            ? 'bg-orange-600 hover:bg-orange-500 text-white'
-                            : 'bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200'
-                        }`}
+                        className="px-3 py-2 text-xs font-bold rounded-xl inline-flex items-center gap-1 bg-orange-600 hover:bg-orange-500 text-white"
                       >
                         <Edit3 className="w-3.5 h-3.5" /> Ajuste / Novedad
                       </button>
@@ -2034,17 +2205,38 @@ export default function DeliveriesView({
               </p>
             </div>
 
-            {modalMapsUrl && (
-              <a
-                href={modalMapsUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 rounded-lg"
-              >
-                <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
-                <ExternalLink className="w-3 h-3" />
-              </a>
-            )}
+            {(() => {
+              const modalWhatsappUrl = buildClientWhatsAppChatUrl(
+                deliverModalOrder.clienteTelefono,
+                `Hola ${deliverModalOrder.clienteNombre || ''}, te escribe ${activeOperator?.nombre || 'tu domiciliario'} de ${config?.nombreBodega || 'FERCO FARMA'} por tu pedido ${deliverModalOrder.consecutivo || ''}.`.trim()
+              );
+              if (!modalMapsUrl && !modalWhatsappUrl) return null;
+              return (
+                <div className="flex flex-wrap items-center gap-2">
+                  {modalMapsUrl && (
+                    <a
+                      href={modalMapsUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 rounded-lg"
+                    >
+                      <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  {modalWhatsappUrl && (
+                    <a
+                      href={modalWhatsappUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 text-xs font-bold text-white hover:bg-green-500 bg-green-600 border border-green-400/40 px-3 py-1.5 rounded-lg shadow-sm"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 shrink-0" /> Chatear por WhatsApp
+                    </a>
+                  )}
+                </div>
+              );
+            })()}
 
             {deliverModalOrder.observaciones && (
               <div className="bg-amber-500/10 border border-amber-500/30 rounded-xl p-2.5 text-xs text-amber-100 flex items-start gap-2">
@@ -2736,6 +2928,21 @@ export default function DeliveriesView({
         confirmLabel="Sí, Borrar Definitivamente"
         busy={saving}
       />
+
+      {canEditUndeliveredOrder && (
+        <EditOrderModal
+          isOpen={!!editOrderTarget}
+          order={editOrderTarget}
+          onClose={() => setEditOrderTarget(null)}
+          products={products}
+          clients={clients}
+          staff={staff}
+          orders={orders}
+          config={config}
+          activeOperator={activeOperator}
+          showToast={showToast}
+        />
+      )}
     </div>
   );
 }
