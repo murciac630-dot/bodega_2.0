@@ -5,6 +5,7 @@ import { Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
+  compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
   nextConsecutivo
@@ -60,7 +61,7 @@ export default function CreditsAndCrossingsView({
   );
 
   const activeProducts = useMemo(
-    () => products.filter((product) => product.activo !== false),
+    () => products.filter((product) => product.activo !== false).sort(compareProductsBySkuAsc),
     [products]
   );
 
@@ -436,6 +437,7 @@ export default function CreditsAndCrossingsView({
               <option value="">Seleccionar Producto...</option>
               {activeProducts.map((p) => (
                 <option key={p.id} value={p.id}>
+                  {p.sku ? `[${p.sku}] ` : ''}
                   {p.nombre} (Costo: {formatCOP(p.costo)})
                 </option>
               ))}

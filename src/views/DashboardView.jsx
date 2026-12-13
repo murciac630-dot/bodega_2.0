@@ -22,7 +22,7 @@ import {
   YAxis
 } from 'recharts';
 import { KpiCard } from '../components/ui';
-import { formatCOP } from '../utils';
+import { compareProductsBySkuAsc, formatCOP } from '../utils';
 
 export default function DashboardView({
   kpis,
@@ -34,7 +34,10 @@ export default function DashboardView({
   config
 }) {
   const lowStockProducts = useMemo(
-    () => products.filter((p) => p.activo !== false && (Number(p.stock) || 0) <= (Number(p.minStock) || 5)),
+    () =>
+      products
+        .filter((p) => p.activo !== false && (Number(p.stock) || 0) <= (Number(p.minStock) || 5))
+        .sort(compareProductsBySkuAsc),
     [products]
   );
 
@@ -235,6 +238,7 @@ export default function DashboardView({
                 key={p.id}
                 className="bg-[#0f1229] border border-orange-500/30 text-orange-200 text-xs font-medium px-3 py-1.5 rounded-lg"
               >
+                {p.sku ? <span className="font-mono text-purple-300 mr-1.5">{p.sku}</span> : null}
                 {p.nombre}: <strong className="text-orange-400">{p.stock} uds</strong> (mín:{' '}
                 {p.minStock ?? 5})
               </span>

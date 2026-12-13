@@ -10,6 +10,7 @@ import {
   formatCOP,
   formatDateTime,
   formatFirestoreError,
+  formatShiftDateWithWeekday,
   getBogotaDateKey,
   nextConsecutivo
 } from '../utils';
@@ -32,6 +33,7 @@ export default function CourierPayrollView({
   );
 
   const [settleCourierId, setSettleCourierId] = useState(null);
+  const [settleScope, setSettleScope] = useState('SEMANAL');
   const [settleMethod, setSettleMethod] = useState('Efectivo');
   const [settleNotes, setSettleNotes] = useState('');
   const [confirmDeleteShift, setConfirmDeleteShift] = useState(null);
@@ -69,10 +71,12 @@ export default function CourierPayrollView({
     let totalPendientePagar = 0;
     let totalTurnosPendientes = 0;
     let totalDomiciliosPendientes = 0;
+    let totalDomisExtraPendientes = 0;
     for (const item of courierSummaries) {
       totalPendientePagar += item.totalPagar;
       totalTurnosPendientes += item.totalTurnos;
-      totalDomiciliosPendientes += item.totalDomicilios;
+      totalDomiciliosPendientes += item.totalDomiciliosRegulares;
+      totalDomisExtraPendientes += item.totalDomisExtra;
     }
     const totalLiquidadoHistorico = settlements.reduce(
       (sum, s) => sum + (Number(s.totalPagar) || 0),
@@ -82,6 +86,7 @@ export default function CourierPayrollView({
       totalPendientePagar,
       totalTurnosPendientes,
       totalDomiciliosPendientes,
+      totalDomisExtraPendientes,
       totalLiquidadoHistorico
     };
   }, [courierSummaries, settlements]);
@@ -250,32 +255,63 @@ export default function CourierPayrollView({
     }
   };
 
-  const openSettlementModal = (summary) => {
+  const openSettlementModal = (summary, scope = 'SEMANAL') => {
     setSettleCourierId(summary.courier.id);
+    setSettleScope(scope);
     setSettleMethod('Efectivo');
     setSettleNotes('');
   };
 
   const handleConfirmSettlement = async () => {
     if (!settleCourierData) return;
+    const isDomiExtraScope = settleScope === 'DOMI_EXTRA';
     const {
       courier,
       unsettledShifts,
       nocheCount,
       madrugadaCount,
       totalTurnos,
-      payableOrders,
-      excludedOrders,
-      totalDomicilios,
-      totalPagar,
-      efectivoRecaudadoReferencia
+      payableRegularOrders,
+      excludedRegularOrders,
+      totalDomiciliosRegulares,
+      totalPagarSemana,
+      payableExtraOrders,
+      excludedExtraOrders,
+      totalDomisExtra,
+      totalPagarDomisExtra,
+      deliveredRegularOrders,
+      deliveredExtraOrders
     } = settleCourierData;
 
-    if (unsettledShifts.length === 0 && payableOrders.length === 0) {
-      return showToast('No hay turnos ni domicilios pendientes por liquidar', 'warning');
+    const targetShifts = isDomiExtraScope ? [] : unsettledShifts;
+    const targetPayableOrders = isDomiExtraScope ? payableExtraOrders : payableRegularOrders;
+    const targetExcludedOrders = isDomiExtraScope ? excludedExtraOrders : excludedRegularOrders;
+    const targetNocheCount = isDomiExtraScope ? 0 : nocheCount;
+    const targetMadrugadaCount = isDomiExtraScope ? 0 : madrugadaCount;
+    const targetTotalTurnos = isDomiExtraScope ? 0 : totalTurnos;
+    const targetTotalDomicilios = isDomiExtraScope ? totalDomisExtra : totalDomiciliosRegulares;
+    const targetTotalPagar = isDomiExtraScope ? totalPagarDomisExtra : totalPagarSemana;
+    const targetDelivered = isDomiExtraScope ? deliveredExtraOrders : deliveredRegularOrders;
+    const targetEfectivoRef = targetDelivered.reduce(
+      (sum, o) => sum + Math.max(0, Number(o.recaudoEfectivoEntrega) || 0),
+      0
+    );
+
+    if (
+      targetShifts.length === 0 &&
+      targetPayableOrders.length === 0 &&
+      targetExcludedOrders.length === 0
+    ) {
+      return showToast(
+        isDomiExtraScope
+          ? 'No hay Domis Extra pendientes por liquidar'
+          : 'No hay turnos ni domicilios regulares pendientes por liquidar',
+        'warning'
+      );
     }
 
-    const totalOps = 2 + unsettledShifts.length + payableOrders.length + excludedOrders.length;
+    const totalOps =
+      2 + targetShifts.length + targetPayableOrders.length + targetExcludedOrders.length;
     if (totalOps > 490) {
       return showToast(
         'Hay demasiados registros en una sola liquidación (>490). Contacta soporte para dividir el lote.',
@@ -287,24 +323,25 @@ export default function CourierPayrollView({
     try {
       const nowIso = new Date().toISOString();
       const settlementRef = doc(getColRef('settlements'));
-      const consecutivo = nextConsecutivo('LIQ');
-      const movRef = totalPagar > 0 ? doc(getColRef('movements')) : null;
+      const consecutivo = nextConsecutivo(isDomiExtraScope ? 'EXT' : 'LIQ');
+      const movRef = targetTotalPagar > 0 ? doc(getColRef('movements')) : null;
       const batch = writeBatch(db);
 
       batch.set(settlementRef, {
         consecutivo,
+        tipoLiquidacion: isDomiExtraScope ? 'DOMI_EXTRA' : 'SEMANAL',
         domiciliarioId: courier.id,
         domiciliarioNombre: courier.nombre,
-        shiftIds: unsettledShifts.map((s) => s.id),
-        orderIds: payableOrders.map((o) => o.id),
-        excludedOrderIds: excludedOrders.map((o) => o.id),
-        nocheCount,
-        madrugadaCount,
-        totalTurnos,
-        entregasCount: payableOrders.length,
-        totalDomicilios,
-        totalPagar,
-        efectivoRecaudadoReferencia,
+        shiftIds: targetShifts.map((s) => s.id),
+        orderIds: targetPayableOrders.map((o) => o.id),
+        excludedOrderIds: targetExcludedOrders.map((o) => o.id),
+        nocheCount: targetNocheCount,
+        madrugadaCount: targetMadrugadaCount,
+        totalTurnos: targetTotalTurnos,
+        entregasCount: targetPayableOrders.length,
+        totalDomicilios: targetTotalDomicilios,
+        totalPagar: targetTotalPagar,
+        efectivoRecaudadoReferencia: targetEfectivoRef,
         medioPago: settleMethod,
         registradoEnCaja: Boolean(movRef),
         movimientoId: movRef?.id || null,
@@ -313,7 +350,7 @@ export default function CourierPayrollView({
         liquidadoPor: activeOperator.nombre
       });
 
-      for (const shift of unsettledShifts) {
+      for (const shift of targetShifts) {
         batch.update(getDocRef('shifts', shift.id), {
           estado: 'LIQUIDADO',
           liquidacionId: settlementRef.id,
@@ -321,7 +358,7 @@ export default function CourierPayrollView({
         });
       }
 
-      for (const order of [...payableOrders, ...excludedOrders]) {
+      for (const order of [...targetPayableOrders, ...targetExcludedOrders]) {
         batch.update(getDocRef('orders', order.id), {
           liquidacionId: settlementRef.id
         });
@@ -331,11 +368,13 @@ export default function CourierPayrollView({
         batch.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: 'GASTO_OPERATIVO',
-          descripcion: `[Nómina / Domiciliarios] Liquidación ${consecutivo} - ${courier.nombre} (${unsettledShifts.length} turnos + ${payableOrders.length} domicilios)`,
+          descripcion: isDomiExtraScope
+            ? `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (${targetPayableOrders.length} domis extra)`
+            : `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (${targetShifts.length} turnos + ${targetPayableOrders.length} domicilios)`,
           observaciones: settleNotes.trim(),
-          monto: totalPagar,
+          monto: targetTotalPagar,
           costoReposicion: 0,
-          montoOperativo: -totalPagar,
+          montoOperativo: -targetTotalPagar,
           montoUtilidad: 0,
           medioPago: settleMethod,
           usuario: activeOperator.nombre,
@@ -348,16 +387,22 @@ export default function CourierPayrollView({
       await batch.commit();
       logSystemActivity({
         operator: activeOperator,
-        accion: 'LIQUIDACION_DOMICILIARIO',
+        accion: isDomiExtraScope ? 'LIQUIDACION_DOMI_EXTRA' : 'LIQUIDACION_DOMICILIARIO',
         categoria: 'NOMINA',
-        descripcion: `Liquidación ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(totalPagar)} (${unsettledShifts.length} turnos, ${payableOrders.length} domicilios)`,
+        descripcion: isDomiExtraScope
+          ? `Liquidación Domis Extra ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(targetTotalPagar)} (${targetPayableOrders.length} domis extra)`
+          : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(targetTotalPagar)} (${targetShifts.length} turnos, ${targetPayableOrders.length} domicilios)`,
         referenciaId: settlementRef.id,
         referenciaCodigo: consecutivo,
         config,
         fecha: nowIso
       });
       setSettleCourierId(null);
-      showToast(`Liquidación ${consecutivo} aplicada para ${courier.nombre}`);
+      showToast(
+        isDomiExtraScope
+          ? `Pago diario Domis Extra ${consecutivo} aplicado a ${courier.nombre}`
+          : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}`
+      );
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error al liquidar domiciliario'), 'error');
@@ -369,6 +414,7 @@ export default function CourierPayrollView({
   const handleExportSettlementsCSV = () => {
     const headers = [
       'Consecutivo',
+      'Tipo',
       'Fecha',
       'Domiciliario',
       'Turnos 18-24',
@@ -383,6 +429,7 @@ export default function CourierPayrollView({
     ];
     const rows = settlements.map((s) => [
       s.consecutivo || s.id,
+      s.tipoLiquidacion === 'DOMI_EXTRA' ? 'Domi Extra (Diario)' : 'Semanal (Turnos + Domis)',
       formatDateTime(s.fecha),
       s.domiciliarioNombre || '',
       s.nocheCount || 0,
@@ -435,8 +482,8 @@ export default function CourierPayrollView({
         />
         <KpiCard
           title="Domicilios Pendientes"
-          value={formatCOP(totals.totalDomiciliosPendientes)}
-          subtitle="Todos los asignados (salvo borrados o anulados)"
+          value={formatCOP(totals.totalDomiciliosPendientes + totals.totalDomisExtraPendientes)}
+          subtitle={`Turno: ${formatCOP(totals.totalDomiciliosPendientes)} · Extra: ${formatCOP(totals.totalDomisExtraPendientes)}`}
           icon={Truck}
           accent="indigo"
         />
@@ -463,14 +510,26 @@ export default function CourierPayrollView({
               nocheCount,
               madrugadaCount,
               totalTurnos,
-              payableOrders,
-              pendingOrders,
+              payableRegularOrders,
+              payableExtraOrders,
+              pendingRegularOrders,
+              pendingExtraOrders,
               excludedOrders,
-              totalDomicilios,
+              excludedRegularOrders,
+              excludedExtraOrders,
+              totalDomiciliosRegulares,
+              totalDomisExtra,
+              totalPagarSemana,
+              totalPagarDomisExtra,
               totalPagar,
               efectivoRecaudadoReferencia
             } = summary;
-            const hasAnythingToSettle = unsettledShifts.length > 0 || payableOrders.length > 0;
+            const hasWeeklyToSettle =
+              unsettledShifts.length > 0 ||
+              payableRegularOrders.length > 0 ||
+              excludedRegularOrders.length > 0;
+            const hasExtraToSettle =
+              payableExtraOrders.length > 0 || excludedExtraOrders.length > 0;
 
             return (
               <div
@@ -506,12 +565,12 @@ export default function CourierPayrollView({
                     )}
                   </div>
                   <div className="text-right">
-                    <p className="text-[11px] text-slate-400 uppercase font-semibold">Total a Pagar</p>
+                    <p className="text-[11px] text-slate-400 uppercase font-semibold">Total Acumulado</p>
                     <p className="text-2xl font-black text-orange-400">{formatCOP(totalPagar)}</p>
                   </div>
                 </div>
 
-                <div className="grid grid-cols-3 gap-2 text-center text-xs">
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
                   <div className="bg-[#161a38] rounded-xl p-2.5 border border-purple-500/15">
                     <p className="text-slate-400">Turnos ({unsettledShifts.length})</p>
                     <p className="font-bold text-white mt-0.5">{formatCOP(totalTurnos)}</p>
@@ -520,10 +579,31 @@ export default function CourierPayrollView({
                     </p>
                   </div>
                   <div className="bg-[#161a38] rounded-xl p-2.5 border border-purple-500/15">
-                    <p className="text-slate-400">Domicilios ({payableOrders.length})</p>
-                    <p className="font-bold text-purple-300 mt-0.5">{formatCOP(totalDomicilios)}</p>
-                    {pendingOrders.length > 0 && (
-                      <p className="text-[10px] text-amber-300">{pendingOrders.length} en curso</p>
+                    <p className="text-slate-400">Domis Turno ({payableRegularOrders.length})</p>
+                    <p className="font-bold text-purple-300 mt-0.5">
+                      {formatCOP(totalDomiciliosRegulares)}
+                    </p>
+                    {pendingRegularOrders.length > 0 ? (
+                      <p className="text-[10px] text-amber-300">
+                        {pendingRegularOrders.length} en curso
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-slate-500">Semanal</p>
+                    )}
+                  </div>
+                  <div className="bg-amber-500/10 rounded-xl p-2.5 border border-amber-500/30">
+                    <p className="text-amber-200 font-semibold">
+                      Domis Extra ({payableExtraOrders.length})
+                    </p>
+                    <p className="font-bold text-amber-300 mt-0.5">
+                      {formatCOP(totalDomisExtra)}
+                    </p>
+                    {pendingExtraOrders.length > 0 ? (
+                      <p className="text-[10px] text-amber-200">
+                        {pendingExtraOrders.length} en curso
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-amber-200/70">Pago del día</p>
                     )}
                   </div>
                   <div className="bg-[#161a38] rounded-xl p-2.5 border border-purple-500/15">
@@ -538,42 +618,47 @@ export default function CourierPayrollView({
                 {unsettledShifts.length > 0 && (
                   <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
                     <p className="text-[11px] font-bold text-slate-400 uppercase">Turnos por liquidar</p>
-                    {unsettledShifts.map((s) => (
-                      <div
-                        key={s.id}
-                        className="flex items-center justify-between gap-2 bg-[#161a38]/70 px-3 py-2 rounded-xl text-xs"
-                      >
-                        <div>
-                          <span className="font-semibold text-white">
-                            {SHIFT_TYPES[s.tipoTurno]?.shortLabel || s.tipoTurno}
-                          </span>
-                          <span className="text-slate-400 ml-2">{formatDateTime(s.inicioAt)}</span>
-                          {s.manual && (
-                            <span className="ml-1.5 text-[10px] text-purple-300">(Manual)</span>
-                          )}
+                    {unsettledShifts.map((s) => {
+                      const dateInfo = formatShiftDateWithWeekday(s);
+                      return (
+                        <div
+                          key={s.id}
+                          className="flex items-center justify-between gap-2 bg-[#161a38]/70 px-3 py-2 rounded-xl text-xs"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-semibold text-white">
+                              {dateInfo.label}
+                            </span>
+                            <span className="text-purple-300 ml-2 font-medium">
+                              {SHIFT_TYPES[s.tipoTurno]?.shortLabel || s.tipoTurno}
+                            </span>
+                            {s.manual && (
+                              <span className="ml-1.5 text-[10px] text-purple-300">(Manual)</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-bold text-orange-300">{formatCOP(s.valorTurno)}</span>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteShift(s)}
+                              title="Eliminar turno"
+                              className="text-rose-400 hover:text-rose-300"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </div>
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-orange-300">{formatCOP(s.valorTurno)}</span>
-                          <button
-                            type="button"
-                            onClick={() => setConfirmDeleteShift(s)}
-                            title="Eliminar turno"
-                            className="text-rose-400 hover:text-rose-300"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
 
-                {payableOrders.length > 0 && (
+                {payableRegularOrders.length > 0 && (
                   <div className="space-y-1 max-h-36 overflow-y-auto pr-1">
                     <p className="text-[11px] font-bold text-slate-400 uppercase">
-                      Domicilios por liquidar
+                      Domicilios de turno (Liquidación semanal)
                     </p>
-                    {payableOrders.map((o) => (
+                    {payableRegularOrders.map((o) => (
                       <div
                         key={o.id}
                         className="flex items-center justify-between gap-2 bg-[#161a38]/50 px-3 py-1.5 rounded-lg text-xs"
@@ -606,6 +691,47 @@ export default function CourierPayrollView({
                   </div>
                 )}
 
+                {payableExtraOrders.length > 0 && (
+                  <div className="space-y-1 max-h-36 overflow-y-auto pr-1 bg-amber-500/5 border border-amber-500/25 rounded-xl p-2.5">
+                    <p className="text-[11px] font-bold text-amber-300 uppercase">
+                      Domis Extra (Liquidación diaria aparte)
+                    </p>
+                    {payableExtraOrders.map((o) => (
+                      <div
+                        key={o.id}
+                        className="flex items-center justify-between gap-2 bg-[#161a38]/60 px-3 py-1.5 rounded-lg text-xs"
+                      >
+                        <span className="text-amber-100 truncate flex items-center gap-1.5 min-w-0">
+                          <span className="text-[10px] font-black px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-300 border border-amber-400/35 shrink-0">
+                            EXTRA
+                          </span>
+                          <span className="font-mono text-purple-300 shrink-0">{o.consecutivo}</span>
+                          <span className="truncate">· {o.clienteNombre}</span>
+                          {o.estado !== 'Entregado' && (
+                            <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-semibold">
+                              {o.estado}
+                            </span>
+                          )}
+                        </span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="font-bold text-amber-300">
+                            {formatCOP(o.domicilioCosto || 0)}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmExcludeOrder(o)}
+                            title="Borrar domicilio del pago"
+                            className="text-rose-400 hover:text-rose-300 disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
                 {excludedOrders.length > 0 && (
                   <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
                     <p className="text-[11px] font-bold text-slate-500 uppercase">
@@ -617,6 +743,7 @@ export default function CourierPayrollView({
                         className="flex items-center justify-between gap-2 bg-[#161a38]/30 border border-rose-500/15 px-3 py-1.5 rounded-lg text-xs text-slate-500"
                       >
                         <span className="truncate line-through">
+                          {o.esDomiExtra ? '[EXTRA] ' : ''}
                           {o.consecutivo} · {o.clienteNombre} ({formatCOP(o.domicilioCosto || 0)})
                         </span>
                         <button
@@ -632,21 +759,31 @@ export default function CourierPayrollView({
                   </div>
                 )}
 
-                <div className="flex flex-wrap gap-2 pt-2">
+                <div className="space-y-2 pt-2">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={!hasExtraToSettle || busy}
+                      onClick={() => openSettlementModal(summary, 'DOMI_EXTRA')}
+                      className="py-2.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-500 disabled:opacity-40 text-xs font-bold text-white transition"
+                    >
+                      Liquidar Domis Extra (Pago del día · {formatCOP(totalPagarDomisExtra)})
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!hasWeeklyToSettle || busy}
+                      onClick={() => openSettlementModal(summary, 'SEMANAL')}
+                      className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-40 text-xs font-bold text-white transition"
+                    >
+                      Liquidar Semana (Turnos + Domis · {formatCOP(totalPagarSemana)})
+                    </button>
+                  </div>
                   <button
                     type="button"
                     onClick={() => openManualShiftModal(courier)}
-                    className="flex-1 py-2.5 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 inline-flex items-center justify-center gap-1.5"
+                    className="w-full py-2 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 inline-flex items-center justify-center gap-1.5"
                   >
-                    <Plus className="w-4 h-4" /> Turno Manual
-                  </button>
-                  <button
-                    type="button"
-                    disabled={!hasAnythingToSettle || busy}
-                    onClick={() => openSettlementModal(summary)}
-                    className="flex-1 py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-40 text-xs font-bold text-white"
-                  >
-                    Liquidar y Pagar
+                    <Plus className="w-4 h-4" /> Registrar Turno Manual
                   </button>
                 </div>
               </div>
@@ -691,9 +828,20 @@ export default function CourierPayrollView({
                 settlements.map((s) => (
                   <tr key={s.id} className="hover:bg-[#161a38]/50">
                     <td className="p-3 whitespace-nowrap">
-                      <span className="font-mono font-bold text-purple-300 block">
-                        {s.consecutivo || s.id}
-                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <span className="font-mono font-bold text-purple-300">
+                          {s.consecutivo || s.id}
+                        </span>
+                        <span
+                          className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                            s.tipoLiquidacion === 'DOMI_EXTRA'
+                              ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                              : 'bg-purple-500/20 text-purple-200 border border-purple-500/30'
+                          }`}
+                        >
+                          {s.tipoLiquidacion === 'DOMI_EXTRA' ? 'Domi Extra' : 'Semanal'}
+                        </span>
+                      </div>
                       <span className="text-[11px] text-slate-500">{formatDateTime(s.fecha)}</span>
                     </td>
                     <td className="p-3 font-bold text-white">{s.domiciliarioNombre}</td>
@@ -770,73 +918,142 @@ export default function CourierPayrollView({
       <Modal
         isOpen={!!settleCourierData}
         onClose={() => !busy && setSettleCourierId(null)}
-        title={`Confirmar Liquidación · ${settleCourierData?.courier?.nombre || ''}`}
+        title={
+          settleScope === 'DOMI_EXTRA'
+            ? `Liquidar Domis Extra (Día) · ${settleCourierData?.courier?.nombre || ''}`
+            : `Liquidar Semana (Turnos + Domis) · ${settleCourierData?.courier?.nombre || ''}`
+        }
       >
-        {settleCourierData && (
-          <div className="space-y-4">
-            <div className="bg-[#161a38] rounded-xl p-4 border border-purple-500/25 text-xs space-y-1.5">
-              <div className="flex justify-between text-slate-300">
-                <span>Turnos 18:00–23:59 ({settleCourierData.nocheCount}):</span>
-                <span>{formatCOP(settleCourierData.unsettledShifts.filter((s) => s.tipoTurno === 'NOCHE_18_24').reduce((a, b) => a + (Number(b.valorTurno) || 0), 0))}</span>
-              </div>
-              <div className="flex justify-between text-slate-300">
-                <span>Turnos 00:00–06:00 ({settleCourierData.madrugadaCount}):</span>
-                <span>{formatCOP(settleCourierData.unsettledShifts.filter((s) => s.tipoTurno === 'MADRUGADA_00_06').reduce((a, b) => a + (Number(b.valorTurno) || 0), 0))}</span>
-              </div>
-              <div className="flex justify-between text-slate-300">
-                <span>Domicilios incluidos ({settleCourierData.payableOrders.length}):</span>
-                <span>{formatCOP(settleCourierData.totalDomicilios)}</span>
-              </div>
-              {settleCourierData.excludedOrders.length > 0 && (
-                <div className="flex justify-between text-slate-400">
-                  <span>Domicilios borrados por administrador (excluidos):</span>
-                  <span>{settleCourierData.excludedOrders.length}</span>
-                </div>
-              )}
-              <div className="flex justify-between text-base font-black text-orange-400 border-t border-purple-500/20 pt-2">
-                <span>TOTAL A PAGAR:</span>
-                <span>{formatCOP(settleCourierData.totalPagar)}</span>
-              </div>
-            </div>
+        {settleCourierData && (() => {
+          const isExtra = settleScope === 'DOMI_EXTRA';
+          const targetTotal = isExtra
+            ? settleCourierData.totalPagarDomisExtra
+            : settleCourierData.totalPagarSemana;
+          const targetExcluded = isExtra
+            ? settleCourierData.excludedExtraOrders
+            : settleCourierData.excludedRegularOrders;
 
-            <div>
-              <label className="text-xs text-slate-400 block mb-1">Medio de Pago</label>
-              <select
-                value={settleMethod}
-                onChange={(e) => setSettleMethod(e.target.value)}
-                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+          return (
+            <div className="space-y-4">
+              <div
+                className={`rounded-xl p-4 border text-xs space-y-1.5 ${
+                  isExtra
+                    ? 'bg-amber-500/10 border-amber-500/35'
+                    : 'bg-[#161a38] border-purple-500/25'
+                }`}
               >
-                <option value="Efectivo">Efectivo</option>
-                <option value="Transferencia">Transferencia</option>
-              </select>
-            </div>
+                {isExtra ? (
+                  <>
+                    <div className="flex justify-between text-amber-100">
+                      <span>
+                        Domis Extra incluidos ({settleCourierData.payableExtraOrders.length}):
+                      </span>
+                      <span className="font-bold">
+                        {formatCOP(settleCourierData.totalDomisExtra)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-amber-200/80 pt-1">
+                      Los turnos y domicilios regulares de la semana permanecen intactos para su liquidación semanal.
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex justify-between text-slate-300">
+                      <span>Turnos 18:00–23:59 ({settleCourierData.nocheCount}):</span>
+                      <span>
+                        {formatCOP(
+                          settleCourierData.unsettledShifts
+                            .filter((s) => s.tipoTurno === 'NOCHE_18_24')
+                            .reduce((a, b) => a + (Number(b.valorTurno) || 0), 0)
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-300">
+                      <span>Turnos 00:00–06:00 ({settleCourierData.madrugadaCount}):</span>
+                      <span>
+                        {formatCOP(
+                          settleCourierData.unsettledShifts
+                            .filter((s) => s.tipoTurno === 'MADRUGADA_00_06')
+                            .reduce((a, b) => a + (Number(b.valorTurno) || 0), 0)
+                        )}
+                      </span>
+                    </div>
+                    <div className="flex justify-between text-slate-300">
+                      <span>
+                        Domicilios de turno ({settleCourierData.payableRegularOrders.length}):
+                      </span>
+                      <span>{formatCOP(settleCourierData.totalDomiciliosRegulares)}</span>
+                    </div>
+                    {settleCourierData.payableExtraOrders.length > 0 && (
+                      <p className="text-[11px] text-amber-300 pt-1">
+                        Nota: {settleCourierData.payableExtraOrders.length} Domi(s) Extra (
+                        {formatCOP(settleCourierData.totalDomisExtra)}) no se mezclan aquí y siguen aparte.
+                      </p>
+                    )}
+                  </>
+                )}
+                {targetExcluded.length > 0 && (
+                  <div className="flex justify-between text-slate-400">
+                    <span>Domicilios borrados por administrador (excluidos):</span>
+                    <span>{targetExcluded.length}</span>
+                  </div>
+                )}
+                <div className="flex justify-between text-base font-black text-orange-400 border-t border-purple-500/20 pt-2">
+                  <span>TOTAL A PAGAR:</span>
+                  <span>{formatCOP(targetTotal)}</span>
+                </div>
+              </div>
 
-            <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-xs text-slate-200">
-              Al confirmar, este pago se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
-              <strong>Gasto Operativo (Nómina / Domiciliarios)</strong>.
-            </div>
+              <div>
+                <label className="text-xs text-slate-400 block mb-1">Medio de Pago</label>
+                <select
+                  value={settleMethod}
+                  onChange={(e) => setSettleMethod(e.target.value)}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                >
+                  <option value="Efectivo">Efectivo</option>
+                  <option value="Transferencia">Transferencia</option>
+                </select>
+              </div>
 
-            <div>
-              <label className="text-xs text-slate-400 block mb-1">Notas (Opcional)</label>
-              <input
-                type="text"
-                value={settleNotes}
-                onChange={(e) => setSettleNotes(e.target.value)}
-                placeholder="Ej: Pago semana 1, ajuste caja..."
-                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-              />
-            </div>
+              <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-xs text-slate-200">
+                Al confirmar, este pago se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
+                <strong>
+                  {isExtra ? 'Gasto Operativo (Domis Extra del día)' : 'Gasto Operativo (Nómina Semanal)'}
+                </strong>
+                .
+              </div>
 
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleConfirmSettlement}
-              className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white font-bold rounded-xl"
-            >
-              {busy ? 'Liquidando...' : 'Confirmar Liquidación y Pago'}
-            </button>
-          </div>
-        )}
+              <div>
+                <label className="text-xs text-slate-400 block mb-1">Notas (Opcional)</label>
+                <input
+                  type="text"
+                  value={settleNotes}
+                  onChange={(e) => setSettleNotes(e.target.value)}
+                  placeholder={isExtra ? 'Ej: Pago domis extra del día...' : 'Ej: Pago semana 1, ajuste caja...'}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleConfirmSettlement}
+                className={`w-full py-3 disabled:opacity-50 text-white font-bold rounded-xl ${
+                  isExtra
+                    ? 'bg-amber-600 hover:bg-amber-500'
+                    : 'bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400'
+                }`}
+              >
+                {busy
+                  ? 'Liquidando...'
+                  : isExtra
+                    ? 'Confirmar Pago Domis Extra'
+                    : 'Confirmar Liquidación Semanal'}
+              </button>
+            </div>
+          );
+        })()}
       </Modal>
 
       <ConfirmModal

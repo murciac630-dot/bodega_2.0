@@ -345,6 +345,9 @@ service cloud.firestore {
         let prevEstado = resource.data.get('estado', '');
         let isConfirming = d.get('estado', '') == 'Entregado' && prevEstado != 'Entregado';
         let addingProof = d.get('tieneSoportePago', false) == true && resource.data.get('tieneSoportePago', false) != true;
+        let transferAmt = ('montoRecibidoTransferenciaEntrega' in d)
+          ? numOrZero(d.montoRecibidoTransferenciaEntrega)
+          : (d.get('medioRecibidoEntrega', '') == 'Transferencia' ? numOrZero(d.get('valorRecibidoEntrega', 0)) : 0);
         return d.get('estado', '') != 'Anulado'
           && d.get('ultimoCambioPorId', '') == request.auth.uid
           && !changed.hasAny(['liquidacionId', 'domicilioExcluido', 'fechaAnulacion', 'anuladoPor'])
@@ -359,30 +362,33 @@ service cloud.firestore {
                   'items', 'productIds', 'stockReductions',
                   'domiciliarioId', 'domiciliario', 'domicilioCosto',
                   'domicilioCostoReferencia', 'costoDomicilioDespacho',
-                  'tipoEntrega', 'deliveryAppPago'
+                  'tipoEntrega', 'deliveryAppPago', 'esDomiExtra'
                 ]))
           )
           && (!('notasEntrega' in changed) || isValidOptionalString(d.get('notasEntrega', null), 500))
           && (!('observaciones' in changed) || isValidOptionalString(d.get('observaciones', null), 500))
           && (!addingProof || hasPaymentProof(targetOrderId))
           && (!isConfirming || (resource.data.get('tipoEntrega', '') in ['DELIVERY_APP', 'RETIRO_BODEGA']
-            && (d.get('medioRecibidoEntrega', '') != 'Transferencia'
-              || numOrZero(d.get('valorRecibidoEntrega', 0)) == 0
-              || hasPaymentProof(targetOrderId))));
+            && (transferAmt == 0 || hasPaymentProof(targetOrderId))));
       }
 
       function courierDeliveryValid(targetOrderId, d) {
-        return d.get('ordenRuta', null) == null
+        let transferAmt = ('montoRecibidoTransferenciaEntrega' in d)
+          ? numOrZero(d.montoRecibidoTransferenciaEntrega)
+          : (d.get('medioRecibidoEntrega', '') == 'Transferencia' ? numOrZero(d.get('valorRecibidoEntrega', 0)) : 0);
+        return resource.data.get('estado', '') == 'En Ruta'
+          && d.get('ordenRuta', null) == null
           && d.get('movimientoEntregaId', null) is string
           && numOrZero(d.get('valorRecibidoEntrega', 0)) >= 0
+          && numOrZero(d.get('montoRecibidoEfectivoEntrega', 0)) >= 0
+          && numOrZero(d.get('montoRecibidoTransferenciaEntrega', 0)) >= 0
           && numOrZero(d.get('excedenteSaldoAFavor', 0)) >= 0
           && numOrZero(d.get('recaudoEfectivoEntrega', 0)) >= 0
-          && numOrZero(d.get('montoPagado', 0)) + 1 >= numOrZero(resource.data.get('montoPagado', 0))
+          && (d.get('novedadPendiente', false) == true
+            || numOrZero(d.get('montoPagado', 0)) + 1 >= numOrZero(resource.data.get('montoPagado', 0)))
           && numOrZero(d.get('saldoPendiente', 0)) <= numOrZero(resource.data.get('saldoPendiente', 0)) + 1
           && isValidOptionalString(d.get('notasEntrega', null), 500)
-          && (d.get('medioRecibidoEntrega', '') != 'Transferencia'
-            || numOrZero(d.get('valorRecibidoEntrega', 0)) == 0
-            || hasPaymentProof(targetOrderId));
+          && (transferAmt == 0 || hasPaymentProof(targetOrderId));
       }
 
       function courierCanUpdateOrder(targetOrderId, d) {
@@ -398,7 +404,7 @@ service cloud.firestore {
             'subtotal', 'descuentoTarifa', 'descuentoUnico', 'motivoDescuento',
             'total', 'totalACobrar', 'costoTotalMercancia', 'saldoAFavorAplicado',
             'clienteId', 'clienteNombre', 'clienteDireccion', 'clienteTelefono',
-            'ubicacionUrl', 'observaciones', 'tipoEntrega', 'deliveryAppPago',
+            'ubicacionUrl', 'observaciones', 'tipoEntrega', 'deliveryAppPago', 'esDomiExtra',
             'liquidacionId', 'domicilioExcluido', 'fechaAnulacion', 'anuladoPor', 'reparto'
           ])
           && (
@@ -544,14 +550,15 @@ service cloud.firestore {
       // Requires caller to verify exists(orderPath) first.
       function courierOwnsMovementOrder(orderPath) {
         let ord = get(orderPath).data;
-        return ord.get('domiciliarioId', '') == request.auth.uid;
+        return ord.get('domiciliarioId', '') == request.auth.uid
+          && ord.get('estado', '') in ['Pendiente', 'En Ruta'];
       }
 
       function courierCanCreateMovement(d) {
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('referenciaId', null)));
         return d.get('rol', '') == 'Domiciliario'
-          && d.monto >= 0
-          && d.get('tipo', '') in ['ENTREGA_CONFIRMADA', 'ABONO_CLIENTE', 'SALDO_A_FAVOR']
+          && d.get('tipo', '') in ['ENTREGA_CONFIRMADA', 'ABONO_CLIENTE', 'SALDO_A_FAVOR', 'AJUSTE_PEDIDO']
+          && (d.get('tipo', '') == 'AJUSTE_PEDIDO' || d.monto >= 0)
           && d.get('referenciaId', null) is string
           && exists(orderPath)
           && courierOwnsMovementOrder(orderPath);
@@ -701,6 +708,7 @@ service cloud.firestore {
           && d.totalDomicilios >= 0
           && d.get('totalPagar', -1) is number
           && d.totalPagar >= 0
+          && (!('tipoLiquidacion' in d) || d.tipoLiquidacion in ['SEMANAL', 'DOMI_EXTRA'])
           && (!('shiftIds' in d) || d.shiftIds == null || (d.shiftIds is list && d.shiftIds.size() <= 500))
           && (!('orderIds' in d) || d.orderIds == null || (d.orderIds is list && d.orderIds.size() <= 500))
           && (!('excludedOrderIds' in d) || d.excludedOrderIds == null || (d.excludedOrderIds is list && d.excludedOrderIds.size() <= 500))

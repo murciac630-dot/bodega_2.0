@@ -165,13 +165,25 @@ export const buildActivityLogPayload = ({
   };
 };
 
+let activityLogPermissionWarned = false;
+
 export const logSystemActivity = async (params) => {
   if (!params?.operator?.id && !params?.operator?.uid) return null;
   try {
     const payload = buildActivityLogPayload(params);
     await addDoc(getColRef('activityLogs'), payload);
+    activityLogPermissionWarned = false;
     return payload;
   } catch (err) {
+    if (err?.code === 'permission-denied') {
+      if (!activityLogPermissionWarned) {
+        activityLogPermissionWarned = true;
+        console.warn(
+          'Historial de tiempos (activityLogs) pendiente de permisos en Firestore Rules. Publica firestore.rules en Firebase Console.'
+        );
+      }
+      return null;
+    }
     console.warn('No fue posible registrar historial de tiempos:', err?.message || err);
     return null;
   }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { doc, setDoc, writeBatch } from 'firebase/firestore';
-import { db, getColRef, getDocRef } from '../firebase';
+import { doc, setDoc, updateDoc } from 'firebase/firestore';
+import { getColRef, getDocRef } from '../firebase';
 import { SHIFT_TYPES, formatFirestoreError, getBogotaDateKey } from '../utils';
-import { buildActivityLogPayload, captureCurrentPosition } from '../utils/activityLog';
+import { captureCurrentPosition, logSystemActivity } from '../utils/activityLog';
 
 const MIN_WRITE_INTERVAL_MS = 1000;
 const POLL_HEARTBEAT_MS = 2000;
@@ -281,10 +281,8 @@ export function useCourierShiftAndLocation({
         }
         const nowIso = new Date().toISOString();
         const shiftRef = doc(getColRef('shifts'));
-        const logRef = doc(getColRef('activityLogs'));
-        const batch = writeBatch(db);
 
-        batch.set(shiftRef, {
+        await setDoc(shiftRef, {
           domiciliarioId: user.uid,
           domiciliarioNombre: activeOperator.nombre,
           tipoTurno,
@@ -296,23 +294,18 @@ export function useCourierShiftAndLocation({
           fechaClave: getBogotaDateKey()
         });
 
-        batch.set(
-          logRef,
-          buildActivityLogPayload({
-            operator: activeOperator,
-            accion: 'INICIO_TURNO',
-            categoria: 'GPS_DOMICILIARIO',
-            descripcion: `Inicio de turno ${meta.shortLabel} registrado por ${activeOperator.nombre}`,
-            referenciaId: shiftRef.id,
-            referenciaCodigo: meta.shortLabel,
-            coords,
-            gpsEstado,
-            config,
-            fecha: nowIso
-          })
-        );
-
-        await batch.commit();
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'INICIO_TURNO',
+          categoria: 'GPS_DOMICILIARIO',
+          descripcion: `Inicio de turno ${meta.shortLabel} registrado por ${activeOperator.nombre}`,
+          referenciaId: shiftRef.id,
+          referenciaCodigo: meta.shortLabel,
+          coords,
+          gpsEstado,
+          config,
+          fecha: nowIso
+        });
         showToast(
           coords
             ? `Turno ${meta.shortLabel} iniciado. Ubicación y GPS en vivo activados.`
@@ -338,28 +331,24 @@ export function useCourierShiftAndLocation({
       });
       const nowIso = new Date().toISOString();
       const shiftLabel = SHIFT_TYPES[activeShift.tipoTurno]?.shortLabel || activeShift.tipoTurno;
-      const batch = writeBatch(db);
 
-      batch.update(getDocRef('shifts', activeShift.id), {
+      await updateDoc(getDocRef('shifts', activeShift.id), {
         estado: 'FINALIZADO',
         finAt: nowIso
       });
-      batch.set(
-        doc(getColRef('activityLogs')),
-        buildActivityLogPayload({
-          operator: activeOperator,
-          accion: 'FIN_TURNO',
-          categoria: 'GPS_DOMICILIARIO',
-          descripcion: `Fin de turno ${shiftLabel} registrado por ${activeOperator?.nombre || ''}`,
-          referenciaId: activeShift.id,
-          referenciaCodigo: shiftLabel,
-          coords,
-          gpsEstado,
-          config,
-          fecha: nowIso
-        })
-      );
-      await batch.commit();
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'FIN_TURNO',
+        categoria: 'GPS_DOMICILIARIO',
+        descripcion: `Fin de turno ${shiftLabel} registrado por ${activeOperator?.nombre || ''}`,
+        referenciaId: activeShift.id,
+        referenciaCodigo: shiftLabel,
+        coords,
+        gpsEstado,
+        config,
+        fecha: nowIso
+      });
 
       stopGpsWatch();
       await markLocationInactive();

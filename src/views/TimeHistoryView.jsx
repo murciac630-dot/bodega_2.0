@@ -2,13 +2,17 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
+  AlertTriangle,
   Building2,
+  Check,
   Clock,
+  Copy,
   Download,
   ExternalLink,
   History,
   MapPin,
   Navigation,
+  RefreshCw,
   Search
 } from 'lucide-react';
 import {
@@ -95,7 +99,47 @@ const CATEGORIES = [
   { value: 'SESION', label: 'Sesiones' }
 ];
 
-export default function TimeHistoryView({ activityLogs = [], staff = [], config = {}, showToast }) {
+const ACTIVITY_LOGS_RULE_SNIPPET = `    match /activityLogs/{logId} {
+      function isValidActivityLog(expectedRole) {
+        let d = request.resource.data;
+        return d.keys().size() <= 20
+          && validStringLength(d.get('accion', ''), 1, 60)
+          && validStringLength(d.get('categoria', ''), 1, 40)
+          && validStringLength(d.get('descripcion', ''), 1, 500)
+          && d.get('usuarioId', '') == request.auth.uid
+          && validStringLength(d.get('usuarioNombre', ''), 1, 120)
+          && d.get('rol', '') == expectedRole
+          && validStringLength(d.get('fecha', ''), 10, 40)
+          && isValidOptionalString(d.get('referenciaId', null), 128)
+          && isValidOptionalString(d.get('referenciaCodigo', null), 80)
+          && isValidOptionalString(d.get('gpsEstado', null), 30)
+          && isValidOptionalString(d.get('detalleUbicacion', null), 200)
+          && (!('lat' in d) || d.lat == null || (d.lat is number && d.lat >= -90 && d.lat <= 90))
+          && (!('lng' in d) || d.lng == null || (d.lng is number && d.lng >= -180 && d.lng <= 180))
+          && (!('accuracy' in d) || d.accuracy == null || (d.accuracy is number && d.accuracy >= 0))
+          && (!('distanciaCentroMetros' in d) || d.distanciaCentroMetros == null || (d.distanciaCentroMetros is number && d.distanciaCentroMetros >= 0))
+          && (!('enCentroDespacho' in d) || d.enCentroDespacho == null || d.enCentroDespacho is bool);
+      }
+
+      function canCreateActivityLog() {
+        let role = callerRole();
+        return role in ['Administrador', 'Despachador', 'Domiciliario']
+          && isValidActivityLog(role);
+      }
+
+      allow read: if callerRole() == 'Administrador';
+      allow create: if canCreateActivityLog();
+      allow update, delete: if false;
+    }`;
+
+export default function TimeHistoryView({
+  activityLogs = [],
+  staff = [],
+  config = {},
+  showToast,
+  permissionDenied = false,
+  onRetrySync
+}) {
   const [subTab, setSubTab] = useState('ALL');
   const [periodFilter, setPeriodFilter] = useState('7D');
   const [roleFilter, setRoleFilter] = useState('ALL');
@@ -105,6 +149,18 @@ export default function TimeHistoryView({ activityLogs = [], staff = [], config 
   const [search, setSearch] = useState('');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [selectedGpsLogId, setSelectedGpsLogId] = useState(null);
+  const [copiedRule, setCopiedRule] = useState(false);
+
+  const handleCopyRule = async () => {
+    try {
+      await navigator.clipboard.writeText(ACTIVITY_LOGS_RULE_SNIPPET);
+      setCopiedRule(true);
+      showToast?.('Regla de activityLogs copiada al portapapeles');
+      setTimeout(() => setCopiedRule(false), 2500);
+    } catch {
+      showToast?.('Copia la regla desde el archivo firestore.rules del proyecto', 'warning');
+    }
+  };
 
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
@@ -387,6 +443,48 @@ export default function TimeHistoryView({ activityLogs = [], staff = [], config 
           </button>
         </div>
       </div>
+
+      {permissionDenied && (
+        <div className="bg-amber-500/10 border border-amber-500/35 rounded-2xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5">
+            <div className="p-2 rounded-xl bg-amber-500/20 text-amber-300 shrink-0">
+              <AlertTriangle className="w-5 h-5" />
+            </div>
+            <div className="space-y-1">
+              <p className="font-bold text-amber-200">
+                Permisos de Firestore pendientes para <span className="font-mono">activityLogs</span>
+              </p>
+              <p className="text-amber-100/80">
+                Las reglas publicadas en Firebase Console aún no incluyen la colección{' '}
+                <span className="font-mono font-semibold">activityLogs</span>. Publica el archivo{' '}
+                <span className="font-mono font-semibold">firestore.rules</span> en{' '}
+                <strong>Firestore Database → Rules</strong> (o ejecuta{' '}
+                <span className="font-mono">firebase deploy --only firestore:rules</span>) para habilitar
+                el historial de tiempos. Las demás operaciones del ERP siguen funcionando con normalidad.
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyRule}
+              className="px-3 py-2 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-amber-400/35 text-amber-200 font-bold inline-flex items-center gap-1.5"
+            >
+              {copiedRule ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+              {copiedRule ? 'Regla copiada' : 'Copiar regla'}
+            </button>
+            {onRetrySync && (
+              <button
+                type="button"
+                onClick={onRetrySync}
+                className="px-3 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Reintentar
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       <div className="bg-[#0f1229] border border-purple-500/25 rounded-2xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
         <div className="flex items-center gap-2.5">

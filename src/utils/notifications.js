@@ -103,6 +103,28 @@ const showBrowserNotification = async (title, options) => {
     ...options
   };
 
+  const dispatchFallbackClick = (notifData) => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.focus();
+      window.dispatchEvent(
+        new CustomEvent('ferco-open-order', {
+          detail: notifData || { tab: 'deliveries', orderId: null }
+        })
+      );
+    } catch {
+      // Ignore focus/event errors
+    }
+  };
+
+  const openWindowNotification = () => {
+    const n = new Notification(title, finalOptions);
+    n.onclick = () => {
+      n.close();
+      dispatchFallbackClick(finalOptions.data);
+    };
+  };
+
   try {
     if ('serviceWorker' in navigator) {
       const reg = await Promise.race([
@@ -114,10 +136,10 @@ const showBrowserNotification = async (title, options) => {
         return;
       }
     }
-    new Notification(title, finalOptions);
+    openWindowNotification();
   } catch {
     try {
-      new Notification(title, finalOptions);
+      openWindowNotification();
     } catch {
       // Ignore notification display errors
     }
@@ -148,11 +170,19 @@ export const notifyNewOrderAssigned = async (order) => {
   const stopPrefix = Number(order.ordenRuta) > 0 ? `Parada #${order.ordenRuta} · ` : '';
   const title = `Nuevo pedido asignado: ${order.consecutivo || ''}`.trim();
   const body = `${stopPrefix}${order.clienteNombre || 'Cliente'} · ${order.clienteDireccion || 'Sin dirección'}`;
+  const orderId = order.id || null;
   await showBrowserNotification(title, {
     body,
     tag: `order-${order.id || order.consecutivo || 'new'}`,
     vibrate: [220, 100, 220],
-    renotify: true
+    renotify: true,
+    data: {
+      tab: 'deliveries',
+      orderId,
+      url: orderId
+        ? `./?tab=deliveries&orderId=${encodeURIComponent(orderId)}`
+        : './?tab=deliveries'
+    }
   });
 };
 
@@ -191,11 +221,19 @@ export const notifyCourierOrderEvent = async (order, kind) => {
     }
   }
 
+  const orderId = order.id || null;
   await showBrowserNotification(title, {
     body,
     tag: `courier-event-${kind}-${order.id || order.consecutivo || 'upd'}`,
     vibrate: [180, 90, 180],
-    renotify: true
+    renotify: true,
+    data: {
+      tab: 'deliveries',
+      orderId,
+      url: orderId
+        ? `./?tab=deliveries&orderId=${encodeURIComponent(orderId)}`
+        : './?tab=deliveries'
+    }
   });
 };
 
@@ -242,11 +280,19 @@ export const notifyStaffOrderUpdate = async (order, kind = 'ESTADO') => {
     body = `${order.domiciliario || 'Domiciliario'} entregó a ${order.clienteNombre || 'Cliente'} · Recibido: ${formatCOP(order.valorRecibidoEntrega ?? 0)} (${order.medioRecibidoEntrega || order.medioPago || 'Efectivo'})`;
   }
 
+  const orderId = order.id || null;
   await showBrowserNotification(title, {
     body,
     tag: `staff-${kind}-${order.id || order.consecutivo || 'upd'}`,
     vibrate: isNovelty ? [300, 120, 300, 120, 300] : [180, 80, 180],
-    renotify: true
+    renotify: true,
+    data: {
+      tab: 'deliveries',
+      orderId,
+      url: orderId
+        ? `./?tab=deliveries&orderId=${encodeURIComponent(orderId)}`
+        : './?tab=deliveries'
+    }
   });
 };
 

@@ -6,13 +6,14 @@ import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
   calculatePosTotals,
+  compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
   isActiveDeliveryOrder,
   nextConsecutivo,
   sanitizeLocationUrl
 } from '../utils';
-import { buildActivityLogPayload } from '../utils/activityLog';
+import { logSystemActivity } from '../utils/activityLog';
 
 const isInventoryCartItem = (item) =>
   Boolean(item && !item.esManual && item.productId && !String(item.productId).startsWith('manual_'));
@@ -46,6 +47,7 @@ export default function EditOrderModal({
 
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [domicilioCosto, setDomicilioCosto] = useState('0');
+  const [esDomiExtra, setEsDomiExtra] = useState(false);
   const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
   const [cobrarDomicilioDeliveryApp, setCobrarDomicilioDeliveryApp] = useState(true);
   const [deliveryAppMedioGasto, setDeliveryAppMedioGasto] = useState('Efectivo');
@@ -85,6 +87,7 @@ export default function EditOrderModal({
         ? '__DELIVERY_APP__'
         : order.domiciliarioId || '';
     setDomiciliarioId(courierKey);
+    setEsDomiExtra(Boolean(order.esDomiExtra && courierKey && courierKey !== '__DELIVERY_APP__'));
     const refDomCost =
       order.domicilioCostoReferencia !== undefined
         ? Number(order.domicilioCostoReferencia) || 0
@@ -118,7 +121,7 @@ export default function EditOrderModal({
   );
 
   const activeProducts = useMemo(
-    () => products.filter((product) => product.activo !== false),
+    () => products.filter((product) => product.activo !== false).sort(compareProductsBySkuAsc),
     [products]
   );
 
@@ -344,7 +347,7 @@ export default function EditOrderModal({
       const orderRef = getDocRef('orders', order.id);
       const adjustMovRef = doc(getColRef('movements'));
       const gastoDeltaMovRef = doc(getColRef('movements'));
-      const logRef = doc(getColRef('activityLogs'));
+      let logMeta = null;
 
       await runTransaction(db, async (tx) => {
         const liveOrderSnap = await tx.get(orderRef);
@@ -654,6 +657,7 @@ export default function EditOrderModal({
           deliveryAppPago: isDeliveryApp ? deliveryAppPago : null,
           domiciliarioId: assignedCourier ? assignedCourier.id : null,
           domiciliario: domiciliarioNombre,
+          esDomiExtra: Boolean(assignedCourier && esDomiExtra),
           ordenRuta: nextOrderRoutePos,
           total: liveTotals.totalFinal,
           saldoAFavorAplicado: liveTotals.saldoAFavorAplicado,
@@ -728,20 +732,24 @@ export default function EditOrderModal({
           });
         }
 
-        tx.set(
-          logRef,
-          buildActivityLogPayload({
-            operator: activeOperator,
-            accion: 'DESPACHO_EDITADO',
-            categoria: 'DESPACHOS',
-            descripcion: `Edición de despacho ${liveOrder.consecutivo} (${cleanClientName}) · Total: ${formatCOP(liveTotals.totalFinal)}`,
-            referenciaId: orderRef.id,
-            referenciaCodigo: liveOrder.consecutivo,
-            config,
-            fecha: nowIso
-          })
-        );
+        logMeta = {
+          consecutivo: liveOrder.consecutivo,
+          totalFinal: liveTotals.totalFinal
+        };
       });
+
+      if (logMeta) {
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'DESPACHO_EDITADO',
+          categoria: 'DESPACHOS',
+          descripcion: `Edición de despacho ${logMeta.consecutivo} (${cleanClientName}) · Total: ${formatCOP(logMeta.totalFinal)}`,
+          referenciaId: orderRef.id,
+          referenciaCodigo: logMeta.consecutivo,
+          config,
+          fecha: nowIso
+        });
+      }
 
       showToast(`Entrega ${order.consecutivo} editada y actualizada`);
       onClose();
@@ -920,6 +928,7 @@ export default function EditOrderModal({
               <option value="">Agregar producto del inventario...</option>
               {activeProducts.map((p) => (
                 <option key={p.id} value={p.id}>
+                  {p.sku ? `[${p.sku}] ` : ''}
                   {p.nombre} · {formatCOP(p.precio)} (Disp: {getAvailableLimitForProduct(p.id)})
                 </option>
               ))}
@@ -983,7 +992,11 @@ export default function EditOrderModal({
             <label className="text-slate-400 font-semibold block mb-1">Domiciliario / Tipo entrega</label>
             <select
               value={domiciliarioId}
-              onChange={(e) => setDomiciliarioId(e.target.value)}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setDomiciliarioId(nextId);
+                if (!nextId || nextId === '__DELIVERY_APP__') setEsDomiExtra(false);
+              }}
               className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-white"
             >
               <option value="">Retiro en Bodega</option>
@@ -1007,6 +1020,25 @@ export default function EditOrderModal({
             />
           </div>
         </div>
+
+        {assignedCourier && (
+          <label className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={esDomiExtra}
+              onChange={(e) => setEsDomiExtra(e.target.checked)}
+              className="mt-0.5 accent-amber-500 w-4 h-4 shrink-0"
+            />
+            <span className="space-y-0.5">
+              <span className="block font-bold text-amber-200">
+                DOMI EXTRA (Fuera de turno)
+              </span>
+              <span className="block text-[11px] text-amber-100/80">
+                Se liquidará de forma independiente en el pago diario de Domis Extra, sin mezclarse con los turnos ni domicilios de la semana.
+              </span>
+            </span>
+          </label>
+        )}
 
         {isDeliveryApp && (
           <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 space-y-2">

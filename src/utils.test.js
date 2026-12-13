@@ -7,6 +7,7 @@ import {
   buildClientWhatsAppChatUrl,
   buildCsvContent,
   buildMapsDirectionsUrl,
+  buildMapsRouteFromOriginUrl,
   buildWhatsAppReceiptText,
   buildWhatsAppUrl,
   calcularRepartoFinanciero,
@@ -15,6 +16,7 @@ import {
   calculatePosTotals,
   compareByDateDesc,
   compareOrdersForDeliveryRoute,
+  compareProductsBySkuAsc,
   computeCourierRouteMap,
   computeFinancialKpis,
   escapeHtml,
@@ -23,6 +25,7 @@ import {
   formatDateTimeWithSeconds,
   formatDistanceMeters,
   formatFirestoreError,
+  formatShiftDateWithWeekday,
   getCourierDeliveryInstruction,
   getDefaultShiftType,
   getMondayOfWeek,
@@ -920,5 +923,73 @@ describe('v2.8 utilities: WhatsApp, GPS Geocerca, Timestamps y Productos Manuale
     });
     expect(outside.enCentroDespacho).toBe(false);
     expect(outside.distanciaCentroMetros).toBeGreaterThan(1000);
+  });
+
+  it('ordena productos por SKU de forma ascendente (natural) dejando sin SKU al final', () => {
+    const unsorted = [
+      { id: '1', sku: 'MED-10', nombre: 'Zeta' },
+      { id: '2', sku: '', nombre: 'Beta Sin SKU' },
+      { id: '3', sku: 'MED-2', nombre: 'Alfa' },
+      { id: '4', sku: 'ALM-1', nombre: 'Omega' },
+      { id: '5', sku: null, nombre: 'Alfa Sin SKU' },
+      { id: '6', sku: 'MED-2', nombre: 'Aaa Duplicado' }
+    ];
+    const sorted = [...unsorted].sort(compareProductsBySkuAsc);
+    expect(sorted.map((p) => p.id)).toEqual(['4', '6', '3', '1', '5', '2']);
+  });
+
+  it('separa Domis Extra de domicilios regulares en calculateCourierSettlement', () => {
+    const res = calculateCourierSettlement({
+      courierId: 'dom1',
+      shifts: [
+        { id: 's1', domiciliarioId: 'dom1', tipoTurno: 'NOCHE_18_24', valorTurno: 50000, estado: 'FINALIZADO' }
+      ],
+      orders: [
+        { id: 'reg1', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 5000, esDomiExtra: false },
+        { id: 'ext1', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 8000, esDomiExtra: true },
+        { id: 'ext2', domiciliarioId: 'dom1', estado: 'En Ruta', domicilioCosto: 6000, esDomiExtra: true },
+        { id: 'extExcl', domiciliarioId: 'dom1', estado: 'Entregado', domicilioCosto: 7000, esDomiExtra: true, domicilioExcluido: true }
+      ]
+    });
+
+    expect(res.payableRegularOrders.map((o) => o.id)).toEqual(['reg1']);
+    expect(res.payableExtraOrders.map((o) => o.id)).toEqual(['ext1', 'ext2']);
+    expect(res.excludedExtraOrders.map((o) => o.id)).toEqual(['extExcl']);
+    expect(res.totalDomiciliosRegulares).toBe(5000);
+    expect(res.totalDomisExtra).toBe(14000);
+    expect(res.totalPagarSemana).toBe(55000);
+    expect(res.totalPagarDomisExtra).toBe(14000);
+    expect(res.totalPagar).toBe(69000);
+  });
+
+  it('construye ruta de Google Maps en modo Cómo llegar desde posición actual del domiciliario', () => {
+    const origin = { lat: 3.436628, lng: -76.54529 };
+    const fromCoordsUrl = buildMapsRouteFromOriginUrl(
+      'https://www.google.com/maps?q=3.4516,-76.5320',
+      'Calle 5 # 10-20',
+      origin
+    );
+    expect(fromCoordsUrl).toContain('https://www.google.com/maps/dir/?api=1');
+    expect(fromCoordsUrl).toContain('origin=3.436628,-76.54529');
+    expect(fromCoordsUrl).toContain('destination=3.4516%2C-76.5320');
+    expect(fromCoordsUrl).toContain('travelmode=driving');
+
+    const fromAddress = buildMapsRouteFromOriginUrl('', 'Calle 10 # 5-20, Cali', origin);
+    expect(fromAddress).toContain('origin=3.436628,-76.54529');
+    expect(fromAddress).toContain('destination=Calle%2010%20%23%205-20%2C%20Cali');
+
+    const noDestination = buildMapsRouteFromOriginUrl('', 'Retiro en Bodega', origin);
+    expect(noDestination).toBeNull();
+  });
+
+  it('formatea fecha de turno con día de la semana (fechaClave e ISO)', () => {
+    const friday = formatShiftDateWithWeekday({ fechaClave: '2026-12-11' });
+    expect(friday.weekday.toLowerCase()).toContain('viernes');
+    expect(friday.label.toLowerCase()).toContain('viernes');
+    expect(friday.dateText).toContain('2026');
+
+    const sunday = formatShiftDateWithWeekday({ inicioAt: '2026-12-13T18:00:00-05:00' });
+    expect(sunday.weekday.toLowerCase()).toContain('domingo');
+    expect(sunday.label.toLowerCase()).toContain('domingo');
   });
 });

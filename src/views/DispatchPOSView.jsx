@@ -8,13 +8,14 @@ import {
   calcularRepartoFinanciero,
   calculatePosTotals,
   compareOrdersForDeliveryRoute,
+  compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
   isActiveDeliveryOrder,
   nextConsecutivo,
   sanitizeLocationUrl
 } from '../utils';
-import { buildActivityLogPayload } from '../utils/activityLog';
+import { logSystemActivity } from '../utils/activityLog';
 import { compressPaymentProofImage } from '../utils/imageProof';
 
 export default function DispatchPOSView({
@@ -39,6 +40,7 @@ export default function DispatchPOSView({
   const [manualProdQty, setManualProdQty] = useState('1');
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [domicilioCosto, setDomicilioCosto] = useState(0);
+  const [esDomiExtra, setEsDomiExtra] = useState(false);
   const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
   const [cobrarDomicilioDeliveryApp, setCobrarDomicilioDeliveryApp] = useState(true);
   const [deliveryAppMedioGasto, setDeliveryAppMedioGasto] = useState('Efectivo');
@@ -96,13 +98,15 @@ export default function DispatchPOSView({
 
   const filteredProducts = useMemo(() => {
     const queryText = searchProd.trim().toLowerCase();
-    return products.filter(
-      (p) =>
-        p.activo !== false &&
-        (!queryText ||
-          p.nombre.toLowerCase().includes(queryText) ||
-          (p.sku || '').toLowerCase().includes(queryText))
-    );
+    return products
+      .filter(
+        (p) =>
+          p.activo !== false &&
+          (!queryText ||
+            p.nombre.toLowerCase().includes(queryText) ||
+            (p.sku || '').toLowerCase().includes(queryText))
+      )
+      .sort(compareProductsBySkuAsc);
   }, [products, searchProd]);
 
   const totals = useMemo(
@@ -156,6 +160,7 @@ export default function DispatchPOSView({
       setPosicionRuta(count + 1);
     } else {
       setPosicionRuta(1);
+      setEsDomiExtra(false);
     }
   };
 
@@ -354,7 +359,6 @@ export default function DispatchPOSView({
       const nowIso = new Date().toISOString();
       const orderRef = doc(getColRef('orders'));
       const movRef = doc(getColRef('movements'));
-      const logRef = doc(getColRef('activityLogs'));
       const gastoDomiRef =
         isDeliveryApp && deliveryAppPago === 'DESPACHO' && totals.costoDomicilioDespacho > 0
           ? doc(getColRef('movements'))
@@ -516,6 +520,7 @@ export default function DispatchPOSView({
           despachador: activeOperator.nombre,
           domiciliario: domiciliarioNombre,
           domiciliarioId: assignedCourier ? assignedCourier.id : null,
+          esDomiExtra: Boolean(assignedCourier && esDomiExtra),
           despachadorId: activeOperator.id,
           movimientoId: movRef.id,
           productIds: inventoryItems.map((item) => item.productId),
@@ -608,19 +613,17 @@ export default function DispatchPOSView({
           });
         }
 
-        tx.set(
-          logRef,
-          buildActivityLogPayload({
-            operator: activeOperator,
-            accion: 'DESPACHO_CREADO',
-            categoria: 'DESPACHOS',
-            descripcion: `Despacho ${orderConsecutivo} registrado para ${finalClientName} (${formatCOP(totals.totalFinal)}) · ${domiciliarioNombre}`,
-            referenciaId: orderRef.id,
-            referenciaCodigo: orderConsecutivo,
-            config,
-            fecha: nowIso
-          })
-        );
+      });
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'DESPACHO_CREADO',
+        categoria: 'DESPACHOS',
+        descripcion: `Despacho ${orderConsecutivo} registrado para ${finalClientName} (${formatCOP(totals.totalFinal)}) · ${domiciliarioNombre}`,
+        referenciaId: orderRef.id,
+        referenciaCodigo: orderConsecutivo,
+        config,
+        fecha: nowIso
       });
 
       const createdOrder = { id: orderRef.id, ...createdOrderPayload };
@@ -631,6 +634,7 @@ export default function DispatchPOSView({
       setManualClientTelefono('');
       setManualClientDireccion('');
       setDomiciliarioId('');
+      setEsDomiExtra(false);
       setDeliveryAppPago('CLIENTE');
       setCobrarDomicilioDeliveryApp(true);
       setPosicionRuta(1);
@@ -656,9 +660,13 @@ export default function DispatchPOSView({
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
-      <div className="lg:col-span-7 space-y-4">
+      <div id="catalogo-productos" className="order-2 lg:order-1 lg:col-span-7 space-y-4 scroll-mt-20">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <h2 className="text-2xl font-extrabold text-white">Nuevo Despacho POS</h2>
+          <div>
+            <h2 className="hidden lg:block text-2xl font-extrabold text-white">Nuevo Despacho POS</h2>
+            <h3 className="lg:hidden text-lg font-extrabold text-white">Lista de Productos</h3>
+            <p className="text-[11px] text-slate-400">Ordenados por SKU (ascendente)</p>
+          </div>
           <div className="flex flex-wrap items-center gap-2 flex-1 sm:justify-end">
             <div className="relative flex-1 sm:max-w-xs min-w-[180px]">
               <Search className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
@@ -681,7 +689,7 @@ export default function DispatchPOSView({
         </div>
 
         {lastCreatedOrder && (
-          <div className="bg-emerald-500/15 border border-emerald-500/35 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="hidden lg:flex bg-emerald-500/15 border border-emerald-500/35 rounded-2xl p-3.5 flex-wrap items-center justify-between gap-3 text-xs">
             <div>
               <p className="font-bold text-emerald-300">
                 Despacho registrado: <span className="font-mono">{lastCreatedOrder.consecutivo}</span>
@@ -708,13 +716,13 @@ export default function DispatchPOSView({
             <span>
               {totalUnitsInCart} {totalUnitsInCart === 1 ? 'unidad' : 'unidades'} en despacho
             </span>
-            <span className="text-orange-300">Ir a confirmar ({formatCOP(totals.totalACobrar)}) ↓</span>
+            <span className="text-orange-300">Ir a confirmar ({formatCOP(totals.totalACobrar)}) ↑</span>
           </a>
         )}
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="space-y-2">
           {filteredProducts.length === 0 ? (
-            <div className="sm:col-span-2 bg-[#0f1229] border border-purple-500/20 rounded-2xl p-8 text-center text-sm text-slate-400 space-y-3">
+            <div className="bg-[#0f1229] border border-purple-500/20 rounded-2xl p-8 text-center text-sm text-slate-400 space-y-3">
               <p>No hay productos activos en inventario que coincidan con tu búsqueda.</p>
               <button
                 type="button"
@@ -731,17 +739,19 @@ export default function DispatchPOSView({
                 type="button"
                 onClick={() => addToCart(p)}
                 disabled={p.stock <= 0}
-                className={`text-left p-4 rounded-2xl border transition flex flex-col justify-between ${
+                className={`w-full text-left px-3.5 py-3 rounded-xl border transition flex items-center justify-between gap-3 ${
                   p.stock <= 0
                     ? 'bg-[#0f1229]/40 border-slate-800 opacity-50 cursor-not-allowed'
                     : 'bg-[#0f1229] border-purple-500/20 hover:border-purple-400/60 hover:bg-[#161a38] active:scale-[0.99]'
                 }`}
               >
-                <div>
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="text-[11px] font-mono text-purple-300">{p.sku || 'SIN-SKU'}</span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-[11px] font-mono font-bold text-purple-300 bg-purple-500/15 border border-purple-500/25 px-2 py-0.5 rounded-md shrink-0">
+                      {p.sku || 'SIN-SKU'}
+                    </span>
                     <span
-                      className={`text-xs font-bold px-2 py-0.5 rounded-full ${
+                      className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
                         p.stock <= (p.minStock || 5)
                           ? 'bg-rose-500/20 text-rose-300'
                           : 'bg-emerald-500/20 text-emerald-300'
@@ -750,11 +760,13 @@ export default function DispatchPOSView({
                       Stock: {p.stock}
                     </span>
                   </div>
-                  <p className="font-bold text-white mt-1.5">{p.nombre}</p>
+                  <p className="font-bold text-sm text-white mt-1 truncate">{p.nombre}</p>
                 </div>
-                <div className="mt-3 flex items-center justify-between">
-                  <span className="text-lg font-black text-orange-400">{formatCOP(p.precio)}</span>
-                  <span className="text-xs font-semibold text-purple-200 bg-purple-600/30 border border-purple-500/30 px-2.5 py-1 rounded-lg">
+                <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 sm:gap-3 shrink-0">
+                  <span className="text-base font-black text-orange-400 whitespace-nowrap">
+                    {formatCOP(p.precio)}
+                  </span>
+                  <span className="text-xs font-semibold text-purple-200 bg-purple-600/30 border border-purple-500/30 px-2.5 py-1 rounded-lg whitespace-nowrap">
                     + Agregar
                   </span>
                 </div>
@@ -764,8 +776,31 @@ export default function DispatchPOSView({
         </div>
       </div>
 
-      <div id="detalle-despacho" className="lg:col-span-5 scroll-mt-20">
-        <div className="bg-[#0f1229] rounded-2xl border border-purple-500/25 shadow-xl p-5 space-y-4 sticky top-6">
+      <div id="detalle-despacho" className="order-1 lg:order-2 lg:col-span-5 scroll-mt-20 space-y-4">
+        <div className="lg:hidden space-y-3">
+          <h2 className="text-2xl font-extrabold text-white">Nuevo Despacho POS</h2>
+          {lastCreatedOrder && (
+            <div className="bg-emerald-500/15 border border-emerald-500/35 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div>
+                <p className="font-bold text-emerald-300">
+                  Despacho registrado: <span className="font-mono">{lastCreatedOrder.consecutivo}</span>
+                </p>
+                <p className="text-emerald-100/80">
+                  {lastCreatedOrder.clienteNombre} · {formatCOP(lastCreatedOrder.total)}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReceiptOrder(lastCreatedOrder)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition"
+              >
+                <FileText className="w-3.5 h-3.5" /> Comprobante / Factura
+              </button>
+            </div>
+          )}
+        </div>
+
+        <div className="bg-[#0f1229] rounded-2xl border border-purple-500/25 shadow-xl p-5 space-y-4 lg:sticky lg:top-6">
           <div className="flex items-center justify-between border-b border-purple-500/15 pb-3">
             <h3 className="font-bold text-lg text-white">Detalle del Despacho</h3>
             {cart.length > 0 && (
@@ -897,6 +932,18 @@ export default function DispatchPOSView({
               ))
             )}
           </div>
+
+          <a
+            href="#catalogo-productos"
+            className="lg:hidden flex items-center justify-between px-3.5 py-2.5 rounded-xl bg-[#161a38] hover:bg-[#1d2247] border border-purple-500/30 text-xs font-bold text-purple-200 transition"
+          >
+            <span>
+              {cart.length > 0
+                ? `${totalUnitsInCart} ${totalUnitsInCart === 1 ? 'unidad' : 'unidades'} agregadas · Agregar más`
+                : 'Seleccionar productos del inventario'}
+            </span>
+            <span className="text-orange-300">Ver lista ↓</span>
+          </a>
 
           <div className="bg-orange-500/10 border border-orange-500/25 rounded-xl p-3 space-y-2">
             <label className="text-xs font-bold text-orange-300 block">
@@ -1094,6 +1141,23 @@ export default function DispatchPOSView({
                   ))}
                 </div>
               )}
+
+              <label className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/35 rounded-xl p-2.5 cursor-pointer mt-2">
+                <input
+                  type="checkbox"
+                  checked={esDomiExtra}
+                  onChange={(e) => setEsDomiExtra(e.target.checked)}
+                  className="mt-0.5 accent-amber-500 w-4 h-4 shrink-0"
+                />
+                <span className="space-y-0.5">
+                  <span className="block font-bold text-amber-200">
+                    DOMI EXTRA (Fuera de turno)
+                  </span>
+                  <span className="block text-[11px] text-amber-100/80">
+                    Se liquida aparte en el pago diario de Domis Extra, sin mezclarse con turnos ni domicilios de la semana.
+                  </span>
+                </span>
+              </label>
             </div>
           )}
 

@@ -33,6 +33,7 @@ import {
   DEFAULT_INACTIVITY_MINUTES,
   buildCsvContent,
   compareByDateDesc,
+  compareProductsBySkuAsc,
   computeFinancialKpis,
   formatCOP,
   formatDateTime,
@@ -107,8 +108,11 @@ export default function App() {
   const [settlements, setSettlements] = useState([]);
   const [schedules, setSchedules] = useState([]);
   const [activityLogs, setActivityLogs] = useState([]);
+  const [activityLogsPermissionDenied, setActivityLogsPermissionDenied] = useState(false);
+  const [activityLogsRetryTick, setActivityLogsRetryTick] = useState(0);
 
   const [activeTab, setActiveTab] = useState('dashboard');
+  const [focusedOrderId, setFocusedOrderId] = useState(null);
   const [periodFilter, setPeriodFilter] = useState('MONTH');
   const [toast, setToast] = useState(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -131,8 +135,54 @@ export default function App() {
 
   useEffect(() => {
     registerServiceWorker();
+
+    const applyNotificationTarget = (target) => {
+      if (!target) return;
+      if (target.tab) {
+        setActiveTab(target.tab);
+      } else if (target.orderId) {
+        setActiveTab('deliveries');
+      }
+      if (target.orderId) {
+        setFocusedOrderId(target.orderId);
+      }
+      setMobileMenuOpen(false);
+    };
+
+    if (typeof window !== 'undefined') {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const paramTab = params.get('tab');
+        const paramOrderId = params.get('orderId');
+        if (paramTab || paramOrderId) {
+          applyNotificationTarget({ tab: paramTab, orderId: paramOrderId });
+          window.history.replaceState({}, '', window.location.pathname);
+        }
+      } catch {
+        // Ignore URL parsing errors
+      }
+    }
+
+    const handleWindowOrderEvent = (event) => {
+      applyNotificationTarget(event?.detail);
+    };
+    const handleSwMessage = (event) => {
+      if (event?.data?.type === 'OPEN_NOTIFICATION_TARGET') {
+        applyNotificationTarget(event.data);
+      }
+    };
+
+    window.addEventListener('ferco-open-order', handleWindowOrderEvent);
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.addEventListener('message', handleSwMessage);
+    }
+
     return () => {
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+      window.removeEventListener('ferco-open-order', handleWindowOrderEvent);
+      if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.removeEventListener('message', handleSwMessage);
+      }
     };
   }, []);
 
@@ -244,7 +294,6 @@ export default function App() {
       setShifts([]);
       setSettlements([]);
       setSchedules([]);
-      setActivityLogs([]);
       knownCourierOrdersRef.current = null;
       knownStaffOrdersRef.current = null;
       knownSchedulesRef.current = null;
@@ -290,7 +339,10 @@ export default function App() {
       unsubs.push(
         onSnapshot(
           getColRef('products'),
-          (snap) => setProducts(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+          (snap) =>
+            setProducts(
+              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareProductsBySkuAsc)
+            ),
           onErr('productos')
         )
       );
@@ -593,27 +645,49 @@ export default function App() {
           onErr('malla de turnos')
         )
       );
-      unsubs.push(
-        onSnapshot(
-          getColRef('activityLogs'),
-          (snap) =>
-            setActivityLogs(
-              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
-            ),
-          onErr('historial de tiempos')
-        )
-      );
     } else {
       setSuppliers([]);
       setMovements([]);
       setCourierLocations([]);
       setSettlements([]);
-      setActivityLogs([]);
       if (!isDomiciliario) setShifts([]);
     }
 
     return () => unsubs.forEach((unsubscribe) => unsubscribe());
   }, [user, activeOperator, isAdmin, isDespachador, isDomiciliario, showToast]);
+
+  // 3b. Suscripción independiente para historial de tiempos (activityLogs) con manejo resiliente de permisos
+  useEffect(() => {
+    if (!user || !activeOperator || !isAdmin || !isFirebaseConfigured) {
+      setActivityLogs([]);
+      setActivityLogsPermissionDenied(false);
+      return undefined;
+    }
+
+    const unsubscribe = onSnapshot(
+      getColRef('activityLogs'),
+      (snap) => {
+        setActivityLogsPermissionDenied(false);
+        setActivityLogs(
+          snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+        );
+      },
+      (err) => {
+        if (err?.code === 'permission-denied') {
+          setActivityLogs([]);
+          setActivityLogsPermissionDenied(true);
+          return;
+        }
+        console.error('Error leyendo historial de tiempos:', err);
+        showToast(
+          `${formatFirestoreError(err, 'Error sincronizando historial de tiempos')} (historial de tiempos)`,
+          'error'
+        );
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, activeOperator, isAdmin, activityLogsRetryTick, showToast]);
 
   const shiftControls = useCourierShiftAndLocation({
     user,
@@ -1097,6 +1171,8 @@ export default function App() {
             activeShift={shiftControls.activeShift}
             shiftControls={shiftControls}
             courierShifts={shifts}
+            focusedOrderId={focusedOrderId}
+            onConsumeFocusedOrder={() => setFocusedOrderId(null)}
           />
         )}
 
@@ -1198,6 +1274,8 @@ export default function App() {
               staff={effectiveStaff}
               config={config}
               showToast={showToast}
+              permissionDenied={activityLogsPermissionDenied}
+              onRetrySync={() => setActivityLogsRetryTick((n) => n + 1)}
             />
           </Suspense>
         )}

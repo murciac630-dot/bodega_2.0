@@ -13,7 +13,13 @@ import { addDoc, doc, runTransaction, updateDoc, writeBatch } from 'firebase/fir
 import BulkImportModal from '../components/BulkImportModal';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
-import { formatCOP, formatFirestoreError, nextConsecutivo, sanitizeLocationUrl } from '../utils';
+import {
+  compareProductsBySkuAsc,
+  formatCOP,
+  formatFirestoreError,
+  nextConsecutivo,
+  sanitizeLocationUrl
+} from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 
 export default function MastersView({
@@ -40,12 +46,14 @@ export default function MastersView({
 
   const filteredProducts = useMemo(
     () =>
-      products.filter(
-        (p) =>
-          !queryText ||
-          (p.nombre || '').toLowerCase().includes(queryText) ||
-          (p.sku || '').toLowerCase().includes(queryText)
-      ),
+      products
+        .filter(
+          (p) =>
+            !queryText ||
+            (p.nombre || '').toLowerCase().includes(queryText) ||
+            (p.sku || '').toLowerCase().includes(queryText)
+        )
+        .sort(compareProductsBySkuAsc),
     [products, queryText]
   );
 

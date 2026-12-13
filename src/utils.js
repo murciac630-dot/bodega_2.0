@@ -44,6 +44,18 @@ const BOGOTA_HOUR_FORMATTER = new Intl.DateTimeFormat('en-GB', {
   hour12: false
 });
 
+const BOGOTA_WEEKDAY_FORMATTER = new Intl.DateTimeFormat('es-CO', {
+  timeZone: BUSINESS_TIME_ZONE,
+  weekday: 'long'
+});
+
+const BOGOTA_SHORT_DATE_FORMATTER = new Intl.DateTimeFormat('es-CO', {
+  timeZone: BUSINESS_TIME_ZONE,
+  day: '2-digit',
+  month: 'short',
+  year: 'numeric'
+});
+
 export const SHIFT_TYPES = {
   NOCHE_18_24: {
     id: 'NOCHE_18_24',
@@ -97,6 +109,35 @@ export const formatDateTimeWithSeconds = (isoString) => {
   const date = new Date(isoString);
   if (Number.isNaN(date.getTime())) return '-';
   return BOGOTA_DATETIME_SECONDS_FORMATTER.format(date);
+};
+
+export const formatShiftDateWithWeekday = (shiftOrIso) => {
+  const fechaClave =
+    shiftOrIso && typeof shiftOrIso === 'object' ? shiftOrIso.fechaClave : null;
+  const isoSource =
+    shiftOrIso && typeof shiftOrIso === 'object'
+      ? shiftOrIso.inicioAt || shiftOrIso.fecha
+      : shiftOrIso;
+
+  let date = null;
+  if (typeof fechaClave === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(fechaClave)) {
+    date = new Date(`${fechaClave}T12:00:00Z`);
+  } else if (isoSource) {
+    date = new Date(isoSource);
+  }
+  if (!date || Number.isNaN(date.getTime())) {
+    return { weekday: '-', dateText: '-', label: '-' };
+  }
+  const rawWeekday = BOGOTA_WEEKDAY_FORMATTER.format(date);
+  const weekday = rawWeekday
+    ? rawWeekday.charAt(0).toLocaleUpperCase('es-CO') + rawWeekday.slice(1)
+    : '-';
+  const dateText = BOGOTA_SHORT_DATE_FORMATTER.format(date);
+  return {
+    weekday,
+    dateText,
+    label: `${weekday} · ${dateText}`
+  };
 };
 
 export const calculateDistanceMeters = (lat1, lng1, lat2, lng2) => {
@@ -180,6 +221,20 @@ export const compareByDateDesc = (a, b) => {
   const timeA = Date.parse(a?.fecha || a?.inicioAt || a?.createdAt) || 0;
   const timeB = Date.parse(b?.fecha || b?.inicioAt || b?.createdAt) || 0;
   return timeB - timeA;
+};
+
+export const compareProductsBySkuAsc = (a, b) => {
+  const skuA = String(a?.sku ?? '').trim();
+  const skuB = String(b?.sku ?? '').trim();
+  if (skuA && !skuB) return -1;
+  if (!skuA && skuB) return 1;
+  if (skuA && skuB) {
+    const skuCmp = skuA.localeCompare(skuB, 'es-CO', { numeric: true, sensitivity: 'base' });
+    if (skuCmp !== 0) return skuCmp;
+  }
+  const nameA = String(a?.nombre ?? '').trim();
+  const nameB = String(b?.nombre ?? '').trim();
+  return nameA.localeCompare(nameB, 'es-CO', { numeric: true, sensitivity: 'base' });
 };
 
 const protectCsvText = (value) => {
@@ -596,6 +651,65 @@ export const buildMapsDirectionsUrl = (ubicacionUrl, direccion) => {
   return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(cleanAddress)}`;
 };
 
+const extractDestinationFromMapsUrl = (cleanUrl) => {
+  if (!cleanUrl) return null;
+  try {
+    const parsed = new URL(cleanUrl);
+    const paramKeys = ['destination', 'daddr', 'q', 'query', 'll'];
+    for (const key of paramKeys) {
+      const val = parsed.searchParams.get(key);
+      if (val && val.trim()) {
+        return val.trim();
+      }
+    }
+    const d3d4Match = cleanUrl.match(/!3d(-?\d+(?:\.\d+)?)!4d(-?\d+(?:\.\d+)?)/);
+    if (d3d4Match) {
+      return `${d3d4Match[1]},${d3d4Match[2]}`;
+    }
+    const atMatch = parsed.pathname.match(/@(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)/);
+    if (atMatch) {
+      return `${atMatch[1]},${atMatch[2]}`;
+    }
+    const placeMatch = parsed.pathname.match(/\/maps\/place\/([^/]+)/);
+    if (placeMatch && placeMatch[1]) {
+      return decodeURIComponent(placeMatch[1].replace(/\+/g, ' ')).trim();
+    }
+  } catch {
+    return null;
+  }
+  return null;
+};
+
+export const buildMapsRouteFromOriginUrl = (ubicacionUrl, direccion, originCoords = null) => {
+  const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
+  const cleanAddress = String(direccion ?? '').trim();
+  const validAddress =
+    cleanAddress && cleanAddress.toLowerCase() !== 'retiro en bodega' ? cleanAddress : '';
+
+  const hasOrigin =
+    originCoords &&
+    typeof originCoords.lat === 'number' &&
+    Number.isFinite(originCoords.lat) &&
+    typeof originCoords.lng === 'number' &&
+    Number.isFinite(originCoords.lng);
+  const originParam = hasOrigin ? `&origin=${originCoords.lat},${originCoords.lng}` : '';
+
+  const extractedDest = extractDestinationFromMapsUrl(cleanUrl);
+  if (extractedDest) {
+    return `https://www.google.com/maps/dir/?api=1${originParam}&destination=${encodeURIComponent(extractedDest)}&travelmode=driving`;
+  }
+
+  if (cleanUrl) {
+    return cleanUrl;
+  }
+
+  if (validAddress) {
+    return `https://www.google.com/maps/dir/?api=1${originParam}&destination=${encodeURIComponent(validAddress)}&travelmode=driving`;
+  }
+
+  return null;
+};
+
 export const getBogotaDateKey = (date = new Date()) => {
   const parts = datePartsInBogota(date);
   return `${parts.year}-${parts.month}-${parts.day}`;
@@ -650,22 +764,45 @@ export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId
   const courierUnsettledOrders = orders.filter(
     (o) => o.domiciliarioId === courierId && !o.liquidacionId && o.estado !== 'Anulado'
   );
-  const excludedOrders = courierUnsettledOrders.filter((o) => o.domicilioExcluido === true);
-  const payableOrders = courierUnsettledOrders.filter((o) => o.domicilioExcluido !== true);
-  const deliveredOrders = payableOrders.filter((o) => o.estado === 'Entregado');
-  const pendingOrders = payableOrders.filter(
+  const regularOrders = courierUnsettledOrders.filter((o) => o.esDomiExtra !== true);
+  const extraOrders = courierUnsettledOrders.filter((o) => o.esDomiExtra === true);
+
+  const excludedRegularOrders = regularOrders.filter((o) => o.domicilioExcluido === true);
+  const payableRegularOrders = regularOrders.filter((o) => o.domicilioExcluido !== true);
+  const deliveredRegularOrders = payableRegularOrders.filter((o) => o.estado === 'Entregado');
+  const pendingRegularOrders = payableRegularOrders.filter(
     (o) => o.estado === 'Pendiente' || o.estado === 'En Ruta'
   );
 
-  const totalDomicilios = payableOrders.reduce(
+  const excludedExtraOrders = extraOrders.filter((o) => o.domicilioExcluido === true);
+  const payableExtraOrders = extraOrders.filter((o) => o.domicilioExcluido !== true);
+  const deliveredExtraOrders = payableExtraOrders.filter((o) => o.estado === 'Entregado');
+  const pendingExtraOrders = payableExtraOrders.filter(
+    (o) => o.estado === 'Pendiente' || o.estado === 'En Ruta'
+  );
+
+  const excludedOrders = [...excludedRegularOrders, ...excludedExtraOrders];
+  const payableOrders = [...payableRegularOrders, ...payableExtraOrders];
+  const deliveredOrders = [...deliveredRegularOrders, ...deliveredExtraOrders];
+  const pendingOrders = [...pendingRegularOrders, ...pendingExtraOrders];
+
+  const totalDomiciliosRegulares = payableRegularOrders.reduce(
     (sum, o) => sum + Math.max(0, Number(o.domicilioCosto) || 0),
     0
   );
+  const totalDomisExtra = payableExtraOrders.reduce(
+    (sum, o) => sum + Math.max(0, Number(o.domicilioCosto) || 0),
+    0
+  );
+  const totalDomicilios = totalDomiciliosRegulares + totalDomisExtra;
+  const totalPagarSemana = totalTurnos + totalDomiciliosRegulares;
+  const totalPagarDomisExtra = totalDomisExtra;
+  const totalPagar = totalPagarSemana + totalPagarDomisExtra;
+
   const efectivoRecaudadoReferencia = deliveredOrders.reduce(
     (sum, o) => sum + Math.max(0, Number(o.recaudoEfectivoEntrega) || 0),
     0
   );
-  const totalPagar = totalTurnos + totalDomicilios;
 
   return {
     unsettledShifts,
@@ -673,10 +810,22 @@ export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId
     madrugadaCount,
     totalTurnos,
     payableOrders,
+    payableRegularOrders,
+    payableExtraOrders,
     deliveredOrders,
+    deliveredRegularOrders,
+    deliveredExtraOrders,
     pendingOrders,
+    pendingRegularOrders,
+    pendingExtraOrders,
     excludedOrders,
+    excludedRegularOrders,
+    excludedExtraOrders,
     totalDomicilios,
+    totalDomiciliosRegulares,
+    totalDomisExtra,
+    totalPagarSemana,
+    totalPagarDomisExtra,
     totalPagar,
     efectivoRecaudadoReferencia
   };

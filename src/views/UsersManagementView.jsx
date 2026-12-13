@@ -4,7 +4,7 @@ import { doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import { formatFirestoreError, nextConsecutivo } from '../utils';
-import { buildActivityLogPayload, logSystemActivity } from '../utils/activityLog';
+import { logSystemActivity } from '../utils/activityLog';
 
 export default function UsersManagementView({ staff, activeOperator, config, showToast }) {
   const [modalOpen, setModalOpen] = useState(false);
@@ -167,19 +167,16 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
         fecha: nowIso,
         referenciaId: member.id
       });
-      batch.set(
-        doc(getColRef('activityLogs')),
-        buildActivityLogPayload({
-          operator: activeOperator,
-          accion: 'USUARIO_ELIMINADO',
-          categoria: 'USUARIOS',
-          descripcion: `Usuario desactivado eliminado: ${member.nombre} (${member.rol})`,
-          referenciaId: member.id,
-          config,
-          fecha: nowIso
-        })
-      );
       await batch.commit();
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'USUARIO_ELIMINADO',
+        categoria: 'USUARIOS',
+        descripcion: `Usuario desactivado eliminado: ${member.nombre} (${member.rol})`,
+        referenciaId: member.id,
+        config,
+        fecha: nowIso
+      });
       setConfirmDeleteUser(null);
       showToast(
         `Usuario ${member.nombre} eliminado del ERP (si deseas borrar su correo, hazlo en Firebase Console → Authentication)`,
