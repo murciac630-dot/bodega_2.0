@@ -387,9 +387,11 @@ service cloud.firestore {
 
       function courierCanUpdateOrder(targetOrderId, d) {
         let changed = d.diff(resource.data).affectedKeys();
+        let prevEstado = resource.data.get('estado', '');
+        let nextEstado = d.get('estado', '');
         return resource.data.get('domiciliarioId', '') == request.auth.uid
-          && resource.data.get('estado', '') in ['Pendiente', 'En Ruta']
-          && d.get('estado', '') in ['En Ruta', 'Entregado']
+          && prevEstado in ['Pendiente', 'En Ruta']
+          && nextEstado in ['Pendiente', 'En Ruta', 'Entregado']
           && d.get('ultimoCambioPorId', '') == request.auth.uid
           && !changed.hasAny([
             'consecutivo', 'fecha', 'despachadorId', 'despachador', 'movimientoId',
@@ -402,10 +404,21 @@ service cloud.firestore {
             'liquidacionId', 'domicilioExcluido', 'fechaAnulacion', 'anuladoPor', 'reparto'
           ])
           && (
-            d.get('estado', '') == 'En Ruta'
-              ? (resource.data.get('estado', '') == 'Pendiente'
-                && changed.hasOnly(['estado', 'ultimoCambioPor', 'ultimoCambioPorId']))
-              : courierDeliveryValid(targetOrderId, d)
+            nextEstado == 'Pendiente'
+              ? (prevEstado == 'Pendiente'
+                && changed.hasOnly(['ordenAceptadaAt', 'saludoWhatsappAt', 'ultimoCambioPor', 'ultimoCambioPorId'])
+                && (!('ordenAceptadaAt' in changed) || isValidOptionalString(d.get('ordenAceptadaAt', null), 40))
+                && (!('saludoWhatsappAt' in changed) || isValidOptionalString(d.get('saludoWhatsappAt', null), 40)))
+              : (nextEstado == 'En Ruta'
+                ? (prevEstado == 'Pendiente'
+                  ? (changed.hasOnly(['estado', 'ordenAceptadaAt', 'saludoWhatsappAt', 'ultimoCambioPor', 'ultimoCambioPorId'])
+                    && (!('ordenAceptadaAt' in changed) || isValidOptionalString(d.get('ordenAceptadaAt', null), 40))
+                    && (!('saludoWhatsappAt' in changed) || isValidOptionalString(d.get('saludoWhatsappAt', null), 40))
+                    && d.get('saludoWhatsappAt', '') is string
+                    && d.get('saludoWhatsappAt', '').size() > 0)
+                  : (changed.hasOnly(['llegadaClienteAt', 'ultimoCambioPor', 'ultimoCambioPorId'])
+                    && isValidOptionalString(d.get('llegadaClienteAt', null), 40)))
+                : courierDeliveryValid(targetOrderId, d))
           );
       }
 

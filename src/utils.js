@@ -1858,3 +1858,68 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
 
   return { matched, unmatched, hasExtendedDays };
 };
+
+export const getCourierOrderFlowState = (
+  order,
+  { acceptedOverride = false, whatsappOverride = false, arrivedOverride = false } = {}
+) => {
+  if (!order) {
+    return {
+      isAccepted: false,
+      hasSentWhatsapp: false,
+      canViewLocation: false,
+      isInRoute: false,
+      hasArrived: false,
+      isDelivered: false,
+      stage: 'NONE',
+      stepIndex: 0
+    };
+  }
+
+  const estado = order.estado || 'Pendiente';
+  const isDelivered = estado === 'Entregado';
+  const isAnnulled = estado === 'Anulado';
+  const isInRoute = estado === 'En Ruta';
+
+  // Legacy orders already in route or delivered are treated as having already completed earlier steps.
+  const hasSentWhatsapp =
+    Boolean(order.saludoWhatsappAt) || whatsappOverride || isInRoute || isDelivered;
+  const isAccepted =
+    Boolean(order.ordenAceptadaAt) || acceptedOverride || hasSentWhatsapp || isInRoute || isDelivered;
+  const hasArrived = Boolean(order.llegadaClienteAt) || arrivedOverride || isDelivered;
+  const canViewLocation = hasSentWhatsapp && !isAnnulled;
+
+  let stage = 'RECIBIDA';
+  let stepIndex = 1;
+  if (isAnnulled) {
+    stage = 'ANULADO';
+    stepIndex = 0;
+  } else if (isDelivered) {
+    stage = 'ENTREGADO';
+    stepIndex = 6;
+  } else if (isInRoute && hasArrived) {
+    stage = 'EN_UBICACION';
+    stepIndex = 5;
+  } else if (isInRoute) {
+    stage = 'EN_RUTA';
+    stepIndex = 4;
+  } else if (hasSentWhatsapp) {
+    stage = 'UBICACION_HABILITADA';
+    stepIndex = 3;
+  } else if (isAccepted) {
+    stage = 'ACEPTADA';
+    stepIndex = 2;
+  }
+
+  return {
+    isAccepted,
+    hasSentWhatsapp,
+    canViewLocation,
+    isInRoute,
+    hasArrived,
+    isDelivered,
+    stage,
+    stepIndex
+  };
+};
+

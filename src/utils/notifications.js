@@ -169,7 +169,7 @@ export const notifyNewOrderAssigned = async (order) => {
 
   const stopPrefix = Number(order.ordenRuta) > 0 ? `Parada #${order.ordenRuta} · ` : '';
   const title = `Nuevo pedido asignado: ${order.consecutivo || ''}`.trim();
-  const body = `${stopPrefix}${order.clienteNombre || 'Cliente'} · ${order.clienteDireccion || 'Sin dirección'}`;
+  const body = `${stopPrefix}${order.clienteNombre || 'Cliente'} · Acepta la orden y envía el saludo por WhatsApp para ver la ubicación`;
   const orderId = order.id || null;
   await showBrowserNotification(title, {
     body,

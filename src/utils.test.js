@@ -29,6 +29,7 @@ import {
   formatScheduleWeekOptionLabel,
   formatShiftDateWithWeekday,
   getCourierDeliveryInstruction,
+  getCourierOrderFlowState,
   getDefaultShiftType,
   getMondayOfWeek,
   getOrderExpectedDeliveryCollection,
@@ -1306,4 +1307,77 @@ describe('v2.8 utilities: WhatsApp, GPS Geocerca, Timestamps y Productos Manuale
     expect(waText).toContain('Saldo Pendiente (Crédito)');
   });
 });
+
+describe('getCourierOrderFlowState (flujo ideal con ubicación habilitada solo tras saludo WhatsApp)', () => {
+  it('oculta la ubicación en RECIBIDA y ACEPTADA y la habilita únicamente al enviar el saludo por WhatsApp', () => {
+    const recibida = getCourierOrderFlowState({ estado: 'Pendiente' });
+    expect(recibida.stage).toBe('RECIBIDA');
+    expect(recibida.isAccepted).toBe(false);
+    expect(recibida.hasSentWhatsapp).toBe(false);
+    expect(recibida.canViewLocation).toBe(false);
+    expect(recibida.hasArrived).toBe(false);
+
+    const aceptada = getCourierOrderFlowState({
+      estado: 'Pendiente',
+      ordenAceptadaAt: '2026-12-13T20:00:00.000Z'
+    });
+    expect(aceptada.stage).toBe('ACEPTADA');
+    expect(aceptada.isAccepted).toBe(true);
+    expect(aceptada.hasSentWhatsapp).toBe(false);
+    expect(aceptada.canViewLocation).toBe(false);
+
+    const saludoEnviado = getCourierOrderFlowState({
+      estado: 'Pendiente',
+      ordenAceptadaAt: '2026-12-13T20:00:00.000Z',
+      saludoWhatsappAt: '2026-12-13T20:01:00.000Z'
+    });
+    expect(saludoEnviado.stage).toBe('UBICACION_HABILITADA');
+    expect(saludoEnviado.isAccepted).toBe(true);
+    expect(saludoEnviado.hasSentWhatsapp).toBe(true);
+    expect(saludoEnviado.canViewLocation).toBe(true);
+    expect(saludoEnviado.isInRoute).toBe(false);
+  });
+
+  it('progresa correctamente por En Ruta -> Llegada al cliente -> Entregado y mantiene compatibilidad con pedidos heredados', () => {
+    const enRuta = getCourierOrderFlowState({
+      estado: 'En Ruta',
+      ordenAceptadaAt: '2026-12-13T20:00:00.000Z',
+      saludoWhatsappAt: '2026-12-13T20:01:00.000Z'
+    });
+    expect(enRuta.stage).toBe('EN_RUTA');
+    expect(enRuta.canViewLocation).toBe(true);
+    expect(enRuta.hasArrived).toBe(false);
+
+    const llego = getCourierOrderFlowState({
+      estado: 'En Ruta',
+      ordenAceptadaAt: '2026-12-13T20:00:00.000Z',
+      saludoWhatsappAt: '2026-12-13T20:01:00.000Z',
+      llegadaClienteAt: '2026-12-13T20:15:00.000Z'
+    });
+    expect(llego.stage).toBe('EN_UBICACION');
+    expect(llego.canViewLocation).toBe(true);
+    expect(llego.hasArrived).toBe(true);
+
+    const legacyEnRuta = getCourierOrderFlowState({ estado: 'En Ruta' });
+    expect(legacyEnRuta.isAccepted).toBe(true);
+    expect(legacyEnRuta.hasSentWhatsapp).toBe(true);
+    expect(legacyEnRuta.canViewLocation).toBe(true);
+    expect(legacyEnRuta.hasArrived).toBe(false);
+    expect(legacyEnRuta.stage).toBe('EN_RUTA');
+
+    const entregado = getCourierOrderFlowState({ estado: 'Entregado' });
+    expect(entregado.stage).toBe('ENTREGADO');
+    expect(entregado.isDelivered).toBe(true);
+    expect(entregado.canViewLocation).toBe(true);
+    expect(entregado.hasArrived).toBe(true);
+
+    const anulado = getCourierOrderFlowState({
+      estado: 'Anulado',
+      saludoWhatsappAt: '2026-12-13T20:01:00.000Z'
+    });
+    expect(anulado.stage).toBe('ANULADO');
+    expect(anulado.canViewLocation).toBe(false);
+  });
+});
+
 

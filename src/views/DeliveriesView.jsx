@@ -13,6 +13,7 @@ import {
   Eye,
   FileText,
   Image as ImageIcon,
+  Lock,
   MapPin,
   MessageCircle,
   MessageSquareText,
@@ -50,6 +51,7 @@ import {
   formatFirestoreError,
   formatShiftDateWithWeekday,
   getCourierDeliveryInstruction,
+  getCourierOrderFlowState,
   getDefaultShiftType,
   getOrderExpectedDeliveryCollection,
   isActiveDeliveryOrder,
@@ -165,6 +167,16 @@ export default function DeliveriesView({
   const [selectedShiftType, setSelectedShiftType] = useState(() => getDefaultShiftType());
   const [busyOrderId, setBusyOrderId] = useState(null);
   const [saving, setSaving] = useState(false);
+  const [localAcceptedOrderIds, setLocalAcceptedOrderIds] = useState({});
+  const [localWhatsappOrderIds, setLocalWhatsappOrderIds] = useState({});
+  const [localArrivedOrderIds, setLocalArrivedOrderIds] = useState({});
+
+  const getOrderFlow = (order) =>
+    getCourierOrderFlowState(order, {
+      acceptedOverride: Boolean(order?.id && localAcceptedOrderIds[order.id]),
+      whatsappOverride: Boolean(order?.id && localWhatsappOrderIds[order.id]),
+      arrivedOverride: Boolean(order?.id && localArrivedOrderIds[order.id])
+    });
 
   const couriersList = useMemo(
     () => staff.filter((m) => m.rol === 'Domiciliario' && m.uid === m.id),
@@ -336,7 +348,175 @@ export default function DeliveriesView({
     }
   };
 
+  const handleCourierAcceptOrder = async (order, { openModal = true } = {}) => {
+    if (!order) return;
+    const nowIso = new Date().toISOString();
+    setLocalAcceptedOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
+    if (openModal) {
+      openGuidedOrderModal(order);
+    }
+    if (order.ordenAceptadaAt || order.estado !== 'Pendiente') return;
+
+    setBusyOrderId(order.id);
+    try {
+      await runTransaction(db, async (tx) => {
+        const ref = getDocRef('orders', order.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('El pedido ya no existe');
+        const live = snap.data();
+        if (live.estado !== 'Pendiente' || live.ordenAceptadaAt) return;
+        tx.update(ref, {
+          ordenAceptadaAt: nowIso,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
+        });
+      });
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'ORDEN_ACEPTADA',
+        categoria: 'DESPACHOS',
+        descripcion: `Domiciliario ${activeOperator.nombre} aceptó la orden ${order.consecutivo} (${order.clienteNombre || 'Cliente'})`,
+        referenciaId: order.id,
+        referenciaCodigo: order.consecutivo,
+        config,
+        fecha: nowIso
+      });
+      showToast(`Orden ${order.consecutivo} aceptada · Envía el saludo por WhatsApp para ver la ubicación`);
+    } catch (err) {
+      console.error(err);
+      setLocalAcceptedOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[order.id];
+        return next;
+      });
+      showToast(formatFirestoreError(err, 'No fue posible aceptar la orden', 'Aceptar orden'), 'error');
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleCourierWhatsappGreeting = async (order, { openWhatsapp = true } = {}) => {
+    if (!order) return;
+    const whatsappUrl = buildClientWhatsAppChatUrl(order.clienteTelefono, COURIER_WHATSAPP_MESSAGE);
+    if (openWhatsapp && whatsappUrl) {
+      triggerExternalNavigation(whatsappUrl);
+    }
+
+    const nowIso = new Date().toISOString();
+    setLocalAcceptedOrderIds((prev) => ({ ...prev, [order.id]: prev[order.id] || nowIso }));
+    setLocalWhatsappOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
+
+    if (order.saludoWhatsappAt || order.estado !== 'Pendiente') {
+      return;
+    }
+
+    setBusyOrderId(order.id);
+    try {
+      await runTransaction(db, async (tx) => {
+        const ref = getDocRef('orders', order.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('El pedido ya no existe');
+        const live = snap.data();
+        if (live.estado !== 'Pendiente' || live.saludoWhatsappAt) return;
+        const patch = {
+          saludoWhatsappAt: nowIso,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
+        };
+        if (!live.ordenAceptadaAt) {
+          patch.ordenAceptadaAt = localAcceptedOrderIds[order.id] || nowIso;
+        }
+        tx.update(ref, patch);
+      });
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'SALUDO_WHATSAPP_ENVIADO',
+        categoria: 'DESPACHOS',
+        descripcion: `Domiciliario ${activeOperator.nombre} envió saludo al cliente (${order.clienteNombre || 'Cliente'}) en ${order.consecutivo} · Ubicación habilitada`,
+        referenciaId: order.id,
+        referenciaCodigo: order.consecutivo,
+        config,
+        fecha: nowIso
+      });
+      showToast('Saludo registrado · Ubicación del cliente habilitada');
+    } catch (err) {
+      console.error(err);
+      setLocalWhatsappOrderIds((prev) => {
+        const next = { ...prev };
+        delete next[order.id];
+        return next;
+      });
+      showToast(
+        formatFirestoreError(err, 'No fue posible registrar el saludo por WhatsApp', 'Saludo WhatsApp'),
+        'error'
+      );
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const handleCourierMarkArrived = async (order) => {
+    if (!order || order.estado !== 'En Ruta') return;
+    const nowIso = new Date().toISOString();
+    setBusyOrderId(order.id);
+    try {
+      const { coords, gpsEstado } = await captureCurrentPosition({
+        fallbackCoords: shiftControls?.getCachedCoords?.(),
+        timeoutMs: 4000
+      });
+
+      await runTransaction(db, async (tx) => {
+        const ref = getDocRef('orders', order.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('El pedido ya no existe');
+        const live = snap.data();
+        if (live.estado !== 'En Ruta') throw new Error('El pedido debe estar En Ruta para registrar llegada');
+        if (live.llegadaClienteAt) return;
+        tx.update(ref, {
+          llegadaClienteAt: nowIso,
+          ultimoCambioPor: activeOperator.nombre,
+          ultimoCambioPorId: activeOperator.id
+        });
+      });
+
+      setLocalArrivedOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'LLEGADA_CLIENTE',
+        categoria: 'GPS_DOMICILIARIO',
+        descripcion: `Domiciliario ${activeOperator.nombre} llegó a la ubicación de ${order.clienteNombre || 'Cliente'} (${order.consecutivo})`,
+        referenciaId: order.id,
+        referenciaCodigo: order.consecutivo,
+        coords,
+        gpsEstado,
+        config,
+        fecha: nowIso
+      });
+      showToast(`Llegada registrada · Ya puedes cobrar y entregar ${order.consecutivo}`);
+    } catch (err) {
+      console.error(err);
+      showToast(
+        formatFirestoreError(err, 'No fue posible registrar la llegada al cliente', 'Llegada cliente'),
+        'error'
+      );
+    } finally {
+      setBusyOrderId(null);
+    }
+  };
+
   const updateOrderStatus = async (order, newStatus, { openMapsOnSuccess = false } = {}) => {
+    const flow = getOrderFlow(order);
+    if (isDom && newStatus === 'En Ruta' && !flow.hasSentWhatsapp) {
+      showToast(
+        'Primero debes aceptar la orden y enviar el saludo por WhatsApp al cliente para habilitar la ubicación e iniciar ruta',
+        'warning'
+      );
+      return;
+    }
+
     setBusyOrderId(order.id);
     try {
       const { coords, gpsEstado } =
@@ -352,12 +532,22 @@ export default function DeliveriesView({
         const ref = getDocRef('orders', order.id);
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('El pedido ya no existe');
-        if (snap.data().estado !== 'Pendiente') throw new Error('El pedido ya cambió de estado');
-        tx.update(ref, {
+        const live = snap.data();
+        if (live.estado !== 'Pendiente') throw new Error('El pedido ya cambió de estado');
+        const patch = {
           estado: newStatus,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id
-        });
+        };
+        if (isDom && newStatus === 'En Ruta') {
+          if (!live.ordenAceptadaAt) {
+            patch.ordenAceptadaAt = localAcceptedOrderIds[order.id] || nowIso;
+          }
+          if (!live.saludoWhatsappAt) {
+            patch.saludoWhatsappAt = localWhatsappOrderIds[order.id] || nowIso;
+          }
+        }
+        tx.update(ref, patch);
       });
 
       if (coords) {
@@ -2248,13 +2438,15 @@ export default function DeliveriesView({
     : 0;
   const guidedTotalReceived = guidedCashAmount + guidedTransferAmount + guidedDatafonoAmount;
   const guidedAmountDiff = guidedTotalReceived - guidedExpected.valorEsperado;
-  const guidedMapsRouteUrl = guidedOrder
-    ? buildMapsRouteFromOriginUrl(
-        guidedOrder.ubicacionUrl,
-        guidedOrder.clienteDireccion,
-        routeOriginCoords || shiftControls?.getCachedCoords?.() || null
-      )
-    : null;
+  const guidedFlow = getOrderFlow(guidedOrder);
+  const guidedMapsRouteUrl =
+    guidedOrder && guidedFlow.canViewLocation
+      ? buildMapsRouteFromOriginUrl(
+          guidedOrder.ubicacionUrl,
+          guidedOrder.clienteDireccion,
+          routeOriginCoords || shiftControls?.getCachedCoords?.() || null
+        )
+      : null;
   const guidedWhatsappUrl = guidedOrder
     ? buildClientWhatsAppChatUrl(guidedOrder.clienteTelefono, COURIER_WHATSAPP_MESSAGE)
     : null;
@@ -2466,6 +2658,35 @@ export default function DeliveriesView({
             const isActiveOrder = isActiveDeliveryOrder(o);
 
             if (isDom) {
+              const orderFlow = getOrderFlow(o);
+              const flowBadge =
+                orderFlow.stage === 'RECIBIDA'
+                  ? {
+                      text: 'Por aceptar',
+                      cls: 'bg-amber-500/20 text-amber-200 border-amber-400/40'
+                    }
+                  : orderFlow.stage === 'ACEPTADA'
+                    ? {
+                        text: 'Saludar por WhatsApp',
+                        cls: 'bg-green-500/20 text-green-200 border-green-400/40'
+                      }
+                    : orderFlow.stage === 'UBICACION_HABILITADA'
+                      ? {
+                          text: 'Ubicación lista · Iniciar ruta',
+                          cls: 'bg-purple-500/20 text-purple-200 border-purple-400/40'
+                        }
+                      : orderFlow.stage === 'EN_RUTA'
+                        ? {
+                            text: 'En camino · Marcar llegada',
+                            cls: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/40'
+                          }
+                        : orderFlow.stage === 'EN_UBICACION'
+                          ? {
+                              text: 'En ubicación · Cobrar / Entregar',
+                              cls: 'bg-orange-500/20 text-orange-200 border-orange-400/40'
+                            }
+                          : null;
+
               return (
                 <div
                   key={o.id}
@@ -2499,6 +2720,13 @@ export default function DeliveriesView({
                             DOMI EXTRA
                           </span>
                         )}
+                        {flowBadge && (
+                          <span
+                            className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md border ${flowBadge.cls}`}
+                          >
+                            {flowBadge.text}
+                          </span>
+                        )}
                       </div>
                       <StatusBadge status={o.estado} />
                     </div>
@@ -2528,12 +2756,23 @@ export default function DeliveriesView({
                     )}
 
                     <h4 className="font-bold text-white text-base mt-2.5">{o.clienteNombre}</h4>
-                    {o.clienteDireccion && (
-                      <p className="text-xs text-slate-300 flex items-center gap-1.5 mt-1">
-                        <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" />
-                        <span>{o.clienteDireccion}</span>
+                    {orderFlow.canViewLocation ? (
+                      o.clienteDireccion && (
+                        <p className="text-xs text-slate-300 flex items-center gap-1.5 mt-1">
+                          <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0" />
+                          <span>{o.clienteDireccion}</span>
+                        </p>
+                      )
+                    ) : isActiveOrder ? (
+                      <p className="text-xs text-amber-300/90 flex items-center gap-1.5 mt-1">
+                        <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span>
+                          {orderFlow.isAccepted
+                            ? 'Ubicación bloqueada · Envía el saludo por WhatsApp para verla'
+                            : 'Ubicación oculta · Acepta la orden y saluda por WhatsApp para verla'}
+                        </span>
                       </p>
-                    )}
+                    ) : null}
                     <p className="text-xs text-slate-400 mt-1.5">
                       {formatDateTime(o.fecha)}
                       {Number(o.domicilioCosto) > 0 && (
@@ -2560,20 +2799,33 @@ export default function DeliveriesView({
                           : formatCOP(expectedInfo.valorEsperado)}
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      disabled={isBusy}
-                      onClick={() => openGuidedOrderModal(o)}
-                      className={`px-4 py-2.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg transition ${
-                        isActiveOrder
-                          ? o.estado === 'En Ruta'
-                            ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
-                            : 'bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 text-white'
-                          : 'bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200'
-                      }`}
-                    >
-                      <Eye className="w-4 h-4" /> Ver Orden
-                    </button>
+                    {o.estado === 'Pendiente' && !orderFlow.isAccepted ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleCourierAcceptOrder(o, { openModal: true })}
+                        className="px-4 py-2.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg transition bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-white disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-4 h-4" /> Aceptar Orden
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => openGuidedOrderModal(o)}
+                        className={`px-4 py-2.5 rounded-xl text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg transition ${
+                          isActiveOrder
+                            ? o.estado === 'En Ruta'
+                              ? 'bg-emerald-600 hover:bg-emerald-500 text-white'
+                              : orderFlow.hasSentWhatsapp
+                                ? 'bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 text-white'
+                                : 'bg-green-600 hover:bg-green-500 text-white'
+                            : 'bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-purple-200'
+                        }`}
+                      >
+                        <Eye className="w-4 h-4" /> Ver Orden
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -4007,97 +4259,131 @@ export default function DeliveriesView({
               </div>
 
               {(guidedOrder.estado === 'Pendiente' || guidedOrder.estado === 'En Ruta') && (
-                <div
-                  className={`grid gap-1.5 text-[11px] font-bold ${
-                    guidedIsPrepaidSingleStep ? 'grid-cols-2' : 'grid-cols-3'
-                  }`}
-                >
+                <div className="grid grid-cols-5 gap-1 text-[10px] font-bold">
                   <div
-                    className={`rounded-xl px-2.5 py-2 border text-center ${
-                      guidedOrder.estado === 'Pendiente'
-                        ? 'bg-purple-600/30 border-purple-400 text-white'
+                    className={`rounded-lg px-1.5 py-1.5 border text-center leading-tight ${
+                      !guidedFlow.isAccepted
+                        ? 'bg-amber-500/25 border-amber-400 text-white'
                         : 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
                     }`}
                   >
-                    1. Salir a Ruta
+                    1. Aceptar
                   </div>
-                  {guidedIsPrepaidSingleStep ? (
-                    <div
-                      className={`rounded-xl px-2.5 py-2 border text-center ${
-                        guidedOrder.estado === 'En Ruta'
-                          ? 'bg-emerald-600/30 border-emerald-400 text-white'
+                  <div
+                    className={`rounded-lg px-1.5 py-1.5 border text-center leading-tight ${
+                      guidedFlow.isAccepted && !guidedFlow.hasSentWhatsapp
+                        ? 'bg-green-600/30 border-green-400 text-white'
+                        : guidedFlow.hasSentWhatsapp
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
                           : 'bg-[#161a38] border-purple-500/20 text-slate-500'
-                      }`}
-                    >
-                      2. Entregar
-                    </div>
-                  ) : (
-                    <>
-                      <div
-                        className={`rounded-xl px-2.5 py-2 border text-center ${
-                          guidedOrder.estado === 'En Ruta' && !cobrarValidated
-                            ? 'bg-orange-500/25 border-orange-400 text-white'
-                            : cobrarValidated
-                              ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
-                              : 'bg-[#161a38] border-purple-500/20 text-slate-500'
-                        }`}
-                      >
-                        2. Cobrar
-                      </div>
-                      <div
-                        className={`rounded-xl px-2.5 py-2 border text-center ${
-                          guidedOrder.estado === 'En Ruta' && cobrarValidated
-                            ? 'bg-emerald-600/30 border-emerald-400 text-white'
-                            : 'bg-[#161a38] border-purple-500/20 text-slate-500'
-                        }`}
-                      >
-                        3. Confirmar Entrega
-                      </div>
-                    </>
-                  )}
+                    }`}
+                  >
+                    2. Saludo
+                  </div>
+                  <div
+                    className={`rounded-lg px-1.5 py-1.5 border text-center leading-tight ${
+                      guidedFlow.hasSentWhatsapp && guidedOrder.estado === 'Pendiente'
+                        ? 'bg-purple-600/30 border-purple-400 text-white'
+                        : guidedFlow.isInRoute
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                          : 'bg-[#161a38] border-purple-500/20 text-slate-500'
+                    }`}
+                  >
+                    3. Ruta
+                  </div>
+                  <div
+                    className={`rounded-lg px-1.5 py-1.5 border text-center leading-tight ${
+                      guidedFlow.isInRoute && !guidedFlow.hasArrived
+                        ? 'bg-cyan-600/30 border-cyan-400 text-white'
+                        : guidedFlow.hasArrived
+                          ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+                          : 'bg-[#161a38] border-purple-500/20 text-slate-500'
+                    }`}
+                  >
+                    4. Llegada
+                  </div>
+                  <div
+                    className={`rounded-lg px-1.5 py-1.5 border text-center leading-tight ${
+                      guidedFlow.isInRoute && guidedFlow.hasArrived
+                        ? cobrarValidated
+                          ? 'bg-emerald-600/30 border-emerald-400 text-white'
+                          : 'bg-orange-500/25 border-orange-400 text-white'
+                        : 'bg-[#161a38] border-purple-500/20 text-slate-500'
+                    }`}
+                  >
+                    {guidedIsPrepaidSingleStep ? '5. Entregar' : '5. Cobro'}
+                  </div>
                 </div>
               )}
 
               <div className="bg-[#161a38] border border-purple-500/25 rounded-xl p-3 space-y-2">
                 <div>
                   <p className="text-sm font-extrabold text-white">{guidedOrder.clienteNombre}</p>
-                  {guidedOrder.clienteDireccion && (
-                    <p className="text-slate-300 flex items-start gap-1.5 mt-1">
-                      <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" />
-                      <span>{guidedOrder.clienteDireccion}</span>
-                    </p>
+                  {guidedFlow.canViewLocation ? (
+                    <div className="mt-1.5 space-y-1">
+                      {guidedOrder.clienteDireccion ? (
+                        <p className="text-slate-200 flex items-start gap-1.5">
+                          <MapPin className="w-3.5 h-3.5 text-orange-400 shrink-0 mt-0.5" />
+                          <span>{guidedOrder.clienteDireccion}</span>
+                        </p>
+                      ) : (
+                        <p className="text-slate-400 text-[11px]">
+                          Sin dirección escrita registrada (usa el botón de Google Maps si aplica).
+                        </p>
+                      )}
+                      {guidedOrder.estado !== 'Entregado' && (
+                        <p className="text-[11px] text-emerald-300 font-semibold flex items-center gap-1">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          Ubicación del cliente habilitada tras saludo por WhatsApp
+                        </p>
+                      )}
+                    </div>
+                  ) : (
+                    <div className="mt-2 rounded-lg bg-amber-500/10 border border-amber-500/30 px-2.5 py-2 text-amber-200 flex items-start gap-2">
+                      <Lock className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold text-amber-100">Ubicación del cliente bloqueada</p>
+                        <p className="text-[11px] text-amber-200/85 mt-0.5">
+                          {guidedFlow.isAccepted
+                            ? 'Envía el saludo por WhatsApp al cliente para habilitar su dirección y la ruta en Google Maps.'
+                            : 'Primero acepta la orden y luego envía el saludo por WhatsApp al cliente para habilitar su ubicación.'}
+                        </p>
+                      </div>
+                    </div>
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  {guidedWhatsappUrl && (
-                    <a
-                      href={guidedWhatsappUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="flex-1 min-w-[140px] justify-center py-2.5 px-3 rounded-xl bg-green-600 hover:bg-green-500 text-white font-extrabold inline-flex items-center gap-1.5 border border-green-400/40 shadow-sm"
-                    >
-                      <MessageCircle className="w-4 h-4 shrink-0" /> WhatsApp Cliente
-                    </a>
-                  )}
-                  {guidedOrder.clienteTelefono && (
-                    <a
-                      href={`tel:${guidedOrder.clienteTelefono}`}
-                      className="py-2.5 px-3 rounded-xl bg-[#0f1229] hover:bg-purple-600/20 text-purple-200 font-bold inline-flex items-center gap-1.5 border border-purple-500/30"
-                    >
-                      <Phone className="w-3.5 h-3.5 shrink-0" /> {guidedOrder.clienteTelefono}
-                    </a>
-                  )}
-                  {guidedOrder.tieneSoportePago && (
-                    <button
-                      type="button"
-                      onClick={() => setProofViewOrder(guidedOrder)}
-                      className="py-2.5 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 font-bold inline-flex items-center gap-1.5 border border-cyan-500/35"
-                    >
-                      <ImageIcon className="w-3.5 h-3.5" /> Ver Soporte
-                    </button>
-                  )}
-                </div>
+                {(guidedFlow.isAccepted || guidedOrder.estado === 'Entregado') && (
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    {guidedWhatsappUrl && guidedFlow.hasSentWhatsapp && (
+                      <a
+                        href={guidedWhatsappUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="flex-1 min-w-[140px] justify-center py-2.5 px-3 rounded-xl bg-green-600/85 hover:bg-green-500 text-white font-extrabold inline-flex items-center gap-1.5 border border-green-400/40 shadow-sm"
+                      >
+                        <MessageCircle className="w-4 h-4 shrink-0" /> WhatsApp Cliente
+                      </a>
+                    )}
+                    {guidedOrder.clienteTelefono && (
+                      <a
+                        href={`tel:${guidedOrder.clienteTelefono}`}
+                        className="py-2.5 px-3 rounded-xl bg-[#0f1229] hover:bg-purple-600/20 text-purple-200 font-bold inline-flex items-center gap-1.5 border border-purple-500/30"
+                      >
+                        <Phone className="w-3.5 h-3.5 shrink-0" /> {guidedOrder.clienteTelefono}
+                      </a>
+                    )}
+                    {guidedOrder.tieneSoportePago && (
+                      <button
+                        type="button"
+                        onClick={() => setProofViewOrder(guidedOrder)}
+                        className="py-2.5 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-200 font-bold inline-flex items-center gap-1.5 border border-cyan-500/35"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" /> Ver Soporte
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
 
               <div
@@ -4148,11 +4434,88 @@ export default function DeliveriesView({
                 </div>
               )}
 
-              {guidedOrder.estado === 'Pendiente' && (
+              {guidedOrder.estado === 'Pendiente' && !guidedFlow.isAccepted && (
                 <div className="space-y-2.5 pt-1">
-                  <p className="text-[11px] text-slate-400 text-center">
-                    Pulsa <strong>Salir a Ruta</strong> para registrar tu GPS y abrir la ruta directa en Google Maps. El cobro y la entrega se habilitarán al iniciar el recorrido.
+                  <p className="text-[11px] text-slate-300 text-center">
+                    Paso 1: acepta la orden para revisarla y escribirle el saludo al cliente por WhatsApp.
                   </p>
+                  <button
+                    type="button"
+                    disabled={busyOrderId === guidedOrder.id}
+                    onClick={() => handleCourierAcceptOrder(guidedOrder, { openModal: false })}
+                    className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    {busyOrderId === guidedOrder.id ? 'Aceptando orden...' : 'Aceptar Orden'}
+                  </button>
+                </div>
+              )}
+
+              {guidedOrder.estado === 'Pendiente' &&
+                guidedFlow.isAccepted &&
+                !guidedFlow.hasSentWhatsapp && (
+                  <div className="space-y-2.5 pt-1">
+                    <p className="text-[11px] text-slate-300 text-center">
+                      Paso 2: envía el saludo por WhatsApp al cliente. Al enviarlo se habilitará su dirección y podrás iniciar la ruta en Google Maps.
+                    </p>
+                    {guidedWhatsappUrl ? (
+                      <button
+                        type="button"
+                        disabled={busyOrderId === guidedOrder.id}
+                        onClick={() =>
+                          handleCourierWhatsappGreeting(guidedOrder, { openWhatsapp: true })
+                        }
+                        className="w-full py-3.5 px-4 rounded-xl bg-green-600 hover:bg-green-500 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg border border-green-400/40"
+                      >
+                        <MessageCircle className="w-4 h-4" />
+                        {busyOrderId === guidedOrder.id
+                          ? 'Habilitando ubicación...'
+                          : 'Enviar Saludo por WhatsApp'}
+                      </button>
+                    ) : (
+                      <div className="space-y-2">
+                        <p className="text-[11px] text-amber-300 text-center">
+                          Este cliente no tiene un número de teléfono válido registrado para WhatsApp.
+                        </p>
+                        <button
+                          type="button"
+                          disabled={busyOrderId === guidedOrder.id}
+                          onClick={() =>
+                            handleCourierWhatsappGreeting(guidedOrder, { openWhatsapp: false })
+                          }
+                          className="w-full py-3 px-4 rounded-xl bg-green-600/80 hover:bg-green-500 disabled:opacity-50 text-white text-xs font-black inline-flex items-center justify-center gap-2 border border-green-400/40"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          Confirmar contacto (sin teléfono) y habilitar ubicación
+                        </button>
+                      </div>
+                    )}
+                    <button
+                      type="button"
+                      disabled
+                      className="w-full py-3 px-4 rounded-xl bg-[#161a38] border border-purple-500/20 text-slate-500 text-xs font-bold inline-flex items-center justify-center gap-2 cursor-not-allowed"
+                    >
+                      <Lock className="w-3.5 h-3.5" /> Iniciar Ruta (se habilita al enviar saludo)
+                    </button>
+                  </div>
+                )}
+
+              {guidedOrder.estado === 'Pendiente' && guidedFlow.hasSentWhatsapp && (
+                <div className="space-y-2.5 pt-1">
+                  <p className="text-[11px] text-slate-300 text-center">
+                    Paso 3: ubicación habilitada. Pulsa <strong>Iniciar Ruta</strong> para registrar tu GPS y abrir la ruta directa en Google Maps.
+                  </p>
+                  {guidedMapsRouteUrl && (
+                    <a
+                      href={guidedMapsRouteUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="w-full py-2.5 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 font-bold inline-flex items-center justify-center gap-2"
+                    >
+                      <MapPin className="w-4 h-4" /> Ver ubicación en Google Maps
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  )}
                   <button
                     type="button"
                     disabled={busyOrderId === guidedOrder.id}
@@ -4164,7 +4527,7 @@ export default function DeliveriesView({
                     <Navigation className="w-4 h-4" />
                     {busyOrderId === guidedOrder.id
                       ? 'Registrando GPS y abriendo ruta...'
-                      : 'Salir a Ruta (Abrir Google Maps)'}
+                      : 'Iniciar Ruta (Abrir Google Maps)'}
                   </button>
                 </div>
               )}
@@ -4183,47 +4546,71 @@ export default function DeliveriesView({
                     </a>
                   )}
 
-                  {guidedIsPrepaidSingleStep ? (
-                    <div className="space-y-3 bg-emerald-500/10 border border-emerald-500/35 rounded-xl p-3">
-                      <p className="text-emerald-200 font-semibold">
-                        Pedido sin cobro pendiente en entrega. No necesitas cargar soporte fotográfico adicional.
+                  {!guidedFlow.hasArrived ? (
+                    <div className="space-y-2.5 bg-cyan-500/10 border border-cyan-500/35 rounded-xl p-3">
+                      <p className="text-[11px] text-cyan-100 text-center">
+                        Paso 4: cuando llegues a la dirección del cliente, marca tu llegada para habilitar el cobro y la entrega del pedido.
                       </p>
-                      <textarea
-                        rows={2}
-                        maxLength={500}
-                        value={guidedNotes}
-                        onChange={(e) => setGuidedNotes(e.target.value)}
-                        placeholder="Nota de entrega (opcional)..."
-                        className="w-full p-2.5 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500 resize-y"
-                      />
                       <button
                         type="button"
-                        disabled={saving}
-                        onClick={() =>
-                          executeDeliveryConfirmation({
-                            order: guidedOrder,
-                            cashAmount: 0,
-                            transferAmount: 0,
-                            notes: guidedNotes,
-                            proofUrl: '',
-                            onSuccess: () => setGuidedOrderId(null)
-                          })
-                        }
-                        className="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg"
+                        disabled={busyOrderId === guidedOrder.id}
+                        onClick={() => handleCourierMarkArrived(guidedOrder)}
+                        className="w-full py-3.5 px-4 rounded-xl bg-gradient-to-r from-cyan-600 to-emerald-600 hover:from-cyan-500 hover:to-emerald-500 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg"
                       >
-                        <CheckCircle2 className="w-4 h-4" />
-                        {saving ? 'Finalizando entrega...' : 'Entregar'}
+                        <MapPin className="w-4 h-4" />
+                        {busyOrderId === guidedOrder.id
+                          ? 'Registrando llegada...'
+                          : 'Llegué a la ubicación del cliente'}
                       </button>
                     </div>
-                  ) : !cobrarOpen && !cobrarValidated ? (
-                    <button
-                      type="button"
-                      onClick={() => setCobrarOpen(true)}
-                      className="w-full py-3.5 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg"
-                    >
-                      <Wallet className="w-4 h-4" /> Cobrar ({formatCOP(guidedExpected.valorEsperado)})
-                    </button>
-                  ) : cobrarOpen && !cobrarValidated ? (
+                  ) : (
+                    <>
+                      <div className="rounded-xl bg-emerald-500/10 border border-emerald-500/30 px-3 py-2 text-emerald-200 font-bold flex items-center gap-2 text-[11px]">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                        <span>Llegada registrada en la ubicación del cliente</span>
+                      </div>
+
+                      {guidedIsPrepaidSingleStep ? (
+                        <div className="space-y-3 bg-emerald-500/10 border border-emerald-500/35 rounded-xl p-3">
+                          <p className="text-emerald-200 font-semibold">
+                            Pedido sin cobro pendiente en entrega. Entrega los productos al cliente y confirma la entrega.
+                          </p>
+                          <textarea
+                            rows={2}
+                            maxLength={500}
+                            value={guidedNotes}
+                            onChange={(e) => setGuidedNotes(e.target.value)}
+                            placeholder="Nota de entrega (opcional)..."
+                            className="w-full p-2.5 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs text-white placeholder-slate-500 resize-y"
+                          />
+                          <button
+                            type="button"
+                            disabled={saving}
+                            onClick={() =>
+                              executeDeliveryConfirmation({
+                                order: guidedOrder,
+                                cashAmount: 0,
+                                transferAmount: 0,
+                                notes: guidedNotes,
+                                proofUrl: '',
+                                onSuccess: () => setGuidedOrderId(null)
+                              })
+                            }
+                            className="w-full py-3.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg"
+                          >
+                            <CheckCircle2 className="w-4 h-4" />
+                            {saving ? 'Finalizando entrega...' : 'Confirmar Entrega'}
+                          </button>
+                        </div>
+                      ) : !cobrarOpen && !cobrarValidated ? (
+                        <button
+                          type="button"
+                          onClick={() => setCobrarOpen(true)}
+                          className="w-full py-3.5 rounded-xl bg-gradient-to-r from-orange-500 to-amber-500 hover:from-orange-400 hover:to-amber-400 text-white text-sm font-black inline-flex items-center justify-center gap-2 shadow-lg"
+                        >
+                          <Wallet className="w-4 h-4" /> Cobrar ({formatCOP(guidedExpected.valorEsperado)})
+                        </button>
+                      ) : cobrarOpen && !cobrarValidated ? (
                     <div className="bg-[#161a38] border border-orange-400/40 rounded-xl p-3.5 space-y-3">
                       <div className="flex items-center justify-between gap-2 border-b border-purple-500/20 pb-2">
                         <div>
@@ -4621,6 +5008,8 @@ export default function DeliveriesView({
                       </button>
                     </div>
                   )}
+                    </>
+                  )}
                 </div>
               )}
 
@@ -4637,10 +5026,13 @@ export default function DeliveriesView({
                     ({guidedOrder.medioRecibidoEntrega || guidedOrder.medioPago})
                   </p>
                   {(Number(guidedOrder.montoRecibidoEfectivoEntrega) > 0 ||
-                    Number(guidedOrder.montoRecibidoTransferenciaEntrega) > 0) && (
+                    Number(guidedOrder.montoRecibidoTransferenciaEntrega) > 0 ||
+                    Number(guidedOrder.montoRecibidoDatafonoEntrega) > 0) && (
                     <p className="text-[11px] text-emerald-200/80">
                       Efectivo: {formatCOP(guidedOrder.montoRecibidoEfectivoEntrega || 0)} ·
                       Transferencia: {formatCOP(guidedOrder.montoRecibidoTransferenciaEntrega || 0)}
+                      {Number(guidedOrder.montoRecibidoDatafonoEntrega) > 0 &&
+                        ` · Datáfono: ${formatCOP(guidedOrder.montoRecibidoDatafonoEntrega)}`}
                     </p>
                   )}
                   {guidedOrder.notasEntrega && <p>Nota: {guidedOrder.notasEntrega}</p>}
