@@ -28,6 +28,10 @@ import {
 } from 'lucide-react';
 import { doc, increment, runTransaction, writeBatch } from 'firebase/firestore';
 import EditOrderModal from '../components/EditOrderModal';
+import MixtoPaymentSelector, {
+  EMPTY_MIXTO_SPLIT,
+  parseMixtoSplit
+} from '../components/MixtoPaymentSelector';
 import PaymentProofModal from '../components/PaymentProofModal';
 import ReceiptModal from '../components/ReceiptModal';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
@@ -118,6 +122,7 @@ export default function DeliveriesView({
   const [confirmMode, setConfirmMode] = useState('COMPLETO');
   const [deliveryPaymentMethod, setDeliveryPaymentMethod] = useState('Efectivo');
   const [receivedAmount, setReceivedAmount] = useState('0');
+  const [deliverMixtoSplit, setDeliverMixtoSplit] = useState(EMPTY_MIXTO_SPLIT);
   const [deliveryNotes, setDeliveryNotes] = useState('');
   const [proofDataUrl, setProofDataUrl] = useState('');
   const [compressingProof, setCompressingProof] = useState(false);
@@ -129,8 +134,12 @@ export default function DeliveriesView({
   const [cobrarValidated, setCobrarValidated] = useState(false);
   const [useCashPay, setUseCashPay] = useState(true);
   const [useTransferPay, setUseTransferPay] = useState(false);
+  const [useDatafonoPay, setUseDatafonoPay] = useState(false);
+  const [useCreditPay, setUseCreditPay] = useState(false);
   const [cashReceivedInput, setCashReceivedInput] = useState('0');
   const [transferReceivedInput, setTransferReceivedInput] = useState('0');
+  const [datafonoReceivedInput, setDatafonoReceivedInput] = useState('0');
+  const [creditPlannedInput, setCreditPlannedInput] = useState('0');
   const [guidedNotes, setGuidedNotes] = useState('');
   const [guidedProofDataUrl, setGuidedProofDataUrl] = useState('');
   const [compressingGuidedProof, setCompressingGuidedProof] = useState(false);
@@ -145,6 +154,7 @@ export default function DeliveriesView({
   const [adjustCollectedAmount, setAdjustCollectedAmount] = useState('0');
   const [adjustCashAmount, setAdjustCashAmount] = useState('0');
   const [adjustTransferAmount, setAdjustTransferAmount] = useState('0');
+  const [adjustDatafonoAmount, setAdjustDatafonoAmount] = useState('0');
   const [adjustShortfallMode, setAdjustShortfallMode] = useState('CREDITO');
   const [adjustNote, setAdjustNote] = useState('');
   const [adjustProofDataUrl, setAdjustProofDataUrl] = useState('');
@@ -231,10 +241,34 @@ export default function DeliveriesView({
     setCobrarOpen(false);
     setCobrarValidated(false);
     const defaultIsTransfer = expected.medioEsperado === 'Transferencia';
-    setUseCashPay(!defaultIsTransfer);
-    setUseTransferPay(defaultIsTransfer);
-    setCashReceivedInput(defaultIsTransfer ? '0' : String(expected.valorEsperado));
-    setTransferReceivedInput(defaultIsTransfer ? String(expected.valorEsperado) : '0');
+    const defaultIsDatafono = expected.medioEsperado === 'Datáfono';
+    const defaultIsMixto = expected.medioEsperado === 'Mixto';
+    if (defaultIsMixto) {
+      const ordCash = Math.max(0, Math.round(Number(order.montoPagadoEfectivo) || 0));
+      const ordTransfer = Math.max(0, Math.round(Number(order.montoPagadoTransferencia) || 0));
+      const ordDatafono = Math.max(0, Math.round(Number(order.montoPagadoDatafono) || 0));
+      const ordCredit = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
+      const hasAnyPre = ordCash + ordTransfer + ordDatafono + ordCredit > 0;
+      setUseCashPay(hasAnyPre ? ordCash > 0 : true);
+      setUseTransferPay(hasAnyPre ? ordTransfer > 0 : true);
+      setUseDatafonoPay(hasAnyPre ? ordDatafono > 0 : true);
+      setUseCreditPay(hasAnyPre ? ordCredit > 0 : true);
+      setCashReceivedInput(String(hasAnyPre ? ordCash : expected.valorEsperado));
+      setTransferReceivedInput(String(hasAnyPre ? ordTransfer : 0));
+      setDatafonoReceivedInput(String(hasAnyPre ? ordDatafono : 0));
+      setCreditPlannedInput(String(hasAnyPre ? ordCredit : 0));
+    } else {
+      setUseCashPay(!defaultIsTransfer && !defaultIsDatafono);
+      setUseTransferPay(defaultIsTransfer);
+      setUseDatafonoPay(defaultIsDatafono);
+      setUseCreditPay(false);
+      setCashReceivedInput(
+        !defaultIsTransfer && !defaultIsDatafono ? String(expected.valorEsperado) : '0'
+      );
+      setTransferReceivedInput(defaultIsTransfer ? String(expected.valorEsperado) : '0');
+      setDatafonoReceivedInput(defaultIsDatafono ? String(expected.valorEsperado) : '0');
+      setCreditPlannedInput('0');
+    }
     setGuidedNotes('');
     setGuidedProofDataUrl('');
     setCompressingGuidedProof(false);
@@ -372,6 +406,16 @@ export default function DeliveriesView({
     setConfirmMode('COMPLETO');
     setDeliveryPaymentMethod(medioEsperado);
     setReceivedAmount(String(valorEsperado));
+    setDeliverMixtoSplit({
+      efectivo: Number(order.montoPagadoEfectivo) > 0 ? String(Math.round(order.montoPagadoEfectivo)) : '',
+      transferencia:
+        Number(order.montoPagadoTransferencia) > 0
+          ? String(Math.round(order.montoPagadoTransferencia))
+          : '',
+      credito: Number(order.saldoPendiente) > 0 ? String(Math.round(order.saldoPendiente)) : '',
+      datafono:
+        Number(order.montoPagadoDatafono) > 0 ? String(Math.round(order.montoPagadoDatafono)) : ''
+    });
     setDeliveryNotes('');
     setProofDataUrl('');
     setCompressingProof(false);
@@ -403,15 +447,26 @@ export default function DeliveriesView({
     [deliverModalOrder]
   );
 
+  const parsedDeliverMixto = useMemo(() => parseMixtoSplit(deliverMixtoSplit), [deliverMixtoSplit]);
   const deliverEffectiveMethod =
     confirmMode === 'COMPLETO' ? deliverExpected.medioEsperado : deliveryPaymentMethod;
   const deliverRawAmountNum = Number(receivedAmount);
   const deliverEffectiveAmount =
     deliverEffectiveMethod === 'Crédito'
       ? 0
-      : Number.isFinite(deliverRawAmountNum)
-        ? Math.max(0, Math.round(deliverRawAmountNum))
-        : NaN;
+      : deliverEffectiveMethod === 'Mixto'
+        ? parsedDeliverMixto.paidNow
+        : Number.isFinite(deliverRawAmountNum)
+          ? Math.max(0, Math.round(deliverRawAmountNum))
+          : NaN;
+  const deliverEffectiveTransfer =
+    deliverEffectiveMethod === 'Transferencia'
+      ? Number.isFinite(deliverEffectiveAmount)
+        ? deliverEffectiveAmount
+        : 0
+      : deliverEffectiveMethod === 'Mixto'
+        ? parsedDeliverMixto.transferencia
+        : 0;
 
   const openSupportModal = (order) => {
     setSupportModalOrder(order);
@@ -557,6 +612,8 @@ export default function DeliveriesView({
     order,
     cashAmount = 0,
     transferAmount = 0,
+    datafonoAmount = 0,
+    creditReportedAmount = 0,
     notes = '',
     proofUrl = '',
     onSuccess = null
@@ -568,8 +625,13 @@ export default function DeliveriesView({
 
     const cashAmt = Math.max(0, Math.round(Number(cashAmount) || 0));
     const transferAmt = Math.max(0, Math.round(Number(transferAmount) || 0));
-    const totalReceived = cashAmt + transferAmt;
-    const cleanNotes = String(notes || '').trim().slice(0, 500);
+    const datafonoAmt = Math.max(0, Math.round(Number(datafonoAmount) || 0));
+    const creditRepAmt = Math.max(0, Math.round(Number(creditReportedAmount) || 0));
+    const totalReceived = cashAmt + transferAmt + datafonoAmt;
+    const rawNotes = String(notes || '').trim();
+    const creditNotePrefix =
+      creditRepAmt > 0 ? `Saldo a Crédito reportado: ${formatCOP(creditRepAmt)}` : '';
+    const cleanNotes = [creditNotePrefix, rawNotes].filter(Boolean).join(' | ').slice(0, 500);
 
     if (isDom && transferAmt > 0 && !proofUrl) {
       return showToast(
@@ -596,10 +658,10 @@ export default function DeliveriesView({
 
       const runConfirmationTx = async (skipClientCxCDecrement = false) => {
         const movRef = doc(getColRef('movements'));
-        const secondAbonoRef = doc(getColRef('movements'));
         const adjustMovRef = doc(getColRef('movements'));
         const saldoCashMovRef = doc(getColRef('movements'));
         const saldoTransferMovRef = doc(getColRef('movements'));
+        const saldoDatafonoMovRef = doc(getColRef('movements'));
 
         await runTransaction(db, async (tx) => {
           const liveOrderSnap = await tx.get(orderRef);
@@ -634,35 +696,49 @@ export default function DeliveriesView({
             : liveOrder.medioPago === 'Transferencia'
               ? paidBefore
               : 0;
-        if (Math.round(cashBefore + transferBefore) !== paidBefore) {
-          cashBefore = Math.max(0, paidBefore - transferBefore);
+        const datafonoBefore =
+          typeof liveOrder.montoPagadoDatafono === 'number'
+            ? liveOrder.montoPagadoDatafono
+            : liveOrder.medioPago === 'Datáfono'
+              ? paidBefore
+              : 0;
+        if (Math.round(cashBefore + transferBefore + datafonoBefore) !== paidBefore) {
+          cashBefore = Math.max(0, paidBefore - transferBefore - datafonoBefore);
         }
 
+        const receivedMethodsCount = [cashAmt, transferAmt, datafonoAmt].filter((v) => v > 0).length;
         const finalMethod =
-          cashAmt > 0 && transferAmt > 0
+          receivedMethodsCount > 1 || (receivedMethodsCount >= 1 && creditRepAmt > 0)
             ? 'Mixto'
             : transferAmt > 0
               ? 'Transferencia'
-              : cashAmt > 0
-                ? 'Efectivo'
-                : liveExpected === 0
-                  ? liveExpectedMethod
-                  : 'Crédito';
+              : datafonoAmt > 0
+                ? 'Datáfono'
+                : cashAmt > 0
+                  ? 'Efectivo'
+                  : liveExpected === 0
+                    ? liveExpectedMethod
+                    : 'Crédito';
 
         const amountDiff = totalReceived - liveExpected;
         const methodDiff =
           liveExpected > 0 &&
-          (finalMethod !== liveExpectedMethod || (cashAmt > 0 && transferAmt > 0));
+          ((liveExpectedMethod !== 'Mixto' && finalMethod !== liveExpectedMethod) ||
+            (liveExpectedMethod !== 'Mixto' && receivedMethodsCount > 1) ||
+            creditRepAmt > 0);
         const flagNovelty = amountDiff !== 0 || methodDiff;
 
         let nextSaldoPendiente = pendingBefore;
         let nextMontoPagado = paidBefore;
         let nextCash = cashBefore;
         let nextTransfer = transferBefore;
+        let nextDatafono = datafonoBefore;
         let nextMedioPago =
           finalMethod === 'Mixto'
             ? 'Mixto'
-            : finalMethod === 'Transferencia' || finalMethod === 'Efectivo'
+            : finalMethod === 'Transferencia' ||
+                finalMethod === 'Efectivo' ||
+                finalMethod === 'Datáfono'
               ? finalMethod
               : liveOrder.medioPago || finalMethod;
         const nextRecaudoEfectivo = (Number(liveOrder.recaudoEfectivoEntrega) || 0) + cashAmt;
@@ -670,8 +746,10 @@ export default function DeliveriesView({
         let collectedForOrder = 0;
         let cashForPending = 0;
         let transferForPending = 0;
+        let datafonoForPending = 0;
         let surplusCash = 0;
         let surplusTransfer = 0;
+        let surplusDatafono = 0;
         let creditSurplus = 0;
 
         let adjustPayload = null;
@@ -683,15 +761,18 @@ export default function DeliveriesView({
               if (clientRef) {
                 surplusCash = cashAmt;
                 surplusTransfer = transferAmt;
+                surplusDatafono = datafonoAmt;
                 creditSurplus = totalReceived;
               } else {
                 nextCash = cashBefore + cashAmt;
                 nextTransfer = transferBefore + transferAmt;
+                nextDatafono = datafonoBefore + datafonoAmt;
                 nextMontoPagado = paidBefore + totalReceived;
                 adjustPayload = {
                   monto: totalReceived,
                   deltaEfectivo: cashAmt,
                   deltaTransferencia: transferAmt,
+                  deltaDatafono: datafonoAmt,
                   costoReposicion: 0,
                   montoOperativo: 0,
                   montoUtilidad: 0
@@ -700,34 +781,49 @@ export default function DeliveriesView({
             }
           } else {
             const cashApplied = Math.min(liveExpected, cashAmt);
-            const remOrder = Math.max(0, liveExpected - cashApplied);
-            const transferApplied = Math.min(remOrder, transferAmt);
+            const remAfterCash = Math.max(0, liveExpected - cashApplied);
+            const transferApplied = Math.min(remAfterCash, transferAmt);
+            const remAfterTransfer = Math.max(0, remAfterCash - transferApplied);
+            const datafonoApplied = Math.min(remAfterTransfer, datafonoAmt);
+
             const extraCash = cashAmt - cashApplied;
             const extraTransfer = transferAmt - transferApplied;
-            const extraTotal = extraCash + extraTransfer;
+            const extraDatafono = datafonoAmt - datafonoApplied;
+            const extraTotal = extraCash + extraTransfer + extraDatafono;
 
             const alreadyPaidOutsideExpected = Math.max(0, paidBefore - liveExpected);
-            const baseCashOutside = Math.min(cashBefore, alreadyPaidOutsideExpected);
-            const baseTransferOutside = Math.max(0, alreadyPaidOutsideExpected - baseCashOutside);
+            const baseTransferOutside = Math.min(transferBefore, alreadyPaidOutsideExpected);
+            const remOutside1 = Math.max(0, alreadyPaidOutsideExpected - baseTransferOutside);
+            const baseCashOutside = Math.min(cashBefore, remOutside1);
+            const baseDatafonoOutside = Math.max(0, remOutside1 - baseCashOutside);
 
             if (extraTotal > 0 && clientRef) {
               nextCash = baseCashOutside + cashApplied;
               nextTransfer = baseTransferOutside + transferApplied;
-              nextMontoPagado = nextCash + nextTransfer;
+              nextDatafono = baseDatafonoOutside + datafonoApplied;
+              nextMontoPagado = nextCash + nextTransfer + nextDatafono;
               surplusCash = extraCash;
               surplusTransfer = extraTransfer;
+              surplusDatafono = extraDatafono;
               creditSurplus = extraTotal;
             } else {
               nextCash = baseCashOutside + cashAmt;
               nextTransfer = baseTransferOutside + transferAmt;
-              nextMontoPagado = nextCash + nextTransfer;
+              nextDatafono = baseDatafonoOutside + datafonoAmt;
+              nextMontoPagado = nextCash + nextTransfer + nextDatafono;
             }
 
             const deltaMonto = nextMontoPagado - paidBefore;
             const deltaEfectivo = nextCash - cashBefore;
             const deltaTransferencia = nextTransfer - transferBefore;
+            const deltaDatafono = nextDatafono - datafonoBefore;
 
-            if (deltaMonto !== 0 || deltaEfectivo !== 0 || deltaTransferencia !== 0) {
+            if (
+              deltaMonto !== 0 ||
+              deltaEfectivo !== 0 ||
+              deltaTransferencia !== 0 ||
+              deltaDatafono !== 0
+            ) {
               let deltaReposicion = 0;
               let deltaOperativo = 0;
               let deltaUtilidad = 0;
@@ -748,6 +844,7 @@ export default function DeliveriesView({
                 monto: deltaMonto,
                 deltaEfectivo,
                 deltaTransferencia,
+                deltaDatafono,
                 costoReposicion: deltaReposicion,
                 montoOperativo: deltaOperativo,
                 montoUtilidad: deltaUtilidad
@@ -756,32 +853,39 @@ export default function DeliveriesView({
           }
         } else {
           cashForPending = Math.min(pendingBefore, cashAmt);
-          const remPending = Math.max(0, pendingBefore - cashForPending);
-          transferForPending = Math.min(remPending, transferAmt);
-          collectedForOrder = cashForPending + transferForPending;
+          const remAfterCash = Math.max(0, pendingBefore - cashForPending);
+          transferForPending = Math.min(remAfterCash, transferAmt);
+          const remAfterTransfer = Math.max(0, remAfterCash - transferForPending);
+          datafonoForPending = Math.min(remAfterTransfer, datafonoAmt);
+          collectedForOrder = cashForPending + transferForPending + datafonoForPending;
 
           const extraCash = cashAmt - cashForPending;
           const extraTransfer = transferAmt - transferForPending;
-          const extraTotal = extraCash + extraTransfer;
+          const extraDatafono = datafonoAmt - datafonoForPending;
+          const extraTotal = extraCash + extraTransfer + extraDatafono;
 
           nextSaldoPendiente = pendingBefore - collectedForOrder;
           nextMontoPagado = paidBefore + collectedForOrder;
           nextCash = cashBefore + cashForPending;
           nextTransfer = transferBefore + transferForPending;
+          nextDatafono = datafonoBefore + datafonoForPending;
 
           if (extraTotal > 0) {
             if (clientRef) {
               surplusCash = extraCash;
               surplusTransfer = extraTransfer;
+              surplusDatafono = extraDatafono;
               creditSurplus = extraTotal;
             } else {
               nextCash += extraCash;
               nextTransfer += extraTransfer;
+              nextDatafono += extraDatafono;
               nextMontoPagado += extraTotal;
               adjustPayload = {
                 monto: extraTotal,
                 deltaEfectivo: extraCash,
                 deltaTransferencia: extraTransfer,
+                deltaDatafono: extraDatafono,
                 costoReposicion: 0,
                 montoOperativo: 0,
                 montoUtilidad: 0
@@ -790,20 +894,25 @@ export default function DeliveriesView({
           }
         }
 
+        const finalPaidMethodsCount = [nextCash, nextTransfer, nextDatafono].filter(
+          (v) => v > 0
+        ).length;
+        if (finalPaidMethodsCount > 1 || (finalPaidMethodsCount >= 1 && nextSaldoPendiente > 0)) {
+          nextMedioPago = 'Mixto';
+        }
+
         const prevAdjustIds = Array.isArray(liveOrder.movimientosAjusteIds)
           ? liveOrder.movimientosAjusteIds
           : [];
         if (adjustPayload) {
           extraAdjustIds.push(adjustMovRef.id);
         }
-        const hasSplitPendingAbonos = cashForPending > 0 && transferForPending > 0;
-        if (hasSplitPendingAbonos) {
-          extraAdjustIds.push(secondAbonoRef.id);
-        }
 
         const paymentParts = [];
         if (cashAmt > 0) paymentParts.push(`Efec: ${formatCOP(cashAmt)}`);
         if (transferAmt > 0) paymentParts.push(`Transf: ${formatCOP(transferAmt)}`);
+        if (datafonoAmt > 0) paymentParts.push(`Datáfono: ${formatCOP(datafonoAmt)}`);
+        if (creditRepAmt > 0) paymentParts.push(`Crédito: ${formatCOP(creditRepAmt)}`);
         const breakdownLabel = paymentParts.length > 0 ? paymentParts.join(' + ') : '$0';
         const diffLabel =
           amountDiff > 0
@@ -818,6 +927,7 @@ export default function DeliveriesView({
         const surplusMovIds = [];
         if (surplusCash > 0) surplusMovIds.push(saldoCashMovRef.id);
         if (surplusTransfer > 0) surplusMovIds.push(saldoTransferMovRef.id);
+        if (surplusDatafono > 0) surplusMovIds.push(saldoDatafonoMovRef.id);
         const prevSurplusIds = Array.isArray(liveOrder.movimientosSaldoAFavorIds)
           ? liveOrder.movimientosSaldoAFavorIds
           : liveOrder.movimientoSaldoAFavorId
@@ -843,6 +953,7 @@ export default function DeliveriesView({
           montoPagado: nextMontoPagado,
           montoPagadoEfectivo: nextCash,
           montoPagadoTransferencia: nextTransfer,
+          montoPagadoDatafono: nextDatafono,
           recaudoEfectivoEntrega: nextRecaudoEfectivo,
           saldoPendiente: nextSaldoPendiente,
           fechaEntrega: nowIso,
@@ -851,6 +962,7 @@ export default function DeliveriesView({
           valorRecibidoEntrega: totalReceived,
           montoRecibidoEfectivoEntrega: cashAmt,
           montoRecibidoTransferenciaEntrega: transferAmt,
+          montoRecibidoDatafonoEntrega: datafonoAmt,
           medioRecibidoEntrega: finalMethod,
           notasEntrega: effectiveDeliveryNotes,
           novedadPendiente: effectiveFlagNovelty,
@@ -884,6 +996,8 @@ export default function DeliveriesView({
                   valorRecibido: totalReceived,
                   montoEfectivoRecibido: cashAmt,
                   montoTransferenciaRecibida: transferAmt,
+                  montoDatafonoRecibido: datafonoAmt,
+                  montoCreditoReportado: creditRepAmt,
                   diferencia: amountDiff,
                   medioEsperado: liveExpectedMethod,
                   medioRecibido: finalMethod,
@@ -931,13 +1045,24 @@ export default function DeliveriesView({
         }
 
         if (collectedForOrder > 0) {
-          const primaryMethod = cashForPending > 0 ? 'Efectivo' : 'Transferencia';
-          const primaryAmount = cashForPending > 0 ? cashForPending : transferForPending;
-          const costPrimary =
-            liveTotal > 0 ? Math.round(liveCost * (primaryAmount / liveTotal)) : 0;
-          const primarySplit = calcularRepartoFinanciero(
-            primaryAmount,
-            costPrimary,
+          const abonoMethodsCount = [
+            cashForPending,
+            transferForPending,
+            datafonoForPending
+          ].filter((v) => v > 0).length;
+          const abonoMethod =
+            abonoMethodsCount > 1
+              ? 'Mixto'
+              : cashForPending > 0
+                ? 'Efectivo'
+                : transferForPending > 0
+                  ? 'Transferencia'
+                  : 'Datáfono';
+          const costCollected =
+            liveTotal > 0 ? Math.round(liveCost * (collectedForOrder / liveTotal)) : 0;
+          const abonoSplit = calcularRepartoFinanciero(
+            collectedForOrder,
+            costCollected,
             config.porcentajeOperativo
           );
           tx.set(movRef, {
@@ -945,41 +1070,19 @@ export default function DeliveriesView({
             tipo: 'ABONO_CLIENTE',
             descripcion: `Entrega ${liveOrder.consecutivo} (${liveOrder.clienteNombre}) - Recibido: ${breakdownLabel}${flagNovelty ? ' [CON NOVEDAD]' : ''}${cleanNotes ? ` | Nota: ${cleanNotes}` : ''}`,
             observaciones: cleanNotes,
-            monto: primaryAmount,
-            costoReposicion: primarySplit.costoReposicion,
-            montoOperativo: primarySplit.montoOperativo,
-            montoUtilidad: primarySplit.montoUtilidad,
-            medioPago: primaryMethod,
+            monto: collectedForOrder,
+            deltaEfectivo: cashForPending,
+            deltaTransferencia: transferForPending,
+            deltaDatafono: datafonoForPending,
+            costoReposicion: abonoSplit.costoReposicion,
+            montoOperativo: abonoSplit.montoOperativo,
+            montoUtilidad: abonoSplit.montoUtilidad,
+            medioPago: abonoMethod,
             usuario: activeOperator.nombre,
             rol: activeOperator.rol,
             fecha: nowIso,
             referenciaId: order.id
           });
-
-          if (hasSplitPendingAbonos) {
-            const costSec =
-              liveTotal > 0 ? Math.round(liveCost * (transferForPending / liveTotal)) : 0;
-            const secSplit = calcularRepartoFinanciero(
-              transferForPending,
-              costSec,
-              config.porcentajeOperativo
-            );
-            tx.set(secondAbonoRef, {
-              consecutivo: nextConsecutivo('ENT'),
-              tipo: 'ABONO_CLIENTE',
-              descripcion: `Entrega ${liveOrder.consecutivo} (${liveOrder.clienteNombre}) - Parte Transferencia: ${formatCOP(transferForPending)}`,
-              observaciones: cleanNotes,
-              monto: transferForPending,
-              costoReposicion: secSplit.costoReposicion,
-              montoOperativo: secSplit.montoOperativo,
-              montoUtilidad: secSplit.montoUtilidad,
-              medioPago: 'Transferencia',
-              usuario: activeOperator.nombre,
-              rol: activeOperator.rol,
-              fecha: nowIso,
-              referenciaId: order.id
-            });
-          }
         } else {
           tx.set(movRef, {
             consecutivo: nextConsecutivo('ENT'),
@@ -1007,6 +1110,7 @@ export default function DeliveriesView({
             monto: adjustPayload.monto,
             deltaEfectivo: adjustPayload.deltaEfectivo,
             deltaTransferencia: adjustPayload.deltaTransferencia,
+            deltaDatafono: adjustPayload.deltaDatafono || 0,
             costoReposicion: adjustPayload.costoReposicion,
             montoOperativo: adjustPayload.montoOperativo,
             montoUtilidad: adjustPayload.montoUtilidad,
@@ -1048,6 +1152,25 @@ export default function DeliveriesView({
             montoOperativo: 0,
             montoUtilidad: 0,
             medioPago: 'Transferencia',
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: order.id,
+            clienteId: liveOrder.clienteId
+          });
+        }
+
+        if (surplusDatafono > 0) {
+          tx.set(saldoDatafonoMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'SALDO_A_FAVOR',
+            descripcion: `Excedente en datáfono abonado a saldo a favor de ${liveOrder.clienteNombre} (${liveOrder.consecutivo})`,
+            observaciones: cleanNotes,
+            monto: surplusDatafono,
+            costoReposicion: 0,
+            montoOperativo: 0,
+            montoUtilidad: 0,
+            medioPago: 'Datáfono',
             usuario: activeOperator.nombre,
             rol: activeOperator.rol,
             fecha: nowIso,
@@ -1131,13 +1254,33 @@ export default function DeliveriesView({
       );
     }
 
-    const cashAmount = deliverEffectiveMethod === 'Efectivo' ? deliverEffectiveAmount : 0;
-    const transferAmount = deliverEffectiveMethod === 'Transferencia' ? deliverEffectiveAmount : 0;
+    const cashAmount =
+      deliverEffectiveMethod === 'Mixto'
+        ? parsedDeliverMixto.efectivo
+        : deliverEffectiveMethod === 'Efectivo'
+          ? deliverEffectiveAmount
+          : 0;
+    const transferAmount =
+      deliverEffectiveMethod === 'Mixto'
+        ? parsedDeliverMixto.transferencia
+        : deliverEffectiveMethod === 'Transferencia'
+          ? deliverEffectiveAmount
+          : 0;
+    const datafonoAmount =
+      deliverEffectiveMethod === 'Mixto'
+        ? parsedDeliverMixto.datafono
+        : deliverEffectiveMethod === 'Datáfono'
+          ? deliverEffectiveAmount
+          : 0;
+    const creditReportedAmount =
+      deliverEffectiveMethod === 'Mixto' ? parsedDeliverMixto.credito : 0;
 
     await executeDeliveryConfirmation({
       order: deliverModalOrder,
       cashAmount,
       transferAmount,
+      datafonoAmount,
+      creditReportedAmount,
       notes: cleanNotes,
       proofUrl: transferAmount > 0 ? proofDataUrl : '',
       onSuccess: () => setDeliverModalOrder(null)
@@ -1151,20 +1294,40 @@ export default function DeliveriesView({
         ? Number(order.novedadEntrega.montoEfectivoRecibido) || 0
         : order.montoRecibidoEfectivoEntrega !== undefined
           ? Number(order.montoRecibidoEfectivoEntrega) || 0
-          : null;
+          : typeof order.montoPagadoEfectivo === 'number'
+            ? Number(order.montoPagadoEfectivo) || 0
+            : null;
     const transferReported =
       order.novedadEntrega?.montoTransferenciaRecibida !== undefined
         ? Number(order.novedadEntrega.montoTransferenciaRecibida) || 0
         : order.montoRecibidoTransferenciaEntrega !== undefined
           ? Number(order.montoRecibidoTransferenciaEntrega) || 0
-          : null;
+          : typeof order.montoPagadoTransferencia === 'number'
+            ? Number(order.montoPagadoTransferencia) || 0
+            : null;
+    const datafonoReported =
+      order.novedadEntrega?.montoDatafonoRecibido !== undefined
+        ? Number(order.novedadEntrega.montoDatafonoRecibido) || 0
+        : order.montoRecibidoDatafonoEntrega !== undefined
+          ? Number(order.montoRecibidoDatafonoEntrega) || 0
+          : typeof order.montoPagadoDatafono === 'number'
+            ? Number(order.montoPagadoDatafono) || 0
+            : null;
 
     const defaultCollected =
       order.novedadEntrega?.valorRecibido !== undefined
         ? Number(order.novedadEntrega.valorRecibido)
         : Number(order.montoPagado) || valorEsperado;
+    const activeReportedCount = [
+      cashReported || 0,
+      transferReported || 0,
+      datafonoReported || 0
+    ].filter((v) => v > 0).length;
     const isSplitReported =
-      cashReported !== null && transferReported !== null && cashReported > 0 && transferReported > 0;
+      activeReportedCount > 1 ||
+      (activeReportedCount >= 1 &&
+        ((Number(order.saldoPendiente) || 0) > 0 ||
+          (Number(order.novedadEntrega?.montoCreditoReportado) || 0) > 0));
     const defaultMethod = isSplitReported
       ? 'Mixto'
       : order.novedadEntrega?.medioRecibido || order.medioPago || 'Efectivo';
@@ -1187,6 +1350,15 @@ export default function DeliveriesView({
         transferReported !== null
           ? transferReported
           : defaultMethod === 'Transferencia'
+            ? defaultCollected
+            : 0
+      )
+    );
+    setAdjustDatafonoAmount(
+      String(
+        datafonoReported !== null
+          ? datafonoReported
+          : defaultMethod === 'Datáfono'
             ? defaultCollected
             : 0
       )
@@ -1217,13 +1389,23 @@ export default function DeliveriesView({
           : adjustMethod === 'Mixto'
             ? Math.round(Number(adjustTransferAmount))
             : 0;
-    const targetRaw = targetCashRaw + targetTransferRaw;
+    const targetDatafonoRaw =
+      adjustMethod === 'Crédito'
+        ? 0
+        : adjustMethod === 'Datáfono'
+          ? Math.round(Number(adjustCollectedAmount))
+          : adjustMethod === 'Mixto'
+            ? Math.round(Number(adjustDatafonoAmount))
+            : 0;
+    const targetRaw = targetCashRaw + targetTransferRaw + targetDatafonoRaw;
 
     if (
       !Number.isFinite(targetCashRaw) ||
       targetCashRaw < 0 ||
       !Number.isFinite(targetTransferRaw) ||
-      targetTransferRaw < 0
+      targetTransferRaw < 0 ||
+      !Number.isFinite(targetDatafonoRaw) ||
+      targetDatafonoRaw < 0
     ) {
       return showToast('Ingresa valores pagados válidos', 'warning');
     }
@@ -1310,18 +1492,24 @@ export default function DeliveriesView({
             liveOrder.montoPagadoTransferencia ??
               (liveOrder.medioPago === 'Transferencia' ? liveOrder.montoPagado : 0)
           ) || 0;
-        const prevPaid = prevCash + prevTransfer;
+        const prevDatafono =
+          Number(
+            liveOrder.montoPagadoDatafono ??
+              (liveOrder.medioPago === 'Datáfono' ? liveOrder.montoPagado : 0)
+          ) || 0;
+        const prevPaid = prevCash + prevTransfer + prevDatafono;
         const prevSaldoPendiente = Math.max(0, Math.round(Number(liveOrder.saldoPendiente) || 0));
         const prevExcedente = Math.max(0, Math.round(Number(liveOrder.excedenteSaldoAFavor) || 0));
 
         const nextCash = Math.min(targetPaidAppliedToOrder, targetCashRaw);
-        const nextTransfer = Math.min(
-          Math.max(0, targetPaidAppliedToOrder - nextCash),
-          targetTransferRaw
-        );
+        const remAfterCash = Math.max(0, targetPaidAppliedToOrder - nextCash);
+        const nextTransfer = Math.min(remAfterCash, targetTransferRaw);
+        const remAfterTransfer = Math.max(0, remAfterCash - nextTransfer);
+        const nextDatafono = Math.min(remAfterTransfer, targetDatafonoRaw);
         const deltaMonto = targetPaidAppliedToOrder - prevPaid;
         const deltaEfectivo = nextCash - prevCash;
         const deltaTransferencia = nextTransfer - prevTransfer;
+        const deltaDatafono = nextDatafono - prevDatafono;
         const deltaCxC = nextSaldoPendiente - prevSaldoPendiente;
         const deltaAFavor = excedenteNew - prevExcedente;
 
@@ -1378,6 +1566,7 @@ export default function DeliveriesView({
           deltaMonto !== 0 ||
           deltaEfectivo !== 0 ||
           deltaTransferencia !== 0 ||
+          deltaDatafono !== 0 ||
           deltaCxC !== 0 ||
           adjustMethod !== liveOrder.medioPago ||
           Boolean(cleanAdjustNote);
@@ -1395,9 +1584,11 @@ export default function DeliveriesView({
           montoPagado: targetPaidAppliedToOrder,
           montoPagadoEfectivo: nextCash,
           montoPagadoTransferencia: nextTransfer,
+          montoPagadoDatafono: nextDatafono,
           recaudoEfectivoEntrega: targetCashRaw,
           montoRecibidoEfectivoEntrega: targetCashRaw,
           montoRecibidoTransferenciaEntrega: targetTransferRaw,
+          montoRecibidoDatafonoEntrega: targetDatafonoRaw,
           saldoPendiente: nextSaldoPendiente,
           excedenteSaldoAFavor: excedenteNew,
           reparto: nextReparto,
@@ -1455,6 +1646,7 @@ export default function DeliveriesView({
             monto: deltaMonto,
             deltaEfectivo,
             deltaTransferencia,
+            deltaDatafono,
             costoReposicion: deltaReposicion,
             montoOperativo: deltaOperativo,
             montoUtilidad: deltaUtilidad,
@@ -1625,7 +1817,8 @@ export default function DeliveriesView({
               ['VENTA', 'ABONO_CLIENTE', 'AJUSTE_PEDIDO'].includes(movement.tipo) &&
               ((Number(movement.monto) || 0) !== 0 ||
                 (Number(movement.deltaEfectivo) || 0) !== 0 ||
-                (Number(movement.deltaTransferencia) || 0) !== 0)
+                (Number(movement.deltaTransferencia) || 0) !== 0 ||
+                (Number(movement.deltaDatafono) || 0) !== 0)
           );
 
         const reversedTotal = paidMovements.reduce(
@@ -1715,6 +1908,9 @@ export default function DeliveriesView({
               : {}),
             ...(payment.deltaTransferencia !== undefined
               ? { deltaTransferencia: Number(payment.deltaTransferencia) || 0 }
+              : {}),
+            ...(payment.deltaDatafono !== undefined
+              ? { deltaDatafono: Number(payment.deltaDatafono) || 0 }
               : {}),
             costoReposicion: Number(payment.costoReposicion) || 0,
             montoOperativo: Number(payment.montoOperativo) || 0,
@@ -2028,7 +2224,8 @@ export default function DeliveriesView({
       ? 0
       : adjustMethod === 'Mixto'
         ? Math.max(0, Math.round(Number(adjustCashAmount) || 0)) +
-          Math.max(0, Math.round(Number(adjustTransferAmount) || 0))
+          Math.max(0, Math.round(Number(adjustTransferAmount) || 0)) +
+          Math.max(0, Math.round(Number(adjustDatafonoAmount) || 0))
         : Math.max(0, Math.round(Number(adjustCollectedAmount) || 0));
   const adjustParsedTransfer =
     adjustMethod === 'Transferencia'
@@ -2043,7 +2240,13 @@ export default function DeliveriesView({
   const guidedTransferAmount = useTransferPay
     ? Math.max(0, Math.round(Number(transferReceivedInput) || 0))
     : 0;
-  const guidedTotalReceived = guidedCashAmount + guidedTransferAmount;
+  const guidedDatafonoAmount = useDatafonoPay
+    ? Math.max(0, Math.round(Number(datafonoReceivedInput) || 0))
+    : 0;
+  const guidedCreditAmount = useCreditPay
+    ? Math.max(0, Math.round(Number(creditPlannedInput) || 0))
+    : 0;
+  const guidedTotalReceived = guidedCashAmount + guidedTransferAmount + guidedDatafonoAmount;
   const guidedAmountDiff = guidedTotalReceived - guidedExpected.valorEsperado;
   const guidedMapsRouteUrl = guidedOrder
     ? buildMapsRouteFromOriginUrl(
@@ -2876,8 +3079,8 @@ export default function DeliveriesView({
                   <label className="text-xs font-semibold text-slate-400 block mb-1.5">
                     Medio de pago realmente recibido
                   </label>
-                  <div className="grid grid-cols-3 gap-2">
-                    {['Efectivo', 'Transferencia', 'Crédito'].map((m) => (
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
+                    {['Efectivo', 'Transferencia', 'Datáfono', 'Crédito', 'Mixto'].map((m) => (
                       <button
                         key={m}
                         type="button"
@@ -2885,7 +3088,7 @@ export default function DeliveriesView({
                           setDeliveryPaymentMethod(m);
                           if (m === 'Crédito') setReceivedAmount('0');
                         }}
-                        className={`py-2 rounded-xl text-xs font-bold border ${
+                        className={`py-2 px-1.5 rounded-xl text-xs font-bold border ${
                           deliveryPaymentMethod === m
                             ? 'bg-purple-600 text-white border-purple-400'
                             : 'bg-[#0f1229] text-slate-300 border-purple-500/25'
@@ -2897,21 +3100,31 @@ export default function DeliveriesView({
                   </div>
                 </div>
 
-                {deliveryPaymentMethod !== 'Crédito' && (
-                  <div>
-                    <label className="text-xs font-semibold text-slate-400 block mb-1">
-                      Valor recibido ($)
-                    </label>
-                    <input
-                      type="number"
-                      inputMode="numeric"
-                      min="0"
-                      step="1"
-                      value={receivedAmount}
-                      onChange={(e) => setReceivedAmount(e.target.value)}
-                      className="w-full p-2.5 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm font-bold text-white"
-                    />
-                  </div>
+                {deliveryPaymentMethod === 'Mixto' ? (
+                  <MixtoPaymentSelector
+                    totalTarget={deliverExpected.valorEsperado}
+                    split={deliverMixtoSplit}
+                    onChange={setDeliverMixtoSplit}
+                    hasClient={Boolean(deliverModalOrder.clienteId)}
+                    creditHint="El monto marcado a Crédito se notificará a bodega/admin para cuadrar la cartera del cliente."
+                  />
+                ) : (
+                  deliveryPaymentMethod !== 'Crédito' && (
+                    <div>
+                      <label className="text-xs font-semibold text-slate-400 block mb-1">
+                        Valor recibido ($)
+                      </label>
+                      <input
+                        type="number"
+                        inputMode="numeric"
+                        min="0"
+                        step="1"
+                        value={receivedAmount}
+                        onChange={(e) => setReceivedAmount(e.target.value)}
+                        className="w-full p-2.5 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm font-bold text-white"
+                      />
+                    </div>
+                  )
                 )}
 
                 {Number.isFinite(deliverEffectiveAmount) &&
@@ -2940,14 +3153,14 @@ export default function DeliveriesView({
               </div>
             )}
 
-            {deliverEffectiveMethod === 'Transferencia' &&
-              (deliverEffectiveAmount > 0 || !deliverModalOrder.tieneSoportePago) && (
+            {(deliverEffectiveTransfer > 0 ||
+              (deliverEffectiveMethod === 'Transferencia' && !deliverModalOrder.tieneSoportePago)) && (
                 <div className="bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-purple-200 flex items-center gap-1.5">
                       <Camera className="w-4 h-4 text-orange-400" />
                       Soporte fotográfico de transferencia{' '}
-                      {isDom && deliverEffectiveAmount > 0 ? '*' : '(Opcional)'}
+                      {isDom && deliverEffectiveTransfer > 0 ? '*' : '(Opcional)'}
                     </span>
                     {proofDataUrl && (
                       <button
@@ -2959,9 +3172,9 @@ export default function DeliveriesView({
                       </button>
                     )}
                   </div>
-                  {deliverInstruction.type === 'COBRAR_EXCEDENTE' && deliverEffectiveAmount > 0 && (
+                  {deliverInstruction.type === 'COBRAR_EXCEDENTE' && deliverEffectiveTransfer > 0 && (
                     <p className="text-amber-300 font-semibold">
-                      Adjunta el soporte del excedente cobrado por transferencia ({formatCOP(deliverEffectiveAmount)}).
+                      Adjunta el soporte del excedente cobrado por transferencia ({formatCOP(deliverEffectiveTransfer)}).
                     </p>
                   )}
                   <label className="block w-full text-center py-2.5 px-3 rounded-lg bg-[#0f1229] hover:bg-purple-600/20 border border-dashed border-purple-500/40 text-purple-200 font-semibold cursor-pointer">
@@ -3168,15 +3381,18 @@ export default function DeliveriesView({
                       setAdjustCollectedAmount('0');
                       setAdjustCashAmount('0');
                       setAdjustTransferAmount('0');
+                      setAdjustDatafonoAmount('0');
                     } else if (next === 'Mixto') {
                       const prevVal = Math.max(0, Math.round(Number(adjustCollectedAmount) || 0));
                       if (
                         Math.round(Number(adjustCashAmount) || 0) === 0 &&
                         Math.round(Number(adjustTransferAmount) || 0) === 0 &&
+                        Math.round(Number(adjustDatafonoAmount) || 0) === 0 &&
                         prevVal > 0
                       ) {
                         setAdjustCashAmount(String(prevVal));
                         setAdjustTransferAmount('0');
+                        setAdjustDatafonoAmount('0');
                       }
                     }
                   }}
@@ -3184,7 +3400,8 @@ export default function DeliveriesView({
                 >
                   <option value="Efectivo">Efectivo</option>
                   <option value="Transferencia">Transferencia</option>
-                  <option value="Mixto">Mixto (Efectivo + Transferencia)</option>
+                  <option value="Datáfono">Datáfono</option>
+                  <option value="Mixto">Mixto (Efectivo / Transf. / Datáfono / Crédito)</option>
                   <option value="Crédito">Crédito</option>
                 </select>
               </div>
@@ -3206,7 +3423,7 @@ export default function DeliveriesView({
                 </div>
               ) : (
                 <div className="bg-[#161a38] border border-purple-500/25 rounded-xl p-2.5 text-xs flex flex-col justify-center">
-                  <span className="text-slate-400">Total combinado</span>
+                  <span className="text-slate-400">Total pagado (sin crédito)</span>
                   <span className="font-black text-emerald-400 text-sm">
                     {formatCOP(adjustParsedCollected)}
                   </span>
@@ -3217,7 +3434,7 @@ export default function DeliveriesView({
             {adjustMethod === 'Mixto' && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  <label className="text-xs font-semibold text-emerald-300 block mb-1">
                     Efectivo recibido ($)
                   </label>
                   <input
@@ -3227,11 +3444,11 @@ export default function DeliveriesView({
                     step="1"
                     value={adjustCashAmount}
                     onChange={(e) => setAdjustCashAmount(e.target.value)}
-                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs font-bold text-white"
+                    className="w-full p-2.5 bg-[#161a38] border border-emerald-500/30 rounded-xl text-xs font-bold text-white"
                   />
                 </div>
                 <div>
-                  <label className="text-xs font-semibold text-slate-400 block mb-1">
+                  <label className="text-xs font-semibold text-cyan-300 block mb-1">
                     Transferencia recibida ($)
                   </label>
                   <input
@@ -3241,8 +3458,30 @@ export default function DeliveriesView({
                     step="1"
                     value={adjustTransferAmount}
                     onChange={(e) => setAdjustTransferAmount(e.target.value)}
-                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs font-bold text-white"
+                    className="w-full p-2.5 bg-[#161a38] border border-cyan-500/30 rounded-xl text-xs font-bold text-white"
                   />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-purple-300 block mb-1">
+                    Datáfono recibido ($)
+                  </label>
+                  <input
+                    type="number"
+                    inputMode="numeric"
+                    min="0"
+                    step="1"
+                    value={adjustDatafonoAmount}
+                    onChange={(e) => setAdjustDatafonoAmount(e.target.value)}
+                    className="w-full p-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl text-xs font-bold text-white"
+                  />
+                </div>
+                <div className="bg-[#161a38] border border-amber-500/30 rounded-xl p-2.5 flex flex-col justify-center">
+                  <span className="text-[11px] font-semibold text-amber-300">
+                    Crédito / Saldo faltante ($)
+                  </span>
+                  <span className="text-sm font-black text-amber-200 tabular-nums">
+                    {formatCOP(adjustShortfall)}
+                  </span>
                 </div>
               </div>
             )}
@@ -4005,7 +4244,7 @@ export default function DeliveriesView({
 
                       <div className="space-y-1.5">
                         <p className="text-[11px] font-semibold text-slate-300">
-                          Selecciona uno o ambos medios de pago recibidos:
+                          Selecciona uno o varios medios de pago:
                         </p>
                         <div className="grid grid-cols-2 gap-2">
                           <button
@@ -4041,6 +4280,44 @@ export default function DeliveriesView({
                           >
                             Transferencia {useTransferPay ? '✓' : ''}
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = !useCreditPay;
+                              setUseCreditPay(next);
+                              if (!next) {
+                                setCreditPlannedInput('0');
+                              } else {
+                                const rem = Math.max(
+                                  0,
+                                  guidedExpected.valorEsperado - guidedTotalReceived
+                                );
+                                if (rem > 0) setCreditPlannedInput(String(rem));
+                              }
+                            }}
+                            className={`py-2 px-2.5 rounded-xl font-bold border ${
+                              useCreditPay
+                                ? 'bg-amber-600/30 border-amber-400 text-white'
+                                : 'bg-[#0f1229] border-purple-500/25 text-slate-400'
+                            }`}
+                          >
+                            Crédito {useCreditPay ? '✓' : ''}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const next = !useDatafonoPay;
+                              setUseDatafonoPay(next);
+                              if (!next) setDatafonoReceivedInput('0');
+                            }}
+                            className={`py-2 px-2.5 rounded-xl font-bold border ${
+                              useDatafonoPay
+                                ? 'bg-purple-600/35 border-purple-400 text-white'
+                                : 'bg-[#0f1229] border-purple-500/25 text-slate-400'
+                            }`}
+                          >
+                            Datáfono {useDatafonoPay ? '✓' : ''}
+                          </button>
                         </div>
                         <div className="flex gap-2 pt-0.5">
                           <button
@@ -4048,22 +4325,35 @@ export default function DeliveriesView({
                             onClick={() => {
                               setUseCashPay(true);
                               setUseTransferPay(true);
-                              if (guidedCashAmount === 0 && guidedTransferAmount === 0) {
+                              setUseCreditPay(true);
+                              setUseDatafonoPay(true);
+                              if (
+                                guidedCashAmount === 0 &&
+                                guidedTransferAmount === 0 &&
+                                guidedDatafonoAmount === 0 &&
+                                guidedCreditAmount === 0
+                              ) {
                                 setCashReceivedInput(String(guidedExpected.valorEsperado));
                                 setTransferReceivedInput('0');
+                                setDatafonoReceivedInput('0');
+                                setCreditPlannedInput('0');
                               }
                             }}
                             className="flex-1 py-1.5 px-2 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/35 text-[11px] font-bold text-purple-200"
                           >
-                            Pago Mixto (Efectivo + Transf.)
+                            Pago Mixto (Todos los medios)
                           </button>
                           <button
                             type="button"
                             onClick={() => {
                               setUseCashPay(false);
                               setUseTransferPay(false);
+                              setUseDatafonoPay(false);
+                              setUseCreditPay(true);
                               setCashReceivedInput('0');
                               setTransferReceivedInput('0');
+                              setDatafonoReceivedInput('0');
+                              setCreditPlannedInput(String(guidedExpected.valorEsperado));
                               setGuidedProofDataUrl('');
                             }}
                             className="py-1.5 px-2.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/35 text-[11px] font-bold text-rose-200"
@@ -4075,7 +4365,7 @@ export default function DeliveriesView({
 
                       {useCashPay && (
                         <div>
-                          <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                          <label className="text-[11px] font-semibold text-emerald-300 block mb-1">
                             Valor recibido en Efectivo ($)
                           </label>
                           <input
@@ -4092,7 +4382,7 @@ export default function DeliveriesView({
 
                       {useTransferPay && (
                         <div>
-                          <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                          <label className="text-[11px] font-semibold text-cyan-300 block mb-1">
                             Valor recibido por Transferencia ($)
                           </label>
                           <input
@@ -4103,6 +4393,40 @@ export default function DeliveriesView({
                             value={transferReceivedInput}
                             onChange={(e) => setTransferReceivedInput(e.target.value)}
                             className="w-full p-2.5 bg-[#0f1229] border border-cyan-500/35 rounded-xl text-sm font-black text-white"
+                          />
+                        </div>
+                      )}
+
+                      {useDatafonoPay && (
+                        <div>
+                          <label className="text-[11px] font-semibold text-purple-300 block mb-1">
+                            Valor recibido por Datáfono ($)
+                          </label>
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min="0"
+                            step="1"
+                            value={datafonoReceivedInput}
+                            onChange={(e) => setDatafonoReceivedInput(e.target.value)}
+                            className="w-full p-2.5 bg-[#0f1229] border border-purple-500/35 rounded-xl text-sm font-black text-white"
+                          />
+                        </div>
+                      )}
+
+                      {useCreditPay && (
+                        <div>
+                          <label className="text-[11px] font-semibold text-amber-300 block mb-1">
+                            Valor dejado a Crédito / Pendiente ($)
+                          </label>
+                          <input
+                            type="number"
+                            inputMode="numeric"
+                            min="0"
+                            step="1"
+                            value={creditPlannedInput}
+                            onChange={(e) => setCreditPlannedInput(e.target.value)}
+                            className="w-full p-2.5 bg-[#0f1229] border border-amber-500/35 rounded-xl text-sm font-black text-white"
                           />
                         </div>
                       )}
@@ -4245,6 +4569,22 @@ export default function DeliveriesView({
                             </strong>
                           </div>
                         )}
+                        {guidedDatafonoAmount > 0 && (
+                          <div className="flex justify-between text-slate-200">
+                            <span>Datáfono recibido:</span>
+                            <strong className="text-purple-300">
+                              {formatCOP(guidedDatafonoAmount)}
+                            </strong>
+                          </div>
+                        )}
+                        {guidedCreditAmount > 0 && (
+                          <div className="flex justify-between text-slate-200">
+                            <span>Crédito / Saldo pendiente:</span>
+                            <strong className="text-amber-300">
+                              {formatCOP(guidedCreditAmount)}
+                            </strong>
+                          </div>
+                        )}
                         <div className="flex justify-between border-t border-purple-500/15 pt-1 font-black text-white">
                           <span>Total recibido:</span>
                           <span>{formatCOP(guidedTotalReceived)}</span>
@@ -4267,6 +4607,8 @@ export default function DeliveriesView({
                             order: guidedOrder,
                             cashAmount: guidedCashAmount,
                             transferAmount: guidedTransferAmount,
+                            datafonoAmount: guidedDatafonoAmount,
+                            creditReportedAmount: guidedCreditAmount,
                             notes: guidedNotes,
                             proofUrl: guidedTransferAmount > 0 ? guidedProofDataUrl : '',
                             onSuccess: () => setGuidedOrderId(null)

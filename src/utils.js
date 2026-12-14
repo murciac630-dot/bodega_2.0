@@ -297,6 +297,12 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
   let gastosOperativos = 0;
   let recaudoEfectivo = 0;
   let recaudoTransferencia = 0;
+  let recaudoDatafono = 0;
+
+  const hasExplicitDeltas = (m) =>
+    m.deltaEfectivo !== undefined ||
+    m.deltaTransferencia !== undefined ||
+    m.deltaDatafono !== undefined;
 
   for (const m of movements) {
     const monto = Number(m.monto) || 0;
@@ -309,12 +315,26 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
       fondoReposicion += reposicion;
       bolsaOperativa += operativo;
       bolsaUtilidades += utilidad;
-      if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
-      if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
+      if (hasExplicitDeltas(m)) {
+        recaudoEfectivo += Number(m.deltaEfectivo) || 0;
+        recaudoTransferencia += Number(m.deltaTransferencia) || 0;
+        recaudoDatafono += Number(m.deltaDatafono) || 0;
+      } else {
+        if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
+        if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
+        if (m.medioPago === 'Datáfono') recaudoDatafono += monto;
+      }
     } else if (m.tipo === 'SALDO_A_FAVOR') {
       ingresosRecaudados += monto;
-      if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
-      if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
+      if (hasExplicitDeltas(m)) {
+        recaudoEfectivo += Number(m.deltaEfectivo) || 0;
+        recaudoTransferencia += Number(m.deltaTransferencia) || 0;
+        recaudoDatafono += Number(m.deltaDatafono) || 0;
+      } else {
+        if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
+        if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
+        if (m.medioPago === 'Datáfono') recaudoDatafono += monto;
+      }
     } else if (m.tipo === 'AJUSTE_PEDIDO') {
       ingresosRecaudados += monto;
       fondoReposicion += reposicion;
@@ -322,6 +342,7 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
       bolsaUtilidades += utilidad;
       recaudoEfectivo += Number(m.deltaEfectivo) || 0;
       recaudoTransferencia += Number(m.deltaTransferencia) || 0;
+      recaudoDatafono += Number(m.deltaDatafono) || 0;
     } else if (m.tipo === 'GASTO_OPERATIVO') {
       gastosOperativos += monto;
       bolsaOperativa -= monto;
@@ -332,12 +353,14 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
       fondoReposicion -= reposicion;
       bolsaOperativa -= operativo;
       bolsaUtilidades -= utilidad;
-      if (m.deltaEfectivo !== undefined || m.deltaTransferencia !== undefined) {
+      if (hasExplicitDeltas(m)) {
         recaudoEfectivo -= Number(m.deltaEfectivo) || 0;
         recaudoTransferencia -= Number(m.deltaTransferencia) || 0;
+        recaudoDatafono -= Number(m.deltaDatafono) || 0;
       } else {
         if (m.medioPago === 'Efectivo') recaudoEfectivo -= monto;
         if (m.medioPago === 'Transferencia') recaudoTransferencia -= monto;
+        if (m.medioPago === 'Datáfono') recaudoDatafono -= monto;
       }
     }
   }
@@ -354,6 +377,7 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
     gastosOperativos,
     recaudoEfectivo,
     recaudoTransferencia,
+    recaudoDatafono,
     totalCxC,
     totalCxP,
     totalSaldoAFavor
@@ -368,6 +392,7 @@ export const calculatePosTotals = ({
   domicilioCosto = 0,
   medioPago = 'Efectivo',
   abonoInicial = 0,
+  mixtoSplit = null,
   usarSaldoAFavor = true,
   deliveryMode = 'INTERNO',
   deliveryAppPago = 'CLIENTE',
@@ -427,14 +452,38 @@ export const calculatePosTotals = ({
   const rawAbono = Number(abonoInicial);
   const safeAbono = Number.isFinite(rawAbono) ? Math.max(0, Math.round(rawAbono)) : 0;
 
+  const mixEfectivo =
+    mixtoSplit && Number.isFinite(Number(mixtoSplit.efectivo))
+      ? Math.max(0, Math.round(Number(mixtoSplit.efectivo)))
+      : 0;
+  const mixTransferencia =
+    mixtoSplit && Number.isFinite(Number(mixtoSplit.transferencia))
+      ? Math.max(0, Math.round(Number(mixtoSplit.transferencia)))
+      : 0;
+  const mixDatafono =
+    mixtoSplit && Number.isFinite(Number(mixtoSplit.datafono))
+      ? Math.max(0, Math.round(Number(mixtoSplit.datafono)))
+      : 0;
+  const mixCreditoInput =
+    mixtoSplit && Number.isFinite(Number(mixtoSplit.credito))
+      ? Math.max(0, Math.round(Number(mixtoSplit.credito)))
+      : 0;
+  const mixPaidRaw = mixEfectivo + mixTransferencia + mixDatafono;
+  const mixAssignedTotal = mixPaidRaw + mixCreditoInput;
+
   const montoPagadoHoy =
     medioPago === 'Crédito'
       ? 0
       : medioPago === 'Mixto'
-        ? Math.min(totalACobrar, safeAbono)
+        ? mixtoSplit
+          ? Math.min(totalACobrar, mixPaidRaw)
+          : Math.min(totalACobrar, safeAbono)
         : totalACobrar;
 
-  const saldoCredito = Math.max(0, totalACobrar - montoPagadoHoy);
+  const saldoCredito =
+    medioPago === 'Mixto' && mixtoSplit
+      ? Math.min(Math.max(0, totalACobrar - montoPagadoHoy), mixCreditoInput)
+      : Math.max(0, totalACobrar - montoPagadoHoy);
 
   return {
     subtotal,
@@ -451,7 +500,82 @@ export const calculatePosTotals = ({
     saldoAFavorRestante,
     totalACobrar,
     montoPagadoHoy,
-    saldoCredito
+    saldoCredito,
+    ...(mixtoSplit
+      ? {
+          mixEfectivo,
+          mixTransferencia,
+          mixDatafono,
+          mixCreditoInput,
+          mixAssignedTotal
+        }
+      : {})
+  };
+};
+
+export const getOrderPaymentBreakdown = (order) => {
+  if (!order) {
+    return {
+      efectivo: 0,
+      transferencia: 0,
+      datafono: 0,
+      credito: 0,
+      activeMethods: [],
+      hasSplit: false
+    };
+  }
+  const paidTotal = Math.max(0, Math.round(Number(order.montoPagado) || 0));
+  const hasExplicitCash = typeof order.montoPagadoEfectivo === 'number';
+  const hasExplicitTransfer = typeof order.montoPagadoTransferencia === 'number';
+  const hasExplicitDatafono = typeof order.montoPagadoDatafono === 'number';
+
+  let efectivo = hasExplicitCash
+    ? Math.max(0, Math.round(order.montoPagadoEfectivo))
+    : order.medioPago === 'Efectivo'
+      ? paidTotal
+      : 0;
+  let transferencia = hasExplicitTransfer
+    ? Math.max(0, Math.round(order.montoPagadoTransferencia))
+    : order.medioPago === 'Transferencia'
+      ? paidTotal
+      : 0;
+  let datafono = hasExplicitDatafono
+    ? Math.max(0, Math.round(order.montoPagadoDatafono))
+    : order.medioPago === 'Datáfono'
+      ? paidTotal
+      : 0;
+
+  if (!hasExplicitCash && !hasExplicitTransfer && !hasExplicitDatafono) {
+    const delCash = Math.max(0, Math.round(Number(order.recaudoEfectivoEntrega) || 0));
+    const delTransfer = Math.max(
+      0,
+      Math.round(Number(order.montoRecibidoTransferenciaEntrega ?? order.recaudoTransferenciaEntrega) || 0)
+    );
+    const delDatafono = Math.max(0, Math.round(Number(order.montoRecibidoDatafonoEntrega) || 0));
+    if (delCash + delTransfer + delDatafono > 0) {
+      efectivo = delCash;
+      transferencia = delTransfer;
+      datafono = delDatafono;
+    }
+  }
+
+  const credito = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
+  const activeMethods = [];
+  if (efectivo > 0) activeMethods.push({ key: 'Efectivo', label: 'Efectivo', amount: efectivo });
+  if (transferencia > 0) {
+    activeMethods.push({ key: 'Transferencia', label: 'Transferencia', amount: transferencia });
+  }
+  if (datafono > 0) activeMethods.push({ key: 'Datáfono', label: 'Datáfono', amount: datafono });
+  if (credito > 0) activeMethods.push({ key: 'Crédito', label: 'Crédito', amount: credito });
+
+  const paidMethodCount = [efectivo, transferencia, datafono].filter((v) => v > 0).length;
+  return {
+    efectivo,
+    transferencia,
+    datafono,
+    credito,
+    activeMethods,
+    hasSplit: paidMethodCount > 1 || (paidMethodCount >= 1 && credito > 0)
   };
 };
 
@@ -598,16 +722,27 @@ export const getCourierDeliveryInstruction = (order) => {
 
   const amount = explicitExpected !== null ? explicitExpected : pending > 0 ? pending : totalACobrar;
   const rawMedio = order.medioEsperadoEntrega || order.medioPago || 'Efectivo';
-  const medioEsperado = rawMedio === 'Mixto' ? 'Efectivo' : rawMedio;
+  const medioEsperado = rawMedio === 'Mixto' ? 'Mixto' : rawMedio;
   return {
     type: 'COBRAR_TOTAL',
-    label: medioEsperado === 'Transferencia' ? 'COBRAR TRANSFERENCIA' : 'COBRAR EN ENTREGA',
+    label:
+      medioEsperado === 'Transferencia'
+        ? 'COBRAR TRANSFERENCIA'
+        : medioEsperado === 'Datáfono'
+          ? 'COBRAR DATÁFONO'
+          : medioEsperado === 'Mixto'
+            ? 'COBRAR PAGO MIXTO'
+            : 'COBRAR EN ENTREGA',
     amount,
     medioEsperado,
     description:
       medioEsperado === 'Transferencia'
         ? `Cobrar ${formatCOP(amount)} por transferencia y adjuntar foto del soporte.`
-        : `Cobrar ${formatCOP(amount)} (${medioEsperado}) al entregar.`
+        : medioEsperado === 'Datáfono'
+          ? `Cobrar ${formatCOP(amount)} con datáfono al entregar.`
+          : medioEsperado === 'Mixto'
+            ? `Cobrar ${formatCOP(amount)} combinando los medios de pago acordados.`
+            : `Cobrar ${formatCOP(amount)} (${medioEsperado}) al entregar.`
   };
 };
 
@@ -872,8 +1007,20 @@ export const buildWhatsAppReceiptText = (order, config = {}) => {
     lines.push(`*TOTAL: ${formatCOP(order.total)}*`);
   }
   lines.push(`Pagado: ${formatCOP(order.montoPagado)} (${order.medioPago || 'Efectivo'})`);
+  const paymentBreakdown = getOrderPaymentBreakdown(order);
+  if (paymentBreakdown.hasSplit) {
+    if (paymentBreakdown.efectivo > 0) {
+      lines.push(`  • Efectivo: ${formatCOP(paymentBreakdown.efectivo)}`);
+    }
+    if (paymentBreakdown.transferencia > 0) {
+      lines.push(`  • Transferencia: ${formatCOP(paymentBreakdown.transferencia)}`);
+    }
+    if (paymentBreakdown.datafono > 0) {
+      lines.push(`  • Datáfono: ${formatCOP(paymentBreakdown.datafono)}`);
+    }
+  }
   if (Number(order.saldoPendiente) > 0) {
-    lines.push(`Saldo Pendiente: ${formatCOP(order.saldoPendiente)}`);
+    lines.push(`Saldo Pendiente (Crédito): ${formatCOP(order.saldoPendiente)}`);
   }
   if (order.observaciones) {
     lines.push(`Observaciones: ${order.observaciones}`);

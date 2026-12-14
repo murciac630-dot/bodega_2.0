@@ -32,6 +32,7 @@ import {
   getDefaultShiftType,
   getMondayOfWeek,
   getOrderExpectedDeliveryCollection,
+  getOrderPaymentBreakdown,
   getScheduleDays,
   getScheduleWeekStart,
   isShiftPastAssignedSchedule,
@@ -349,6 +350,7 @@ describe('computeFinancialKpis', () => {
       gastosOperativos: 10000,
       recaudoEfectivo: 80000,
       recaudoTransferencia: 50000,
+      recaudoDatafono: 0,
       totalCxC: 45000,
       totalCxP: 45000,
       totalSaldoAFavor: 0
@@ -826,7 +828,7 @@ describe('rutas de entrega, recaudo esperado y soportes de pago', () => {
       medioPago: 'Mixto'
     });
     expect(mixtoHeredado.type).toBe('COBRAR_TOTAL');
-    expect(mixtoHeredado.medioEsperado).toBe('Efectivo');
+    expect(mixtoHeredado.medioEsperado).toBe('Mixto');
   });
 
   it('valida data URLs de fotografías de soporte de transferencia y rechaza formatos inseguros', () => {
@@ -1203,6 +1205,105 @@ describe('v2.8 utilities: WhatsApp, GPS Geocerca, Timestamps y Productos Manuale
       staff
     );
     expect(parsedFlat.matched[0].notas).toHaveLength(500);
+  });
+
+  it('soporta pago Mixto con las 4 opciones (Efectivo, Transferencia, Crédito y Datáfono) en totales, KPIs y comprobante', () => {
+    const posRes = calculatePosTotals({
+      cart: [{ productId: 'p1', nombre: 'Prod 1', precioUnitario: 100000, costoUnitario: 60000, cantidad: 1 }],
+      medioPago: 'Mixto',
+      mixtoSplit: {
+        efectivo: '20000',
+        transferencia: '30000',
+        datafono: '25000',
+        credito: '25000'
+      }
+    });
+    expect(posRes.totalACobrar).toBe(100000);
+    expect(posRes.montoPagadoHoy).toBe(75000);
+    expect(posRes.saldoCredito).toBe(25000);
+    expect(posRes.mixAssignedTotal).toBe(100000);
+
+    const kpiWithMixto = computeFinancialKpis([
+      {
+        tipo: 'VENTA',
+        monto: 75000,
+        deltaEfectivo: 20000,
+        deltaTransferencia: 30000,
+        deltaDatafono: 25000,
+        costoReposicion: 45000,
+        montoOperativo: 18000,
+        montoUtilidad: 12000,
+        medioPago: 'Mixto'
+      },
+      {
+        tipo: 'ABONO_CLIENTE',
+        monto: 10000,
+        costoReposicion: 6000,
+        montoOperativo: 2400,
+        montoUtilidad: 1600,
+        medioPago: 'Datáfono'
+      }
+    ]);
+    expect(kpiWithMixto.ingresosRecaudados).toBe(85000);
+    expect(kpiWithMixto.recaudoEfectivo).toBe(20000);
+    expect(kpiWithMixto.recaudoTransferencia).toBe(30000);
+    expect(kpiWithMixto.recaudoDatafono).toBe(35000);
+
+    const kpiAfterAnnul = computeFinancialKpis([
+      {
+        tipo: 'VENTA',
+        monto: 75000,
+        deltaEfectivo: 20000,
+        deltaTransferencia: 30000,
+        deltaDatafono: 25000,
+        costoReposicion: 45000,
+        montoOperativo: 18000,
+        montoUtilidad: 12000,
+        medioPago: 'Mixto'
+      },
+      {
+        tipo: 'ANULACION',
+        monto: 75000,
+        deltaEfectivo: 20000,
+        deltaTransferencia: 30000,
+        deltaDatafono: 25000,
+        costoReposicion: 45000,
+        montoOperativo: 18000,
+        montoUtilidad: 12000,
+        medioPago: 'Mixto'
+      }
+    ]);
+    expect(kpiAfterAnnul.ingresosRecaudados).toBe(0);
+    expect(kpiAfterAnnul.recaudoEfectivo).toBe(0);
+    expect(kpiAfterAnnul.recaudoTransferencia).toBe(0);
+    expect(kpiAfterAnnul.recaudoDatafono).toBe(0);
+
+    const orderSample = {
+      consecutivo: 'DES-MIX-1',
+      fecha: '2026-12-13T18:00:00Z',
+      clienteNombre: 'Cliente Mixto',
+      items: [{ nombre: 'Prod 1', cantidad: 1, precioUnitario: 100000 }],
+      subtotal: 100000,
+      total: 100000,
+      montoPagado: 75000,
+      saldoPendiente: 25000,
+      medioPago: 'Mixto',
+      montoPagadoEfectivo: 20000,
+      montoPagadoTransferencia: 30000,
+      montoPagadoDatafono: 25000
+    };
+    const breakdown = getOrderPaymentBreakdown(orderSample);
+    expect(breakdown.hasSplit).toBe(true);
+    expect(breakdown.efectivo).toBe(20000);
+    expect(breakdown.transferencia).toBe(30000);
+    expect(breakdown.datafono).toBe(25000);
+    expect(breakdown.credito).toBe(25000);
+
+    const waText = buildWhatsAppReceiptText(orderSample);
+    expect(waText).toContain('Efectivo');
+    expect(waText).toContain('Transferencia');
+    expect(waText).toContain('Datáfono');
+    expect(waText).toContain('Saldo Pendiente (Crédito)');
   });
 });
 

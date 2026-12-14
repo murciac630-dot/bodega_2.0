@@ -6,7 +6,8 @@ import {
   buildWhatsAppUrl,
   escapeHtml,
   formatCOP,
-  formatDateTime
+  formatDateTime,
+  getOrderPaymentBreakdown
 } from '../utils';
 
 const LOGO_RELATIVE_PATH = `${import.meta.env.BASE_URL || './'}assets/aistudio/logo_ferco_nobg.png`;
@@ -57,9 +58,7 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
     (sum, item) => sum + (Number(item.cantidad) || 0),
     0
   );
-  const deliveryCash = Math.max(0, Number(order.recaudoEfectivoEntrega) || 0);
-  const deliveryTransfer = Math.max(0, Number(order.recaudoTransferenciaEntrega) || 0);
-  const hasSplitDeliveryPayment = deliveryCash > 0 && deliveryTransfer > 0;
+  const paymentBreakdown = getOrderPaymentBreakdown(order);
   const saldoPendiente = Math.max(0, Number(order.saldoPendiente) || 0);
   const saldoAFavorAplicado = Math.max(0, Number(order.saldoAFavorAplicado) || 0);
   const totalACobrar =
@@ -193,8 +192,12 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
           <div class="pay-box">
             ${saldoAFavorAplicado > 0 ? `<div class="tot-line" style="font-weight:700;"><span>Saldo a Favor Aplicado</span><span>-${escapeHtml(formatCOP(saldoAFavorAplicado))}</span></div><div class="tot-line" style="font-weight:800;"><span>Total a Cobrar</span><span>${escapeHtml(formatCOP(totalACobrar))}</span></div>` : ''}
             <div class="tot-line" style="font-weight:600;"><span>Pagado (${escapeHtml(order.medioPago || 'Efectivo')})</span><span>${escapeHtml(formatCOP(order.montoPagado))}</span></div>
-            ${hasSplitDeliveryPayment ? `<div class="tot-line" style="font-size:11px;padding-left:8px;"><span>· Efectivo</span><span>${escapeHtml(formatCOP(deliveryCash))}</span></div><div class="tot-line" style="font-size:11px;padding-left:8px;"><span>· Transferencia</span><span>${escapeHtml(formatCOP(deliveryTransfer))}</span></div>` : ''}
-            ${saldoPendiente > 0 ? `<div class="tot-line" style="font-weight:800;border-top:1px solid #94a3b8;margin-top:4px;padding-top:5px;"><span>Saldo Pendiente</span><span>${escapeHtml(formatCOP(saldoPendiente))}</span></div>` : order.estado !== 'Anulado' ? `<div class="tot-line" style="font-weight:700;border-top:1px solid #94a3b8;margin-top:4px;padding-top:5px;"><span>Estado de pago</span><span>Pagado</span></div>` : ''}
+            ${
+              paymentBreakdown.hasSplit
+                ? `${paymentBreakdown.efectivo > 0 ? `<div class="tot-line" style="font-size:11px;padding-left:8px;"><span>· Efectivo</span><span>${escapeHtml(formatCOP(paymentBreakdown.efectivo))}</span></div>` : ''}${paymentBreakdown.transferencia > 0 ? `<div class="tot-line" style="font-size:11px;padding-left:8px;"><span>· Transferencia</span><span>${escapeHtml(formatCOP(paymentBreakdown.transferencia))}</span></div>` : ''}${paymentBreakdown.datafono > 0 ? `<div class="tot-line" style="font-size:11px;padding-left:8px;"><span>· Datáfono</span><span>${escapeHtml(formatCOP(paymentBreakdown.datafono))}</span></div>` : ''}`
+                : ''
+            }
+            ${saldoPendiente > 0 ? `<div class="tot-line" style="font-weight:800;border-top:1px solid #94a3b8;margin-top:4px;padding-top:5px;"><span>Saldo Pendiente (Crédito)</span><span>${escapeHtml(formatCOP(saldoPendiente))}</span></div>` : order.estado !== 'Anulado' ? `<div class="tot-line" style="font-weight:700;border-top:1px solid #94a3b8;margin-top:4px;padding-top:5px;"><span>Estado de pago</span><span>Pagado</span></div>` : ''}
           </div>
         </div>
       </div>
@@ -496,21 +499,31 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
                   <span>Pagado ({order.medioPago || 'Efectivo'})</span>
                   <span>{formatCOP(order.montoPagado)}</span>
                 </div>
-                {hasSplitDeliveryPayment && (
+                {paymentBreakdown.hasSplit && (
                   <div className="pl-2 space-y-0.5 text-[11px] text-slate-800">
-                    <div className="flex justify-between">
-                      <span>· Efectivo</span>
-                      <span>{formatCOP(deliveryCash)}</span>
-                    </div>
-                    <div className="flex justify-between">
-                      <span>· Transferencia</span>
-                      <span>{formatCOP(deliveryTransfer)}</span>
-                    </div>
+                    {paymentBreakdown.efectivo > 0 && (
+                      <div className="flex justify-between">
+                        <span>· Efectivo</span>
+                        <span>{formatCOP(paymentBreakdown.efectivo)}</span>
+                      </div>
+                    )}
+                    {paymentBreakdown.transferencia > 0 && (
+                      <div className="flex justify-between">
+                        <span>· Transferencia</span>
+                        <span>{formatCOP(paymentBreakdown.transferencia)}</span>
+                      </div>
+                    )}
+                    {paymentBreakdown.datafono > 0 && (
+                      <div className="flex justify-between">
+                        <span>· Datáfono</span>
+                        <span>{formatCOP(paymentBreakdown.datafono)}</span>
+                      </div>
+                    )}
                   </div>
                 )}
                 {saldoPendiente > 0 ? (
                   <div className="flex justify-between font-extrabold text-black border-t border-slate-300 pt-1 mt-1">
-                    <span>Saldo Pendiente</span>
+                    <span>Saldo Pendiente (Crédito)</span>
                     <span>{formatCOP(saldoPendiente)}</span>
                   </div>
                 ) : (

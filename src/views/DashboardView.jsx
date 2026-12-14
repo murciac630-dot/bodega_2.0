@@ -116,7 +116,7 @@ export default function DashboardView({
         <KpiCard
           title="Ingresos Recaudados"
           value={formatCOP(kpis.ingresosRecaudados)}
-          subtitle={`Efectivo: ${formatCOP(kpis.recaudoEfectivo)} | Transf: ${formatCOP(kpis.recaudoTransferencia)}`}
+          subtitle={`Efec: ${formatCOP(kpis.recaudoEfectivo)} | Transf: ${formatCOP(kpis.recaudoTransferencia)} | Datáfono: ${formatCOP(kpis.recaudoDatafono || 0)}`}
           icon={DollarSign}
           accent="purple"
         />

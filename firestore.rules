@@ -375,6 +375,7 @@ service cloud.firestore {
           && numOrZero(d.get('valorRecibidoEntrega', 0)) >= 0
           && numOrZero(d.get('montoRecibidoEfectivoEntrega', 0)) >= 0
           && numOrZero(d.get('montoRecibidoTransferenciaEntrega', 0)) >= 0
+          && numOrZero(d.get('montoRecibidoDatafonoEntrega', 0)) >= 0
           && numOrZero(d.get('excedenteSaldoAFavor', 0)) >= 0
           && numOrZero(d.get('recaudoEfectivoEntrega', 0)) >= 0
           && (d.get('novedadPendiente', false) == true

@@ -2,6 +2,10 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Percent, Plus, Trash2 } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import { Modal } from './ui';
+import MixtoPaymentSelector, {
+  EMPTY_MIXTO_SPLIT,
+  parseMixtoSplit
+} from './MixtoPaymentSelector';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
@@ -9,6 +13,7 @@ import {
   compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
+  getOrderPaymentBreakdown,
   isActiveDeliveryOrder,
   nextConsecutivo,
   sanitizeLocationUrl
@@ -56,8 +61,7 @@ export default function EditOrderModal({
   const [descuentoUnicoValor, setDescuentoUnicoValor] = useState('0');
   const [motivoDescuento, setMotivoDescuento] = useState('');
   const [medioPago, setMedioPago] = useState('Efectivo');
-  const [abonoInicial, setAbonoInicial] = useState('0');
-  const [abonoInicialMedio, setAbonoInicialMedio] = useState('Efectivo');
+  const [mixtoSplit, setMixtoSplit] = useState(EMPTY_MIXTO_SPLIT);
   const [usarSaldoAFavor, setUsarSaldoAFavor] = useState(true);
   const [observaciones, setObservaciones] = useState('');
   const [saving, setSaving] = useState(false);
@@ -103,24 +107,32 @@ export default function EditOrderModal({
     setDescuentoUnicoValor(String(Math.max(0, Math.round(Number(order.descuentoUnico) || 0))));
     setMotivoDescuento(order.motivoDescuento || '');
 
+    const breakdown = getOrderPaymentBreakdown(order);
     const rawDetailMethod = order.tipoPagoDetalle || order.medioPago || 'Efectivo';
     const isDeliveredFullyPaid =
       order.estado === 'Entregado' &&
       (Number(order.saldoPendiente) || 0) === 0 &&
       (Number(order.montoPagado) || 0) > 0;
-    const initialMethod =
-      isDeliveredFullyPaid && (rawDetailMethod === 'Mixto' || rawDetailMethod === 'Crédito')
+    const shouldUseMixto =
+      breakdown.hasSplit ||
+      breakdown.datafono > 0 ||
+      rawDetailMethod === 'Mixto' ||
+      order.medioPago === 'Mixto' ||
+      order.medioPago === 'Datáfono';
+    const initialMethod = shouldUseMixto
+      ? 'Mixto'
+      : isDeliveredFullyPaid && rawDetailMethod === 'Crédito'
         ? order.medioPago === 'Transferencia'
           ? 'Transferencia'
           : 'Efectivo'
         : rawDetailMethod;
     setMedioPago(initialMethod);
-    setAbonoInicial(String(Math.max(0, Math.round(Number(order.montoPagado) || 0))));
-    setAbonoInicialMedio(
-      order.medioPago === 'Transferencia' || (Number(order.montoPagadoTransferencia) || 0) > 0
-        ? 'Transferencia'
-        : 'Efectivo'
-    );
+    setMixtoSplit({
+      efectivo: breakdown.efectivo > 0 ? String(breakdown.efectivo) : '',
+      transferencia: breakdown.transferencia > 0 ? String(breakdown.transferencia) : '',
+      credito: breakdown.credito > 0 ? String(breakdown.credito) : '',
+      datafono: breakdown.datafono > 0 ? String(breakdown.datafono) : ''
+    });
     setUsarSaldoAFavor((Number(order.saldoAFavorAplicado) || 0) > 0);
     setObservaciones(order.observaciones || '');
   }, [order, isOpen]);
@@ -178,6 +190,8 @@ export default function EditOrderModal({
       : null;
   const deliveryMode = isDeliveryApp ? 'DELIVERY_APP' : assignedCourier ? 'INTERNO' : 'RETIRO';
 
+  const parsedMixto = useMemo(() => parseMixtoSplit(mixtoSplit), [mixtoSplit]);
+
   const totals = useMemo(
     () =>
       calculatePosTotals({
@@ -187,7 +201,7 @@ export default function EditOrderModal({
         descuentoUnicoValor,
         domicilioCosto,
         medioPago,
-        abonoInicial,
+        mixtoSplit: medioPago === 'Mixto' ? mixtoSplit : null,
         usarSaldoAFavor,
         deliveryMode,
         deliveryAppPago,
@@ -200,7 +214,7 @@ export default function EditOrderModal({
       descuentoUnicoValor,
       domicilioCosto,
       medioPago,
-      abonoInicial,
+      mixtoSplit,
       usarSaldoAFavor,
       deliveryMode,
       deliveryAppPago,
@@ -315,18 +329,22 @@ export default function EditOrderModal({
     const cleanClientName = clienteNombre.trim();
     if (!cleanClientName) return showToast('El nombre del cliente es obligatorio', 'warning');
 
-    if ((medioPago === 'Crédito' || medioPago === 'Mixto') && totals.totalACobrar > 0 && !selectedClientObj) {
-      return showToast('Selecciona un cliente del catálogo para pagos a crédito o mixto', 'warning');
+    if (medioPago === 'Crédito' && totals.totalACobrar > 0 && !selectedClientObj) {
+      return showToast('Selecciona un cliente del catálogo para pagos a crédito', 'warning');
     }
-    if (
-      medioPago === 'Mixto' &&
-      totals.totalACobrar > 0 &&
-      (totals.montoPagadoHoy <= 0 || totals.montoPagadoHoy >= totals.totalACobrar)
-    ) {
-      return showToast(
-        'En pago Mixto ingresa un abono mayor a 0 y menor al valor a cobrar',
-        'warning'
-      );
+    if (medioPago === 'Mixto' && totals.totalACobrar > 0) {
+      if (parsedMixto.totalAssigned !== totals.totalACobrar) {
+        return showToast(
+          `En pago Mixto la suma de Efectivo, Transferencia, Crédito y Datáfono debe ser exacta (${formatCOP(totals.totalACobrar)})`,
+          'warning'
+        );
+      }
+      if (parsedMixto.credito > 0 && !selectedClientObj) {
+        return showToast(
+          'Selecciona un cliente del catálogo para asignar saldo a Crédito en pago Mixto',
+          'warning'
+        );
+      }
     }
     if (totals.descuentoUnico > 0 && !motivoDescuento.trim()) {
       return showToast('Ingresa el motivo del descuento de única vez', 'warning');
@@ -349,7 +367,12 @@ export default function EditOrderModal({
       : assignedCourier
         ? assignedCourier.nombre
         : 'Retiro en Bodega';
-    const effectiveInitialMethod = medioPago === 'Mixto' ? abonoInicialMedio : medioPago;
+    const resolvedMedioPago =
+      medioPago === 'Mixto'
+        ? parsedMixto.activeCount > 1
+          ? 'Mixto'
+          : parsedMixto.singleMethod || 'Mixto'
+        : medioPago;
 
     setSaving(true);
     try {
@@ -491,7 +514,7 @@ export default function EditOrderModal({
               descuentoUnicoValor,
               domicilioCosto,
               medioPago,
-              abonoInicial,
+              mixtoSplit: medioPago === 'Mixto' ? mixtoSplit : null,
               usarSaldoAFavor,
               deliveryMode,
               deliveryAppPago,
@@ -548,7 +571,7 @@ export default function EditOrderModal({
               descuentoUnicoValor,
               domicilioCosto,
               medioPago,
-              abonoInicial,
+              mixtoSplit: medioPago === 'Mixto' ? mixtoSplit : null,
               usarSaldoAFavor,
               deliveryMode,
               deliveryAppPago,
@@ -584,15 +607,38 @@ export default function EditOrderModal({
             liveOrder.montoPagadoTransferencia ??
               (liveOrder.medioPago === 'Transferencia' ? liveOrder.montoPagado : 0)
           ) || 0;
-        const prevPaid = Math.round(Number(liveOrder.montoPagado) || prevCash + prevTransfer);
+        const prevDatafono =
+          Number(
+            liveOrder.montoPagadoDatafono ??
+              (liveOrder.medioPago === 'Datáfono' ? liveOrder.montoPagado : 0)
+          ) || 0;
+        const prevPaid = Math.round(
+          Number(liveOrder.montoPagado) || prevCash + prevTransfer + prevDatafono
+        );
 
-        const nextCash = effectiveInitialMethod === 'Efectivo' ? liveTotals.montoPagadoHoy : 0;
+        const nextCash =
+          medioPago === 'Mixto'
+            ? parsedMixto.efectivo
+            : medioPago === 'Efectivo'
+              ? liveTotals.montoPagadoHoy
+              : 0;
         const nextTransfer =
-          effectiveInitialMethod === 'Transferencia' ? liveTotals.montoPagadoHoy : 0;
+          medioPago === 'Mixto'
+            ? parsedMixto.transferencia
+            : medioPago === 'Transferencia'
+              ? liveTotals.montoPagadoHoy
+              : 0;
+        const nextDatafono =
+          medioPago === 'Mixto'
+            ? parsedMixto.datafono
+            : medioPago === 'Datáfono'
+              ? liveTotals.montoPagadoHoy
+              : 0;
 
         const deltaMonto = liveTotals.montoPagadoHoy - prevPaid;
         const deltaEfectivo = nextCash - prevCash;
         const deltaTransferencia = nextTransfer - prevTransfer;
+        const deltaDatafono = nextDatafono - prevDatafono;
 
         const nextCovered = liveTotals.montoPagadoHoy + liveTotals.saldoAFavorAplicado;
         const prop = liveTotals.totalFinal > 0 ? Math.min(1, nextCovered / liveTotals.totalFinal) : 0;
@@ -621,21 +667,31 @@ export default function EditOrderModal({
         const prevCostoDespacho = Number(liveOrder.costoDomicilioDespacho) || 0;
         const deltaCostoDespacho = liveTotals.costoDomicilioDespacho - prevCostoDespacho;
 
-        const hasProofStill = Boolean(
-          liveOrder.tieneSoportePago &&
-            effectiveInitialMethod === 'Transferencia' &&
-            liveTotals.montoPagadoHoy > 0
-        );
+        const hasProofStill = Boolean(liveOrder.tieneSoportePago && nextTransfer > 0);
         const valorEsperadoEntrega =
-          medioPago === 'Crédito'
+          resolvedMedioPago === 'Crédito'
             ? 0
             : medioPago === 'Mixto'
-              ? liveTotals.saldoCredito
+              ? liveTotals.saldoCredito > 0
+                ? liveTotals.saldoCredito
+                : hasProofStill
+                  ? Math.max(0, liveTotals.montoPagadoHoy - nextTransfer)
+                  : liveTotals.montoPagadoHoy
               : hasProofStill
                 ? 0
                 : liveTotals.montoPagadoHoy;
         const medioEsperadoEntrega =
-          medioPago === 'Crédito' ? 'Crédito' : medioPago === 'Mixto' ? 'Efectivo' : medioPago;
+          resolvedMedioPago === 'Crédito'
+            ? 'Crédito'
+            : medioPago === 'Mixto'
+              ? liveTotals.saldoCredito > 0
+                ? 'Efectivo'
+                : hasProofStill && nextCash > 0 && nextDatafono === 0
+                  ? 'Efectivo'
+                  : hasProofStill && nextDatafono > 0 && nextCash === 0
+                    ? 'Datáfono'
+                    : resolvedMedioPago
+              : resolvedMedioPago;
 
         const prevAdjustIds = Array.isArray(liveOrder.movimientosAjusteIds)
           ? liveOrder.movimientosAjusteIds
@@ -644,6 +700,7 @@ export default function EditOrderModal({
           deltaMonto !== 0 ||
           deltaEfectivo !== 0 ||
           deltaTransferencia !== 0 ||
+          deltaDatafono !== 0 ||
           deltaReposicion !== 0 ||
           deltaOperativo !== 0 ||
           deltaUtilidad !== 0;
@@ -659,8 +716,8 @@ export default function EditOrderModal({
               valorRecibidoEntrega: liveTotals.montoPagadoHoy,
               montoRecibidoEfectivoEntrega: nextCash,
               montoRecibidoTransferenciaEntrega: nextTransfer,
-              medioRecibidoEntrega:
-                medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
+              montoRecibidoDatafonoEntrega: nextDatafono,
+              medioRecibidoEntrega: resolvedMedioPago,
               recaudoEfectivoEntrega: assignedCourier ? nextCash : 0
             }
           : {};
@@ -708,9 +765,10 @@ export default function EditOrderModal({
           saldoPendiente: liveTotals.saldoCredito,
           montoPagadoEfectivo: nextCash,
           montoPagadoTransferencia: nextTransfer,
+          montoPagadoDatafono: nextDatafono,
           valorEsperadoEntrega,
           medioEsperadoEntrega,
-          medioPago: medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
+          medioPago: resolvedMedioPago,
           tipoPagoDetalle: medioPago,
           soporteCargadoEnBodega: Boolean(liveOrder.soporteCargadoEnBodega && hasProofStill),
           estado: nextEstado,
@@ -740,15 +798,16 @@ export default function EditOrderModal({
           tx.set(adjustMovRef, {
             consecutivo: nextConsecutivo('AJU'),
             tipo: 'AJUSTE_PEDIDO',
-            descripcion: `Edición despacho ${liveOrder.consecutivo} (${cleanClientName}) · Total: ${formatCOP(liveTotals.totalFinal)} (${medioPago})`,
+            descripcion: `Edición despacho ${liveOrder.consecutivo} (${cleanClientName}) · Total: ${formatCOP(liveTotals.totalFinal)} (${resolvedMedioPago})`,
             observaciones: cleanObs,
             monto: deltaMonto,
             deltaEfectivo,
             deltaTransferencia,
+            deltaDatafono,
             costoReposicion: deltaReposicion,
             montoOperativo: deltaOperativo,
             montoUtilidad: deltaUtilidad,
-            medioPago: medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
+            medioPago: resolvedMedioPago,
             usuario: activeOperator.nombre,
             rol: activeOperator.rol,
             fecha: nowIso,
@@ -1201,26 +1260,12 @@ export default function EditOrderModal({
             ))}
           </div>
           {medioPago === 'Mixto' && (
-            <div className="mt-2 grid grid-cols-2 gap-2 bg-[#161a38]/60 p-2.5 rounded-xl border border-purple-500/20">
-              <select
-                value={abonoInicialMedio}
-                onChange={(e) => setAbonoInicialMedio(e.target.value)}
-                className="p-2 bg-[#0f1229] border border-purple-500/25 rounded-lg text-white"
-              >
-                <option value="Efectivo">Abono en Efectivo</option>
-                <option value="Transferencia">Abono en Transferencia</option>
-              </select>
-              <input
-                type="number"
-                min="0"
-                max={totals.totalACobrar}
-                step="1"
-                value={abonoInicial}
-                onChange={(e) => setAbonoInicial(e.target.value)}
-                placeholder="Abono inicial hoy"
-                className="p-2 bg-[#0f1229] border border-purple-500/25 rounded-lg text-white"
-              />
-            </div>
+            <MixtoPaymentSelector
+              totalTarget={totals.totalACobrar}
+              split={mixtoSplit}
+              onChange={setMixtoSplit}
+              hasClient={Boolean(selectedClientObj)}
+            />
           )}
         </div>
 

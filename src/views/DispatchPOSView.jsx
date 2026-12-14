@@ -2,6 +2,10 @@ import React, { useMemo, useState } from 'react';
 import { ArrowUpDown, Camera, FileText, MapPin, Percent, Plus, Search, Trash2, Wallet, X } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import ReceiptModal from '../components/ReceiptModal';
+import MixtoPaymentSelector, {
+  EMPTY_MIXTO_SPLIT,
+  parseMixtoSplit
+} from '../components/MixtoPaymentSelector';
 import { Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
@@ -50,8 +54,7 @@ export default function DispatchPOSView({
   const [descuentoUnicoValor, setDescuentoUnicoValor] = useState(0);
   const [motivoDescuento, setMotivoDescuento] = useState('');
   const [medioPago, setMedioPago] = useState('Efectivo');
-  const [abonoInicial, setAbonoInicial] = useState(0);
-  const [abonoInicialMedio, setAbonoInicialMedio] = useState('Efectivo');
+  const [mixtoSplit, setMixtoSplit] = useState(EMPTY_MIXTO_SPLIT);
   const [usarSaldoAFavor, setUsarSaldoAFavor] = useState(true);
   const [transferProofDataUrl, setTransferProofDataUrl] = useState('');
   const [compressingProof, setCompressingProof] = useState(false);
@@ -109,6 +112,8 @@ export default function DispatchPOSView({
       .sort(compareProductsBySkuAsc);
   }, [products, searchProd]);
 
+  const parsedMixto = useMemo(() => parseMixtoSplit(mixtoSplit), [mixtoSplit]);
+
   const totals = useMemo(
     () =>
       calculatePosTotals({
@@ -118,7 +123,7 @@ export default function DispatchPOSView({
         descuentoUnicoValor,
         domicilioCosto,
         medioPago,
-        abonoInicial,
+        mixtoSplit: medioPago === 'Mixto' ? mixtoSplit : null,
         usarSaldoAFavor,
         deliveryMode,
         deliveryAppPago,
@@ -131,7 +136,7 @@ export default function DispatchPOSView({
       descuentoUnicoValor,
       domicilioCosto,
       medioPago,
-      abonoInicial,
+      mixtoSplit,
       usarSaldoAFavor,
       deliveryMode,
       deliveryAppPago,
@@ -282,19 +287,27 @@ export default function DispatchPOSView({
   const handleConfirmOrder = async () => {
     if (cart.length === 0) return showToast('Agrega al menos un producto', 'warning');
 
-    if ((medioPago === 'Crédito' || medioPago === 'Mixto') && totals.totalACobrar > 0 && !selectedClient) {
-      return showToast('Selecciona un cliente para ventas a crédito o mixtas', 'warning');
+    if (
+      medioPago === 'Crédito' &&
+      totals.totalACobrar > 0 &&
+      !selectedClient
+    ) {
+      return showToast('Selecciona un cliente para ventas a crédito', 'warning');
     }
 
-    if (
-      medioPago === 'Mixto' &&
-      totals.totalACobrar > 0 &&
-      (totals.montoPagadoHoy <= 0 || totals.montoPagadoHoy >= totals.totalACobrar)
-    ) {
-      return showToast(
-        'En pago Mixto ingresa un abono mayor a 0 y menor al valor a cobrar (usa Crédito o Efectivo si es total)',
-        'warning'
-      );
+    if (medioPago === 'Mixto' && totals.totalACobrar > 0) {
+      if (parsedMixto.totalAssigned !== totals.totalACobrar) {
+        return showToast(
+          `En pago Mixto la suma de Efectivo, Transferencia, Crédito y Datáfono debe ser exacta (${formatCOP(totals.totalACobrar)})`,
+          'warning'
+        );
+      }
+      if (parsedMixto.credito > 0 && !selectedClient) {
+        return showToast(
+          'Selecciona un cliente del catálogo para asignar saldo a Crédito en pago Mixto',
+          'warning'
+        );
+      }
     }
 
     if (
@@ -329,10 +342,32 @@ export default function DispatchPOSView({
         : 'Retiro en Bodega';
     const estadoInicial = isDeliveryApp || assignedCourier ? 'Pendiente' : 'Entregado';
 
-    const effectiveInitialMethod = medioPago === 'Mixto' ? abonoInicialMedio : medioPago;
-    const hasBodegaProof = Boolean(
-      transferProofDataUrl && effectiveInitialMethod === 'Transferencia' && totals.montoPagadoHoy > 0
-    );
+    const paidEfectivo =
+      medioPago === 'Mixto'
+        ? parsedMixto.efectivo
+        : medioPago === 'Efectivo'
+          ? totals.montoPagadoHoy
+          : 0;
+    const paidTransferencia =
+      medioPago === 'Mixto'
+        ? parsedMixto.transferencia
+        : medioPago === 'Transferencia'
+          ? totals.montoPagadoHoy
+          : 0;
+    const paidDatafono =
+      medioPago === 'Mixto'
+        ? parsedMixto.datafono
+        : medioPago === 'Datáfono'
+          ? totals.montoPagadoHoy
+          : 0;
+    const resolvedMedioPago =
+      medioPago === 'Mixto'
+        ? parsedMixto.activeCount > 1
+          ? 'Mixto'
+          : parsedMixto.singleMethod || 'Mixto'
+        : medioPago;
+
+    const hasBodegaProof = Boolean(transferProofDataUrl && paidTransferencia > 0);
 
     const finalClientName = selectedClient?.nombre || manualClientNombre.trim() || 'Cliente Mostrador';
     const finalClientAddress =
@@ -374,15 +409,39 @@ export default function DispatchPOSView({
       );
       const cleanObservaciones = observaciones.trim().slice(0, 500);
       const valorEsperadoEntrega =
-        medioPago === 'Crédito'
+        resolvedMedioPago === 'Crédito'
           ? 0
           : medioPago === 'Mixto'
-            ? totals.saldoCredito
+            ? totals.saldoCredito > 0
+              ? totals.saldoCredito
+              : hasBodegaProof
+                ? Math.max(0, totals.montoPagadoHoy - paidTransferencia)
+                : totals.montoPagadoHoy
             : hasBodegaProof
               ? 0
               : totals.montoPagadoHoy;
       const medioEsperadoEntrega =
-        medioPago === 'Crédito' ? 'Crédito' : medioPago === 'Mixto' ? 'Efectivo' : medioPago;
+        resolvedMedioPago === 'Crédito'
+          ? 'Crédito'
+          : medioPago === 'Mixto'
+            ? totals.saldoCredito > 0
+              ? 'Efectivo'
+              : hasBodegaProof && paidEfectivo > 0 && paidDatafono === 0
+                ? 'Efectivo'
+                : hasBodegaProof && paidDatafono > 0 && paidEfectivo === 0
+                  ? 'Datáfono'
+                  : resolvedMedioPago
+            : resolvedMedioPago;
+
+      const mixtoParts = [];
+      if (paidEfectivo > 0) mixtoParts.push(`Efec ${formatCOP(paidEfectivo)}`);
+      if (paidTransferencia > 0) mixtoParts.push(`Transf ${formatCOP(paidTransferencia)}`);
+      if (paidDatafono > 0) mixtoParts.push(`Datáfono ${formatCOP(paidDatafono)}`);
+      if (totals.saldoCredito > 0) mixtoParts.push(`Crédito ${formatCOP(totals.saldoCredito)}`);
+      const paymentDescLabel =
+        medioPago === 'Mixto' && mixtoParts.length > 0
+          ? `Mixto: ${mixtoParts.join(' + ')}`
+          : resolvedMedioPago;
 
       let createdOrderPayload = null;
 
@@ -496,13 +555,13 @@ export default function DispatchPOSView({
           costoTotalMercancia: totals.costoTotalMercancia,
           montoPagado: totals.montoPagadoHoy,
           saldoPendiente: totals.saldoCredito,
-          montoPagadoEfectivo: effectiveInitialMethod === 'Efectivo' ? totals.montoPagadoHoy : 0,
-          montoPagadoTransferencia:
-            effectiveInitialMethod === 'Transferencia' ? totals.montoPagadoHoy : 0,
+          montoPagadoEfectivo: paidEfectivo,
+          montoPagadoTransferencia: paidTransferencia,
+          montoPagadoDatafono: paidDatafono,
           recaudoEfectivoEntrega: 0,
           valorEsperadoEntrega,
           medioEsperadoEntrega,
-          medioPago: medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
+          medioPago: resolvedMedioPago,
           tipoPagoDetalle: medioPago,
           estado: estadoInicial,
           despachador: activeOperator.nombre,
@@ -569,14 +628,17 @@ export default function DispatchPOSView({
         tx.set(movRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: montoCubiertoHoy > 0 ? 'VENTA' : 'VENTA_CREDITO',
-          descripcion: `Despacho ${orderConsecutivo} - ${finalClientName} (${medioPago === 'Mixto' ? `Mixto · ${effectiveInitialMethod}` : medioPago})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
+          descripcion: `Despacho ${orderConsecutivo} - ${finalClientName} (${paymentDescLabel})${totals.saldoAFavorAplicado > 0 ? ` | Saldo favor: -${formatCOP(totals.saldoAFavorAplicado)}` : ''}${totals.descuentoUnico > 0 ? ` | Desc: ${motivoDescuento.trim()}` : ''}${cleanObservaciones ? ` | Obs: ${cleanObservaciones}` : ''}`,
           observaciones: cleanObservaciones,
           monto: totals.montoPagadoHoy,
+          deltaEfectivo: paidEfectivo,
+          deltaTransferencia: paidTransferencia,
+          deltaDatafono: paidDatafono,
           saldoAFavorAplicado: totals.saldoAFavorAplicado,
           costoReposicion: reparto.costoReposicion,
           montoOperativo: reparto.montoOperativo,
           montoUtilidad: reparto.montoUtilidad,
-          medioPago: medioPago === 'Mixto' ? effectiveInitialMethod : medioPago,
+          medioPago: resolvedMedioPago,
           usuario: activeOperator.nombre,
           rol: activeOperator.rol,
           fecha: nowIso,
@@ -631,8 +693,7 @@ export default function DispatchPOSView({
       setMotivoDescuento('');
       setObservaciones('');
       setDomicilioCosto(0);
-      setAbonoInicial(0);
-      setAbonoInicialMedio('Efectivo');
+      setMixtoSplit(EMPTY_MIXTO_SPLIT);
       setUsarSaldoAFavor(true);
       setTransferProofDataUrl('');
       showToast(`Despacho ${orderConsecutivo} registrado con éxito`);
@@ -1177,7 +1238,7 @@ export default function DispatchPOSView({
                   type="button"
                   onClick={() => {
                     setMedioPago(m);
-                    if (m !== 'Mixto') setAbonoInicialMedio('Efectivo');
+                    if (m !== 'Mixto') setMixtoSplit(EMPTY_MIXTO_SPLIT);
                     if (m !== 'Transferencia' && m !== 'Mixto') setTransferProofDataUrl('');
                   }}
                   className={`py-2 px-2 rounded-xl text-xs font-bold border transition ${
@@ -1191,51 +1252,20 @@ export default function DispatchPOSView({
               ))}
             </div>
             {medioPago === 'Mixto' && (
-              <div className="mt-2.5 space-y-2 bg-[#161a38]/60 border border-purple-500/20 rounded-xl p-2.5">
-                <div>
-                  <label className="text-[11px] font-semibold text-slate-400 block mb-1">
-                    Medio del abono inicial en bodega:
-                  </label>
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {['Efectivo', 'Transferencia'].map((method) => (
-                      <button
-                        key={method}
-                        type="button"
-                        onClick={() => {
-                          setAbonoInicialMedio(method);
-                          if (method !== 'Transferencia') setTransferProofDataUrl('');
-                        }}
-                        className={`py-1.5 px-2 rounded-lg text-xs font-bold border transition ${
-                          abonoInicialMedio === method
-                            ? 'bg-orange-500 text-white border-orange-400'
-                            : 'bg-[#0f1229] text-slate-300 border-purple-500/20'
-                        }`}
-                      >
-                        {method}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div>
-                  <label className="text-xs text-slate-400 block mb-1">
-                    Abono inicial hoy ({abonoInicialMedio}):
-                  </label>
-                  <input
-                    type="number"
-                    inputMode="numeric"
-                    min="0"
-                    max={totals.totalACobrar}
-                    step="1"
-                    value={abonoInicial}
-                    onChange={(e) => setAbonoInicial(e.target.value)}
-                    className="w-full p-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-sm text-white"
-                  />
-                </div>
-              </div>
+              <MixtoPaymentSelector
+                totalTarget={totals.totalACobrar}
+                split={mixtoSplit}
+                onChange={(nextSplit) => {
+                  setMixtoSplit(nextSplit);
+                  if (Number(nextSplit.transferencia || 0) <= 0) {
+                    setTransferProofDataUrl('');
+                  }
+                }}
+                hasClient={Boolean(selectedClient)}
+              />
             )}
-            {(medioPago === 'Transferencia' ||
-              (medioPago === 'Mixto' && abonoInicialMedio === 'Transferencia')) &&
-              totals.montoPagadoHoy > 0 && (
+            {((medioPago === 'Transferencia' && totals.montoPagadoHoy > 0) ||
+              (medioPago === 'Mixto' && parsedMixto.transferencia > 0)) && (
                 <div className="mt-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl p-3 space-y-2 text-xs">
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-purple-200 flex items-center gap-1.5">
