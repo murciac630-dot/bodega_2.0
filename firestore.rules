@@ -540,11 +540,19 @@ service cloud.firestore {
           && isValidOptionalString(d.get('descripcion', null), 1000);
       }
 
-      // Requires caller to verify exists(orderPath) first.
-      function courierOwnsMovementOrder(orderPath) {
+      // Requires caller to verify exists(orderPath) && existsAfter(orderPath) first.
+      function courierOwnsMovementOrder(orderPath, d) {
         let ord = get(orderPath).data;
+        let afterOrd = getAfter(orderPath).data;
+        let tipo = d.get('tipo', '');
         return ord.get('domiciliarioId', '') == request.auth.uid
-          && ord.get('estado', '') in ['Pendiente', 'En Ruta'];
+          && ord.get('estado', '') == 'En Ruta'
+          && afterOrd.get('estado', '') == 'Entregado'
+          && (
+            tipo != 'AJUSTE_PEDIDO'
+            || (d.monto >= -numOrZero(ord.get('montoPagado', 0)) - 1
+              && d.monto <= numOrZero(afterOrd.get('valorRecibidoEntrega', 0)) + 1)
+          );
       }
 
       function courierCanCreateMovement(d) {
@@ -554,7 +562,8 @@ service cloud.firestore {
           && (d.get('tipo', '') == 'AJUSTE_PEDIDO' || d.monto >= 0)
           && d.get('referenciaId', null) is string
           && exists(orderPath)
-          && courierOwnsMovementOrder(orderPath);
+          && existsAfter(orderPath)
+          && courierOwnsMovementOrder(orderPath, d);
       }
 
       function dispatcherCanCreateMovement(d) {

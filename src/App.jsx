@@ -54,7 +54,7 @@ import {
 } from './utils/notifications';
 import { useCourierShiftAndLocation } from './hooks/useCourierShiftAndLocation';
 import { useInactivityLogout } from './hooks/useInactivityLogout';
-import { FercoLogo, Toast } from './components/ui';
+import { FercoLogo, Toast, ViewErrorBoundary } from './components/ui';
 import LoginScreen from './views/LoginScreen';
 import DispatchPOSView from './views/DispatchPOSView';
 import DeliveriesView from './views/DeliveriesView';
@@ -66,9 +66,9 @@ import UsersManagementView from './views/UsersManagementView';
 import SettingsView from './views/SettingsView';
 import CourierPayrollView from './views/CourierPayrollView';
 import SchedulesView from './views/SchedulesView';
+import LiveMapView from './views/LiveMapView';
 
 const DashboardView = lazy(() => import('./views/DashboardView'));
-const LiveMapView = lazy(() => import('./views/LiveMapView'));
 const TimeHistoryView = lazy(() => import('./views/TimeHistoryView'));
 
 const VALID_ROLES = ['Administrador', 'Despachador', 'Domiciliario'];
@@ -813,7 +813,7 @@ export default function App() {
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast('Reporte CSV descargado');
     },
     [filteredMovements, periodFilter, showToast]
@@ -1126,24 +1126,26 @@ export default function App() {
         )}
 
         {activeTab === 'dashboard' && isAdmin && (
-          <Suspense
-            fallback={
-              <div className="py-16 flex flex-col items-center justify-center text-slate-400">
-                <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
-                <span className="text-sm">Cargando gráficos financieros...</span>
-              </div>
-            }
-          >
-            <DashboardView
-              kpis={kpis}
-              orders={filteredOrders}
-              products={products}
-              periodFilter={periodFilter}
-              setPeriodFilter={setPeriodFilter}
-              onExportCSV={handleExportCSV}
-              config={config}
-            />
-          </Suspense>
+          <ViewErrorBoundary viewName="Dashboard">
+            <Suspense
+              fallback={
+                <div className="py-16 flex flex-col items-center justify-center text-slate-400">
+                  <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
+                  <span className="text-sm">Cargando gráficos financieros...</span>
+                </div>
+              }
+            >
+              <DashboardView
+                kpis={kpis}
+                orders={filteredOrders}
+                products={products}
+                periodFilter={periodFilter}
+                setPeriodFilter={setPeriodFilter}
+                onExportCSV={handleExportCSV}
+                config={config}
+              />
+            </Suspense>
+          </ViewErrorBoundary>
         )}
 
         {activeTab === 'pos' && (isAdmin || isDespachador) && (
@@ -1177,14 +1179,7 @@ export default function App() {
         )}
 
         {activeTab === 'livemap' && isAdmin && (
-          <Suspense
-            fallback={
-              <div className="py-16 flex flex-col items-center justify-center text-slate-400">
-                <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
-                <span className="text-sm">Cargando mapa en vivo...</span>
-              </div>
-            }
-          >
+          <ViewErrorBoundary viewName="Mapa en Vivo">
             <LiveMapView
               courierLocations={courierLocations}
               staff={effectiveStaff}
@@ -1194,7 +1189,7 @@ export default function App() {
               activeOperator={activeOperator}
               showToast={showToast}
             />
-          </Suspense>
+          </ViewErrorBoundary>
         )}
 
         {activeTab === 'payroll' && isAdmin && (
@@ -1263,23 +1258,25 @@ export default function App() {
         )}
 
         {activeTab === 'timehistory' && isAdmin && (
-          <Suspense
-            fallback={
-              <div className="py-16 flex flex-col items-center justify-center text-slate-400">
-                <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
-                <span className="text-sm">Cargando historial de tiempos y mapa GPS...</span>
-              </div>
-            }
-          >
-            <TimeHistoryView
-              activityLogs={activityLogs}
-              staff={effectiveStaff}
-              config={config}
-              showToast={showToast}
-              permissionDenied={activityLogsPermissionDenied}
-              onRetrySync={() => setActivityLogsRetryTick((n) => n + 1)}
-            />
-          </Suspense>
+          <ViewErrorBoundary viewName="Historial de Tiempos">
+            <Suspense
+              fallback={
+                <div className="py-16 flex flex-col items-center justify-center text-slate-400">
+                  <RefreshCw className="w-7 h-7 text-purple-500 animate-spin mb-2" />
+                  <span className="text-sm">Cargando historial de tiempos y mapa GPS...</span>
+                </div>
+              }
+            >
+              <TimeHistoryView
+                activityLogs={activityLogs}
+                staff={effectiveStaff}
+                config={config}
+                showToast={showToast}
+                permissionDenied={activityLogsPermissionDenied}
+                onRetrySync={() => setActivityLogsRetryTick((n) => n + 1)}
+              />
+            </Suspense>
+          </ViewErrorBoundary>
         )}
 
         {activeTab === 'users' && isAdmin && (

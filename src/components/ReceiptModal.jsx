@@ -9,7 +9,7 @@ import {
   formatDateTime
 } from '../utils';
 
-const LOGO_RELATIVE_PATH = './assets/aistudio/logo_ferco_nobg.png';
+const LOGO_RELATIVE_PATH = `${import.meta.env.BASE_URL || './'}assets/aistudio/logo_ferco_nobg.png`;
 
 const getPaymentStatusLabel = (order, saldoPendiente) => {
   if (order.estado === 'Anulado') return 'Anulado';
@@ -213,15 +213,27 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
     iframe.style.border = '0';
     document.body.appendChild(iframe);
 
-    const cleanup = () => {
-      setTimeout(() => {
-        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-      }, 900);
+    let removed = false;
+    let fallbackCleanupTimer = null;
+    const removeIframe = () => {
+      if (removed) return;
+      removed = true;
+      if (fallbackCleanupTimer) window.clearTimeout(fallbackCleanupTimer);
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    };
+
+    const scheduleCleanup = () => {
+      try {
+        iframe.contentWindow?.addEventListener('afterprint', removeIframe, { once: true });
+      } catch {
+        // Ignore if afterprint is unsupported
+      }
+      fallbackCleanupTimer = window.setTimeout(removeIframe, 60000);
     };
 
     const doc = iframe.contentWindow?.document;
     if (!doc) {
-      cleanup();
+      removeIframe();
       return showToast('No fue posible abrir la vista de impresión', 'error');
     }
 
@@ -233,20 +245,31 @@ export default function ReceiptModal({ order, config, isOpen, onClose, showToast
     const triggerPrint = () => {
       if (printed) return;
       printed = true;
+      scheduleCleanup();
       try {
         iframe.contentWindow?.focus();
         iframe.contentWindow?.print();
-      } finally {
-        cleanup();
+      } catch {
+        removeIframe();
       }
     };
 
     const logoEl = doc.getElementById('receipt-logo');
     if (logoEl && !logoEl.complete) {
-      logoEl.onload = () => setTimeout(triggerPrint, 80);
-      logoEl.onerror = () => setTimeout(triggerPrint, 80);
-      setTimeout(triggerPrint, 700);
+      logoEl.addEventListener('load', () => setTimeout(triggerPrint, 80), { once: true });
+      logoEl.addEventListener(
+        'error',
+        () => {
+          logoEl.style.display = 'none';
+          setTimeout(triggerPrint, 80);
+        },
+        { once: true }
+      );
+      setTimeout(triggerPrint, 900);
     } else {
+      if (logoEl && logoEl.naturalWidth === 0) {
+        logoEl.style.display = 'none';
+      }
       setTimeout(triggerPrint, 120);
     }
   };

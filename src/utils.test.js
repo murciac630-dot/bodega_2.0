@@ -1177,4 +1177,32 @@ describe('v2.8 utilities: WhatsApp, GPS Geocerca, Timestamps y Productos Manuale
       ).isOverdue
     ).toBe(false);
   });
+
+  it('trunca notas de malla de turnos a máximo 500 caracteres para cumplir firestore.rules', () => {
+    const longNote = 'A'.repeat(650);
+    const staff = [{ uid: 'u1', nombre: 'David L.', rol: 'Despachador', activo: true }];
+    const matrix = [
+      [
+        'UID',
+        'Usuario',
+        'Rol',
+        'Miércoles\n16/12',
+        'Jueves\n17/12',
+        'Viernes\n18/12',
+        'Sábado\n19/12',
+        'Domingo\n20/12',
+        'Notas'
+      ],
+      ['u1', 'David L.', 'Despachador', '22:00–06:00', '—', '—', '—', '—', longNote]
+    ];
+    const parsedMulti = parseMultiWeekScheduleMatrix(matrix, staff, '2026-12-16');
+    expect(parsedMulti.weeks[0].matched[0].notas).toHaveLength(500);
+
+    const parsedFlat = parseScheduleImportRows(
+      [{ UID: 'u1', Usuario: 'David L.', Miércoles: '22:00-06:00', Notas: longNote }],
+      staff
+    );
+    expect(parsedFlat.matched[0].notas).toHaveLength(500);
+  });
 });
+

@@ -245,13 +245,12 @@ export default function DeliveriesView({
     const match = orders.find((o) => o.id === focusedOrderId);
     if (match && isDom && match.domiciliarioId === activeOperator.id) {
       openGuidedOrderModal(match);
-      onConsumeFocusedOrder?.();
     } else if (!isDom && match) {
       if (match.novedadPendiente) {
         setFilterStatus('NOVEDADES');
       }
-      onConsumeFocusedOrder?.();
     }
+    onConsumeFocusedOrder?.();
   }, [focusedOrderId, orders, isDom, activeOperator.id, onConsumeFocusedOrder]);
 
   const handleMoveRouteStop = async (order, direction) => {
@@ -590,26 +589,28 @@ export default function DeliveriesView({
       }
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', order.id);
-      const movRef = doc(getColRef('movements'));
-      const secondAbonoRef = doc(getColRef('movements'));
-      const adjustMovRef = doc(getColRef('movements'));
-      const saldoCashMovRef = doc(getColRef('movements'));
-      const saldoTransferMovRef = doc(getColRef('movements'));
-
       let toastMessage = '';
       let toastType = 'success';
       let logMeta = null;
+      let attemptedCourierCxCDecrement = false;
 
-      await runTransaction(db, async (tx) => {
-        const liveOrderSnap = await tx.get(orderRef);
-        if (!liveOrderSnap.exists()) throw new Error('El pedido ya no existe');
-        const liveOrder = liveOrderSnap.data();
-        if (liveOrder.estado === 'Entregado' || liveOrder.estado === 'Anulado') {
-          throw new Error('El pedido ya fue cerrado');
-        }
-        if (isDom && liveOrder.estado !== 'En Ruta') {
-          throw new Error('Debes pulsar "Salir a Ruta" antes de cobrar o entregar este pedido');
-        }
+      const runConfirmationTx = async (skipClientCxCDecrement = false) => {
+        const movRef = doc(getColRef('movements'));
+        const secondAbonoRef = doc(getColRef('movements'));
+        const adjustMovRef = doc(getColRef('movements'));
+        const saldoCashMovRef = doc(getColRef('movements'));
+        const saldoTransferMovRef = doc(getColRef('movements'));
+
+        await runTransaction(db, async (tx) => {
+          const liveOrderSnap = await tx.get(orderRef);
+          if (!liveOrderSnap.exists()) throw new Error('El pedido ya no existe');
+          const liveOrder = liveOrderSnap.data();
+          if (liveOrder.estado === 'Entregado' || liveOrder.estado === 'Anulado') {
+            throw new Error('El pedido ya fue cerrado');
+          }
+          if (isDom && liveOrder.estado !== 'En Ruta') {
+            throw new Error('Debes pulsar "Salir a Ruta" antes de cobrar o entregar este pedido');
+          }
 
         const clientRef = liveOrder.clienteId ? getDocRef('clients', liveOrder.clienteId) : null;
         const liveClientSnap = !isDom && clientRef ? await tx.get(clientRef) : null;
@@ -811,7 +812,29 @@ export default function DeliveriesView({
               ? `Dif: -${formatCOP(Math.abs(amountDiff))}`
               : 'Cambio medio pago';
 
-        const hasExactConfirmation = !flagNovelty;
+        const cxcReconcileNeeded = Boolean(skipClientCxCDecrement && clientRef && collectedForOrder > 0);
+        const effectiveFlagNovelty = flagNovelty || cxcReconcileNeeded;
+        const hasExactConfirmation = !effectiveFlagNovelty;
+        const surplusMovIds = [];
+        if (surplusCash > 0) surplusMovIds.push(saldoCashMovRef.id);
+        if (surplusTransfer > 0) surplusMovIds.push(saldoTransferMovRef.id);
+        const prevSurplusIds = Array.isArray(liveOrder.movimientosSaldoAFavorIds)
+          ? liveOrder.movimientosSaldoAFavorIds
+          : liveOrder.movimientoSaldoAFavorId
+            ? [liveOrder.movimientoSaldoAFavorId]
+            : [];
+
+        const cxcNoteSuffix = cxcReconcileNeeded
+          ? 'Conciliar saldo CxC del cliente en bodega (abono previo detectado)'
+          : '';
+        const effectiveNoveltySummary = effectiveFlagNovelty
+          ? cxcReconcileNeeded && !flagNovelty
+            ? `${breakdownLabel} (${cxcNoteSuffix})`
+            : `${breakdownLabel} (${diffLabel}${cxcReconcileNeeded ? ' · Conciliar CxC' : ''})`
+          : '';
+        const effectiveDeliveryNotes = cxcReconcileNeeded
+          ? [cleanNotes, cxcNoteSuffix].filter(Boolean).join(' | ').slice(0, 500)
+          : cleanNotes;
 
         const orderUpdatePatch = {
           estado: 'Entregado',
@@ -829,9 +852,9 @@ export default function DeliveriesView({
           montoRecibidoEfectivoEntrega: cashAmt,
           montoRecibidoTransferenciaEntrega: transferAmt,
           medioRecibidoEntrega: finalMethod,
-          notasEntrega: cleanNotes,
-          novedadPendiente: flagNovelty,
-          novedadResumen: flagNovelty ? `${breakdownLabel} (${diffLabel})` : '',
+          notasEntrega: effectiveDeliveryNotes,
+          novedadPendiente: effectiveFlagNovelty,
+          novedadResumen: effectiveNoveltySummary,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id,
           ...(extraAdjustIds.length > 0
@@ -849,11 +872,11 @@ export default function DeliveriesView({
             ? {
                 excedenteSaldoAFavor:
                   (Number(liveOrder.excedenteSaldoAFavor) || 0) + creditSurplus,
-                movimientoSaldoAFavorId:
-                  surplusCash > 0 ? saldoCashMovRef.id : saldoTransferMovRef.id
+                movimientoSaldoAFavorId: surplusMovIds[0] || null,
+                movimientosSaldoAFavorIds: [...new Set([...prevSurplusIds, ...surplusMovIds])]
               }
             : {}),
-          ...(flagNovelty
+          ...(effectiveFlagNovelty
             ? {
                 novedadEntrega: {
                   pendienteRevision: true,
@@ -864,7 +887,7 @@ export default function DeliveriesView({
                   diferencia: amountDiff,
                   medioEsperado: liveExpectedMethod,
                   medioRecibido: finalMethod,
-                  nota: cleanNotes || `${breakdownLabel} (${diffLabel})`,
+                  nota: effectiveDeliveryNotes || effectiveNoveltySummary,
                   reportadoPor: activeOperator.nombre,
                   reportadoPorId: activeOperator.id,
                   fecha: nowIso
@@ -875,9 +898,9 @@ export default function DeliveriesView({
 
         tx.update(orderRef, orderUpdatePatch);
 
-        if (clientRef && (collectedForOrder > 0 || creditSurplus > 0)) {
+        if (clientRef && ((!skipClientCxCDecrement && collectedForOrder > 0) || creditSurplus > 0)) {
           const clientPatch = { ultimoAbonoPedidoId: order.id };
-          if (collectedForOrder > 0) {
+          if (!skipClientCxCDecrement && collectedForOrder > 0) {
             if (!isDom && liveClientSnap?.exists()) {
               const liveCxC = Math.max(0, Math.round(Number(liveClientSnap.data()?.saldoCxC) || 0));
               const safeReduction = Math.min(liveCxC, collectedForOrder);
@@ -885,11 +908,14 @@ export default function DeliveriesView({
                 clientPatch.saldoCxC = liveCxC - safeReduction;
               }
             } else {
+              attemptedCourierCxCDecrement = true;
               clientPatch.saldoCxC = increment(-collectedForOrder);
             }
           }
           if (creditSurplus > 0) clientPatch.saldoAFavor = increment(creditSurplus);
-          tx.update(clientRef, clientPatch);
+          if ('saldoCxC' in clientPatch || 'saldoAFavor' in clientPatch) {
+            tx.update(clientRef, clientPatch);
+          }
         }
 
         if (proofUrl) {
@@ -1036,16 +1062,30 @@ export default function DeliveriesView({
           finalAmount: totalReceived,
           finalMethod,
           breakdownLabel,
-          flagNovelty
+          flagNovelty: effectiveFlagNovelty
         };
 
-        if (flagNovelty) {
+        if (cxcReconcileNeeded) {
+          toastMessage = `Entrega ${liveOrder.consecutivo} confirmada · Se notificó a bodega para conciliar saldo CxC del cliente`;
+          toastType = 'warning';
+        } else if (flagNovelty) {
           toastMessage = `Entrega ${liveOrder.consecutivo} confirmada (${breakdownLabel}) · Diferencia notificada a bodega/admin`;
           toastType = 'warning';
         } else {
           toastMessage = `Entrega ${liveOrder.consecutivo} confirmada correctamente`;
         }
-      });
+        });
+      };
+
+      try {
+        await runConfirmationTx(false);
+      } catch (firstErr) {
+        if (isDom && attemptedCourierCxCDecrement && firstErr?.code === 'permission-denied') {
+          await runConfirmationTx(true);
+        } else {
+          throw firstErr;
+        }
+      }
 
       if (logMeta) {
         logSystemActivity({
@@ -1528,7 +1568,13 @@ export default function DeliveriesView({
         );
         const saldoAFavorMovIds = [
           ...new Set(
-            [liveOrder.movimientoSaldoAFavorId, ...extraSaldoMovs.map((m) => m.id)].filter(Boolean)
+            [
+              liveOrder.movimientoSaldoAFavorId,
+              ...(Array.isArray(liveOrder.movimientosSaldoAFavorIds)
+                ? liveOrder.movimientosSaldoAFavorIds
+                : []),
+              ...extraSaldoMovs.map((m) => m.id)
+            ].filter(Boolean)
           )
         ];
         const saldoAFavorMovSnaps = [];
@@ -3579,17 +3625,17 @@ export default function DeliveriesView({
               <div className="flex items-center justify-between border-b border-purple-500/15 pb-2">
                 <span className="font-bold text-white flex items-center gap-1.5">
                   <Clock className="w-4 h-4 text-purple-300" /> Turnos por liquidar (
-                  {courierSettlementPreview.pendingShifts.length})
+                  {(courierSettlementPreview.unsettledShifts || []).length})
                 </span>
                 <span className="font-black text-purple-200">
                   {formatCOP(courierSettlementPreview.totalTurnos)}
                 </span>
               </div>
-              {courierSettlementPreview.pendingShifts.length === 0 ? (
+              {(courierSettlementPreview.unsettledShifts || []).length === 0 ? (
                 <p className="text-slate-500 italic">No tienes turnos pendientes por liquidar.</p>
               ) : (
                 <div className="space-y-1.5 max-h-44 overflow-y-auto pr-1">
-                  {courierSettlementPreview.pendingShifts.map((sh) => (
+                  {(courierSettlementPreview.unsettledShifts || []).map((sh) => (
                     <div
                       key={sh.id}
                       className="flex items-center justify-between gap-2 bg-[#0f1229] border border-purple-500/15 rounded-lg px-2.5 py-2"

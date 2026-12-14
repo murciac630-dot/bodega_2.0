@@ -385,7 +385,7 @@ export default function SchedulesView({
               nombre: row.nombre,
               rol: row.rol,
               dias: cleanDias,
-              notas: row.notas || '',
+              notas: String(row.notas || '').trim().slice(0, 500),
               updatedAt: nowIso,
               updatedBy: activeOperator.nombre
             }
@@ -694,6 +694,7 @@ export default function SchedulesView({
                         <td className="p-2">
                           <input
                             type="text"
+                            maxLength={500}
                             value={row.notas ?? ''}
                             onChange={(e) =>
                               handleCellChange(member.uid, 'notas', e.target.value, false)

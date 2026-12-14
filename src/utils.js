@@ -1560,7 +1560,9 @@ export const parseMultiWeekScheduleMatrix = (
           colIdx !== undefined ? cleanImportedScheduleCell(cells[colIdx]) : '';
       }
       const notas =
-        headerMap.notas !== -1 ? String(cells[headerMap.notas] ?? '').trim() : '';
+        headerMap.notas !== -1
+          ? String(cells[headerMap.notas] ?? '').trim().slice(0, 500)
+          : '';
 
       matched.push({
         uid: member.uid,
@@ -1688,7 +1690,9 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
         pickField(row, DAY_HEADER_ALIASES[day.key] || [day.key])
       );
     }
-    const notas = String(pickField(row, ['notas', 'nota', 'observaciones'])).trim();
+    const notas = String(pickField(row, ['notas', 'nota', 'observaciones']))
+      .trim()
+      .slice(0, 500);
 
     matched.push({
       uid: member.uid,

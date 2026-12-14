@@ -3,6 +3,7 @@ import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import {
   AlertTriangle,
+  Crosshair,
   ExternalLink,
   MapPin,
   Navigation,
@@ -13,6 +14,7 @@ import { updateDoc } from 'firebase/firestore';
 import { ConfirmModal } from '../components/ui';
 import { getDocRef } from '../firebase';
 import {
+  DEFAULT_DISPATCH_CENTER,
   SHIFT_TYPES,
   compareOrdersForDeliveryRoute,
   escapeHtml,
@@ -22,8 +24,45 @@ import {
 } from '../utils';
 import { getDispatchCenter, logSystemActivity } from '../utils/activityLog';
 
-const formatElapsed = (isoString, nowMs) => {
-  const ts = Date.parse(isoString);
+const toTimestampMs = (value) => {
+  if (!value) return NaN;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : NaN;
+  if (value instanceof Date) return value.getTime();
+  if (typeof value?.toDate === 'function') {
+    const d = value.toDate();
+    return d instanceof Date ? d.getTime() : NaN;
+  }
+  if (typeof value === 'string') return Date.parse(value);
+  return NaN;
+};
+
+const toIsoOrEmpty = (value) => {
+  if (!value) return '';
+  if (typeof value === 'string') return value;
+  const ts = toTimestampMs(value);
+  return Number.isFinite(ts) ? new Date(ts).toISOString() : '';
+};
+
+const parseValidCoord = (rawLat, rawLng) => {
+  if (rawLat === null || rawLat === undefined || rawLat === '') return null;
+  if (rawLng === null || rawLng === undefined || rawLng === '') return null;
+  const lat = Number(rawLat);
+  const lng = Number(rawLng);
+  if (
+    !Number.isFinite(lat) ||
+    !Number.isFinite(lng) ||
+    lat < -90 ||
+    lat > 90 ||
+    lng < -180 ||
+    lng > 180
+  ) {
+    return null;
+  }
+  return { lat, lng };
+};
+
+const formatElapsed = (value, nowMs) => {
+  const ts = toTimestampMs(value);
   if (!Number.isFinite(ts)) return 'Sin reporte';
   const diffSec = Math.max(0, Math.round((nowMs - ts) / 1000));
   if (diffSec < 60) return `Hace ${diffSec} s`;
@@ -45,27 +84,42 @@ export default function LiveMapView({
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
   const markersLayerRef = useRef(null);
+  const markerByCourierRef = useRef(new Map());
   const hasAutoFittedRef = useRef(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [selectedCourierId, setSelectedCourierId] = useState(null);
   const [confirmEndShift, setConfirmEndShift] = useState(null);
   const [endingShift, setEndingShift] = useState(false);
-  const dispatchCenter = useMemo(() => getDispatchCenter(config), [config]);
+  const [mapError, setMapError] = useState('');
+
+  const dispatchCenter = useMemo(() => {
+    const raw = getDispatchCenter(config);
+    const valid = parseValidCoord(raw?.lat, raw?.lng);
+    return {
+      direccion: raw?.direccion || DEFAULT_DISPATCH_CENTER.direccion,
+      lat: valid ? valid.lat : DEFAULT_DISPATCH_CENTER.lat,
+      lng: valid ? valid.lng : DEFAULT_DISPATCH_CENTER.lng,
+      radioMetros:
+        Number.isFinite(Number(raw?.radioMetros)) && Number(raw.radioMetros) >= 20
+          ? Number(raw.radioMetros)
+          : DEFAULT_DISPATCH_CENTER.radioMetros
+    };
+  }, [config]);
 
   useEffect(() => {
-    const id = setInterval(() => setNowMs(Date.now()), 1000);
+    const id = setInterval(() => setNowMs(Date.now()), 10000);
     return () => clearInterval(id);
   }, []);
 
   const staffById = useMemo(
-    () => new Map(staff.map((member) => [member.id, member])),
+    () => new Map((Array.isArray(staff) ? staff : []).map((member) => [member.id, member])),
     [staff]
   );
 
   const activeShiftByCourier = useMemo(() => {
     const map = new Map();
-    for (const shift of shifts) {
-      if (shift.estado === 'ACTIVO' && shift.domiciliarioId && !map.has(shift.domiciliarioId)) {
+    for (const shift of Array.isArray(shifts) ? shifts : []) {
+      if (shift?.estado === 'ACTIVO' && shift.domiciliarioId && !map.has(shift.domiciliarioId)) {
         map.set(shift.domiciliarioId, shift);
       }
     }
@@ -74,8 +128,8 @@ export default function LiveMapView({
 
   const activeOrdersByCourier = useMemo(() => {
     const map = new Map();
-    for (const order of orders) {
-      if (!order.domiciliarioId) continue;
+    for (const order of Array.isArray(orders) ? orders : []) {
+      if (!order?.domiciliarioId) continue;
       if (order.estado !== 'Pendiente' && order.estado !== 'En Ruta') continue;
       const list = map.get(order.domiciliarioId) || [];
       list.push(order);
@@ -91,14 +145,16 @@ export default function LiveMapView({
     const nowDate = new Date(nowMs);
     const byId = new Map();
 
-    for (const loc of courierLocations) {
-      const id = loc.uid || loc.id;
+    for (const loc of Array.isArray(courierLocations) ? courierLocations : []) {
+      const id = loc?.uid || loc?.id;
       if (!id) continue;
-      const hasCoords = Number.isFinite(loc.lat) && Number.isFinite(loc.lng);
+      const validCoord = parseValidCoord(loc.lat, loc.lng);
+      const hasCoords = Boolean(validCoord);
       const profile = staffById.get(id);
       const activeShift = activeShiftByCourier.get(id) || null;
-      const ageSec = loc.updatedAt
-        ? Math.max(0, (nowMs - Date.parse(loc.updatedAt)) / 1000)
+      const updatedMs = toTimestampMs(loc.updatedAt);
+      const ageSec = Number.isFinite(updatedMs)
+        ? Math.max(0, (nowMs - updatedMs) / 1000)
         : 99999;
       const isShiftOpen = Boolean(activeShift) || Boolean(loc.active);
       const isLive = hasCoords && Boolean(loc.active) && ageSec <= 120;
@@ -112,6 +168,8 @@ export default function LiveMapView({
       byId.set(id, {
         ...loc,
         id,
+        lat: validCoord ? validCoord.lat : null,
+        lng: validCoord ? validCoord.lng : null,
         hasCoords,
         nombre: profile?.nombre || activeShift?.domiciliarioNombre || loc.nombre || 'Domiciliario',
         tipoTurno: activeShift?.tipoTurno || loc.tipoTurno || null,
@@ -121,7 +179,9 @@ export default function LiveMapView({
         expectedEndLabel: scheduleStatus.expectedEndLabel,
         assignedOrders: activeOrdersByCourier.get(id) || [],
         isLive,
-        isStale
+        isStale,
+        updatedAtIso: toIsoOrEmpty(loc.updatedAt),
+        updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0
       });
     }
 
@@ -130,9 +190,12 @@ export default function LiveMapView({
       if (byId.has(courierId)) continue;
       const profile = staffById.get(courierId);
       const scheduleStatus = isShiftPastAssignedSchedule(shift, nowDate);
+      const updatedMs = toTimestampMs(shift.inicioAt);
       byId.set(courierId, {
         id: courierId,
         uid: courierId,
+        lat: null,
+        lng: null,
         hasCoords: false,
         active: false,
         nombre: profile?.nombre || shift.domiciliarioNombre || 'Domiciliario',
@@ -144,7 +207,9 @@ export default function LiveMapView({
         assignedOrders: activeOrdersByCourier.get(courierId) || [],
         isLive: false,
         isStale: false,
-        updatedAt: shift.inicioAt
+        updatedAt: shift.inicioAt,
+        updatedAtIso: toIsoOrEmpty(shift.inicioAt),
+        updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0
       });
     }
 
@@ -152,7 +217,7 @@ export default function LiveMapView({
       (a, b) =>
         Number(b.isOverdue) - Number(a.isOverdue) ||
         Number(b.isShiftOpen) - Number(a.isShiftOpen) ||
-        Date.parse(b.updatedAt || 0) - Date.parse(a.updatedAt || 0)
+        (b.updatedMs || 0) - (a.updatedMs || 0)
     );
   }, [courierLocations, staffById, activeShiftByCourier, activeOrdersByCourier, nowMs]);
 
@@ -207,30 +272,95 @@ export default function LiveMapView({
     }
   };
 
+  // Initialize Leaflet map safely with invalidateSize and ResizeObserver
   useEffect(() => {
-    if (!mapContainerRef.current || mapRef.current) return undefined;
-    const map = L.map(mapContainerRef.current, {
-      center: [dispatchCenter.lat, dispatchCenter.lng],
-      zoom: 14,
-      zoomControl: true
-    });
+    const container = mapContainerRef.current;
+    if (!container) return undefined;
 
-    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 19
-    }).addTo(map);
-
-    markersLayerRef.current = L.layerGroup().addTo(map);
-    mapRef.current = map;
-    hasAutoFittedRef.current = false;
-
-    return () => {
-      map.remove();
+    if (mapRef.current) {
+      mapRef.current.remove();
       mapRef.current = null;
       markersLayerRef.current = null;
+      markerByCourierRef.current.clear();
+    }
+
+    // Clear any stale Leaflet instance marker left on the DOM node
+    if (container._leaflet_id) {
+      delete container._leaflet_id;
+    }
+
+    let map = null;
+    let resizeObserver = null;
+    let t1 = null;
+    let t2 = null;
+
+    try {
+      setMapError('');
+      map = L.map(container, {
+        center: [dispatchCenter.lat, dispatchCenter.lng],
+        zoom: 14,
+        zoomControl: true
+      });
+
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+        attribution: '&copy; OpenStreetMap contributors',
+        maxZoom: 19
+      }).addTo(map);
+
+      markersLayerRef.current = L.layerGroup().addTo(map);
+      mapRef.current = map;
+      hasAutoFittedRef.current = false;
+
+      // Ensure tiles and bounds compute properly once layout finishes painting
+      t1 = window.setTimeout(() => map?.invalidateSize(), 120);
+      t2 = window.setTimeout(() => map?.invalidateSize(), 450);
+
+      if (typeof ResizeObserver !== 'undefined') {
+        resizeObserver = new ResizeObserver(() => {
+          map?.invalidateSize();
+        });
+        resizeObserver.observe(container);
+      }
+    } catch (err) {
+      console.error('Error inicializando mapa Leaflet:', err);
+      setMapError(err?.message || 'No fue posible inicializar el mapa interactivo.');
+    }
+
+    return () => {
+      if (t1) window.clearTimeout(t1);
+      if (t2) window.clearTimeout(t2);
+      if (resizeObserver) resizeObserver.disconnect();
+      if (map) {
+        map.remove();
+      }
+      mapRef.current = null;
+      markersLayerRef.current = null;
+      markerByCourierRef.current.clear();
       hasAutoFittedRef.current = false;
     };
   }, [dispatchCenter.lat, dispatchCenter.lng]);
+
+  // Compute a stable signature for map markers so we only redraw when locations/status actually change
+  const mapRenderSignature = useMemo(() => {
+    const activeMarkers = trackedCouriers
+      .filter((c) => c.active && c.hasCoords)
+      .map((c) => ({
+        id: c.id,
+        lat: c.lat,
+        lng: c.lng,
+        nombre: c.nombre,
+        tipoTurno: c.tipoTurno,
+        isOverdue: c.isOverdue,
+        isLive: c.isLive,
+        updatedAtIso: c.updatedAtIso,
+        ordersCount: c.assignedOrders.length,
+        nextOrderId: c.assignedOrders[0]?.id || ''
+      }));
+    return JSON.stringify({
+      center: dispatchCenter,
+      markers: activeMarkers
+    });
+  }, [trackedCouriers, dispatchCenter]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -238,6 +368,7 @@ export default function LiveMapView({
     if (!map || !layer) return;
 
     layer.clearLayers();
+    markerByCourierRef.current.clear();
 
     L.circle([dispatchCenter.lat, dispatchCenter.lng], {
       radius: dispatchCenter.radioMetros,
@@ -301,7 +432,7 @@ export default function LiveMapView({
         <div style="min-width:190px;font-family:sans-serif;color:#0f172a;font-size:12px;">
           <strong style="font-size:13px;">${escapeHtml(courier.nombre)}</strong><br/>
           <span>${escapeHtml(shiftLabel)}${courier.isOverdue ? ' (Horario vencido)' : ''}</span><br/>
-          <span>Actualizado: ${escapeHtml(formatElapsed(courier.updatedAt, nowMs))}</span><br/>
+          <span>Actualizado: ${escapeHtml(formatElapsed(courier.updatedAtIso, Date.now()))}</span><br/>
           <span>Pedidos activos: <strong>${courier.assignedOrders.length}</strong></span><br/>
           ${nextOrder ? `<span>Pr&oacute;xima entrega (#1): <strong>${escapeHtml(nextOrder.clienteNombre)}</strong> (${escapeHtml(nextOrder.consecutivo)})</span><br/>` : ''}
           <a href="${mapsLink}" target="_blank" rel="noopener noreferrer" style="color:#7c3aed;font-weight:700;display:inline-block;margin-top:4px;">Abrir en Google Maps &rarr;</a>
@@ -310,30 +441,45 @@ export default function LiveMapView({
 
       const marker = L.marker(coords, { icon }).bindPopup(popupHtml);
       marker.addTo(layer);
-      if (selectedCourierId === courier.id) {
-        marker.openPopup();
-      }
+      markerByCourierRef.current.set(courier.id, marker);
     }
 
     if (visibleCoords.length === 0) {
       hasAutoFittedRef.current = false;
     } else if (!selectedCourierId && !hasAutoFittedRef.current) {
       hasAutoFittedRef.current = true;
-      if (visibleCoords.length === 1) {
-        map.fitBounds([[dispatchCenter.lat, dispatchCenter.lng], visibleCoords[0]], {
-          padding: [40, 40],
-          maxZoom: 16
-        });
-      } else {
-        map.fitBounds(visibleCoords, { padding: [40, 40], maxZoom: 16 });
+      try {
+        if (visibleCoords.length === 1) {
+          map.fitBounds([[dispatchCenter.lat, dispatchCenter.lng], visibleCoords[0]], {
+            padding: [40, 40],
+            maxZoom: 16
+          });
+        } else {
+          map.fitBounds(visibleCoords, { padding: [40, 40], maxZoom: 16 });
+        }
+      } catch (fitErr) {
+        console.warn('No se pudo auto-ajustar vista del mapa:', fitErr);
       }
     }
-  }, [trackedCouriers, selectedCourierId, nowMs, dispatchCenter]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mapRenderSignature]);
 
   const focusCourier = (courier) => {
     setSelectedCourierId(courier.id);
     if (mapRef.current && courier.hasCoords) {
       mapRef.current.flyTo([courier.lat, courier.lng], 16, { duration: 0.6 });
+      const marker = markerByCourierRef.current.get(courier.id);
+      if (marker) {
+        marker.openPopup();
+      }
+    }
+  };
+
+  const centerOnDispatch = () => {
+    setSelectedCourierId(null);
+    if (mapRef.current) {
+      mapRef.current.flyTo([dispatchCenter.lat, dispatchCenter.lng], 14, { duration: 0.5 });
+      mapRef.current.invalidateSize();
     }
   };
 
@@ -350,6 +496,13 @@ export default function LiveMapView({
             Actualización GPS en tiempo real mientras mantienen turno activo ({activeCount} en turno)
           </p>
         </div>
+        <button
+          type="button"
+          onClick={centerOnDispatch}
+          className="inline-flex items-center gap-1.5 self-start sm:self-auto px-3 py-2 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 transition"
+        >
+          <Crosshair className="w-4 h-4 text-orange-400" /> Centrar en Bodega
+        </button>
       </div>
 
       {overdueCouriers.length > 0 && (
@@ -386,8 +539,19 @@ export default function LiveMapView({
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-        <div className="lg:col-span-8 bg-[#0f1229] rounded-2xl border border-purple-500/25 overflow-hidden shadow-xl">
-          <div ref={mapContainerRef} className="w-full h-[380px] sm:h-[480px] z-10" />
+        <div className="lg:col-span-8 relative isolate z-0 bg-[#0f1229] rounded-2xl border border-purple-500/25 overflow-hidden shadow-xl">
+          {mapError ? (
+            <div className="w-full h-[380px] sm:h-[480px] flex flex-col items-center justify-center p-6 text-center space-y-2">
+              <AlertTriangle className="w-8 h-8 text-amber-400" />
+              <p className="text-sm font-bold text-white">No se pudo inicializar el mapa</p>
+              <p className="text-xs text-slate-400 max-w-md">{mapError}</p>
+            </div>
+          ) : (
+            <div
+              ref={mapContainerRef}
+              className="w-full h-[380px] sm:h-[480px] min-h-[380px] bg-[#131735]"
+            />
+          )}
         </div>
 
         <div className="lg:col-span-4 space-y-3">
@@ -441,7 +605,7 @@ export default function LiveMapView({
                   <p className="text-xs text-slate-400 mt-1 flex items-center gap-1">
                     <Navigation className="w-3.5 h-3.5 text-purple-300" />
                     {SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'Sin turno'} ·{' '}
-                    {formatElapsed(courier.updatedAt, nowMs)}
+                    {formatElapsed(courier.updatedAtIso, nowMs)}
                   </p>
                   <p className="text-[11px] text-slate-400 mt-0.5">
                     Pedidos activos:{' '}
@@ -450,7 +614,7 @@ export default function LiveMapView({
                       <>
                         {' '}
                         · Precisión: ±{courier.accuracy ?? '-'} m ·{' '}
-                        {formatDateTime(courier.updatedAt)}
+                        {formatDateTime(courier.updatedAtIso)}
                       </>
                     )}
                   </p>

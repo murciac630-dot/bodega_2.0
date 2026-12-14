@@ -232,3 +232,61 @@ export function KpiCard({ title, value, subtitle, icon: Icon, accent }) {
     </div>
   );
 }
+
+export class ViewErrorBoundary extends React.Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error) {
+    return {
+      hasError: true,
+      errorMessage: error?.message || 'Error inesperado al cargar esta vista.'
+    };
+  }
+
+  componentDidCatch(error, info) {
+    console.error('Error en vista:', this.props.viewName || 'desconocida', error, info);
+  }
+
+  handleRetry = () => {
+    this.setState({ hasError: false, errorMessage: '' });
+  };
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="bg-[#0f1229] border border-rose-500/35 rounded-2xl p-6 text-center space-y-3 max-w-lg mx-auto my-10 shadow-xl">
+          <div className="w-12 h-12 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-300 flex items-center justify-center mx-auto">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h3 className="text-lg font-extrabold text-white">
+            No se pudo cargar {this.props.viewName || 'esta sección'}
+          </h3>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            {this.state.errorMessage || 'Ocurrió un problema temporal al renderizar la vista.'}
+          </p>
+          <div className="flex items-center justify-center gap-2 pt-2">
+            <button
+              type="button"
+              onClick={this.handleRetry}
+              className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold transition"
+            >
+              Reintentar
+            </button>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="px-4 py-2 rounded-xl bg-[#161a38] hover:bg-[#1e234a] text-slate-200 border border-purple-500/25 text-xs font-semibold transition"
+            >
+              Recargar app
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
