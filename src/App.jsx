@@ -1232,6 +1232,8 @@ export default function App() {
             clients={clients}
             suppliers={suppliers}
             products={products}
+            orders={orders}
+            movements={movements}
             config={config}
             activeOperator={activeOperator}
             isAdmin={isAdmin}

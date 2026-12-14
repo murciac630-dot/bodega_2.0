@@ -4,10 +4,12 @@ import {
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_INACTIVITY_MINUTES,
   addDaysToDateKey,
+  buildClientCreditStatement,
   buildClientWhatsAppChatUrl,
   buildCsvContent,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
+  buildWhatsAppAccountStatementText,
   buildWhatsAppReceiptText,
   buildWhatsAppUrl,
   calcularRepartoFinanciero,
@@ -1379,5 +1381,114 @@ describe('getCourierOrderFlowState (flujo ideal con ubicación habilitada solo t
     expect(anulado.canViewLocation).toBe(false);
   });
 });
+
+describe('buildClientCreditStatement & buildWhatsAppAccountStatementText (Estado de Cuenta CxC)', () => {
+  it('concilia FIFO las entregas a crédito con abonos globales y excluye pedidos anulados', () => {
+    const client = {
+      id: 'cli1',
+      nombre: 'Jorge Buitrago',
+      telefono: '3004668231',
+      limiteCredito: 2000000,
+      saldoCxC: 550000,
+      saldoAFavor: 0
+    };
+    const orders = [
+      {
+        id: 'ord1',
+        consecutivo: 'DES-1',
+        clienteId: 'cli1',
+        fecha: '2026-12-10T10:00:00Z',
+        estado: 'Entregado',
+        medioPago: 'Crédito',
+        total: 300000,
+        montoPagado: 0,
+        saldoPendiente: 300000,
+        items: [{ nombre: 'G30', cantidad: 1, precioUnitario: 300000 }]
+      },
+      {
+        id: 'ord2',
+        consecutivo: 'DES-2',
+        clienteId: 'cli1',
+        fecha: '2026-12-11T10:00:00Z',
+        estado: 'Entregado',
+        medioPago: 'Mixto',
+        total: 500000,
+        montoPagado: 100000,
+        saldoPendiente: 400000,
+        items: [{ nombre: 'FIP', cantidad: 2, precioUnitario: 250000 }]
+      },
+      {
+        id: 'ord3',
+        consecutivo: 'DES-3',
+        clienteId: 'cli1',
+        fecha: '2026-12-12T10:00:00Z',
+        estado: 'En Ruta',
+        medioPago: 'Crédito',
+        total: 350000,
+        montoPagado: 0,
+        saldoPendiente: 350000,
+        items: [{ nombre: 'MP', cantidad: 5, precioUnitario: 70000 }]
+      },
+      {
+        id: 'ordAnul',
+        consecutivo: 'DES-ANUL',
+        clienteId: 'cli1',
+        fecha: '2026-12-12T12:00:00Z',
+        estado: 'Anulado',
+        medioPago: 'Crédito',
+        total: 900000,
+        montoPagado: 0,
+        saldoPendiente: 900000,
+        items: []
+      }
+    ];
+    const movements = [
+      {
+        id: 'mov1',
+        tipo: 'ABONO_CLIENTE',
+        referenciaId: 'cli1',
+        monto: 500000,
+        medioPago: 'Transferencia',
+        fecha: '2026-12-13T10:00:00Z'
+      }
+    ];
+
+    const st = buildClientCreditStatement({ client, orders, movements });
+    expect(st.currentCxC).toBe(550000);
+    expect(st.cupoDisponible).toBe(1450000);
+    expect(st.appliedPaymentsTotal).toBe(500000);
+    expect(st.ajusteSaldoInicial).toBe(0);
+    // ord1 ($300k) fully covered by FIFO; ord2 ($400k) has $200k covered -> $200k pending; ord3 ($350k) -> $350k pending
+    expect(st.coveredOrders.map((e) => e.order.id)).toEqual(['ord1']);
+    expect(st.contributingOrders.map((e) => e.order.id)).toEqual(['ord3', 'ord2']);
+    expect(st.contributingOrders[0].saldoPendienteActual).toBe(350000);
+    expect(st.contributingOrders[1].saldoPendienteActual).toBe(200000);
+    expect(st.contributingOrders[1].abonoAplicado).toBe(200000);
+    expect(st.accountPayments.length).toBe(1);
+
+    const waText = buildWhatsAppAccountStatementText({
+      client,
+      statement: st,
+      config: { nombreBodega: 'FERCO FARMA' },
+      includeItems: true,
+      includePayments: true
+    });
+    expect(waText).toContain('ESTADO DE CUENTA');
+    expect(waText).toContain('Jorge Buitrago');
+    expect(waText).toContain('DES-3');
+    expect(waText).toContain('DES-2');
+    expect(waText).not.toContain('DES-ANUL');
+    expect(waText).toContain('SALDO TOTAL A PAGAR');
+  });
+
+  it('muestra ajuste de cartera cuando el saldoCxC excede los pedidos registrados', () => {
+    const client = { id: 'cli2', nombre: 'Cliente Legacy', saldoCxC: 150000, limiteCredito: 500000 };
+    const st = buildClientCreditStatement({ client, orders: [], movements: [] });
+    expect(st.contributingOrders).toEqual([]);
+    expect(st.ajusteSaldoInicial).toBe(150000);
+    expect(st.currentCxC).toBe(150000);
+  });
+});
+
 
 

@@ -1,12 +1,26 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowLeftRight, Search } from 'lucide-react';
+import {
+  ArrowLeftRight,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  FileSpreadsheet,
+  FileText,
+  Receipt,
+  Search,
+  Wallet
+} from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
-import { Modal } from '../components/ui';
+import AccountStatementModal from '../components/AccountStatementModal';
+import ReceiptModal from '../components/ReceiptModal';
+import { Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
+  buildClientCreditStatement,
   calcularRepartoFinanciero,
   compareProductsBySkuAsc,
   formatCOP,
+  formatDateTime,
   formatFirestoreError,
   nextConsecutivo
 } from '../utils';
@@ -16,6 +30,8 @@ export default function CreditsAndCrossingsView({
   clients,
   suppliers,
   products,
+  orders = [],
+  movements = [],
   config,
   activeOperator,
   isAdmin,
@@ -40,6 +56,10 @@ export default function CreditsAndCrossingsView({
   const [crossNota, setCrossNota] = useState('');
 
   const [saving, setSaving] = useState(false);
+  const [detailClientId, setDetailClientId] = useState(null);
+  const [statementClientId, setStatementClientId] = useState(null);
+  const [receiptOrder, setReceiptOrder] = useState(null);
+  const [showCoveredHistory, setShowCoveredHistory] = useState(false);
 
   const visibleClients = useMemo(() => {
     const term = cxcSearch.trim().toLowerCase();
@@ -55,6 +75,34 @@ export default function CreditsAndCrossingsView({
       .sort((a, b) => (Number(b.saldoCxC) || 0) - (Number(a.saldoCxC) || 0));
   }, [clients, cxcSearch, onlyDebtors]);
 
+  const statementsByClientId = useMemo(() => {
+    const map = new Map();
+    for (const c of clients) {
+      map.set(c.id, buildClientCreditStatement({ client: c, orders, movements }));
+    }
+    return map;
+  }, [clients, orders, movements]);
+
+  const detailClient = useMemo(
+    () => (detailClientId ? clients.find((c) => c.id === detailClientId) || null : null),
+    [clients, detailClientId]
+  );
+
+  const detailStatement = useMemo(
+    () => (detailClient ? statementsByClientId.get(detailClient.id) || null : null),
+    [detailClient, statementsByClientId]
+  );
+
+  const statementClient = useMemo(
+    () => (statementClientId ? clients.find((c) => c.id === statementClientId) || null : null),
+    [clients, statementClientId]
+  );
+
+  const statementData = useMemo(
+    () => (statementClient ? statementsByClientId.get(statementClient.id) || null : null),
+    [statementClient, statementsByClientId]
+  );
+
   const sortedSuppliers = useMemo(
     () => [...suppliers].sort((a, b) => (Number(b.saldoCxP) || 0) - (Number(a.saldoCxP) || 0)),
     [suppliers]
@@ -64,6 +112,11 @@ export default function CreditsAndCrossingsView({
     () => products.filter((product) => product.activo !== false).sort(compareProductsBySkuAsc),
     [products]
   );
+
+  const openClientDetail = (client) => {
+    setShowCoveredHistory(false);
+    setDetailClientId(client.id);
+  };
 
   const openAbonoModal = (type, entity) => {
     setAbonoMonto('');
@@ -376,35 +429,75 @@ export default function CreditsAndCrossingsView({
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {visibleClients.map((c) => (
-                <div
-                  key={c.id}
-                  className="bg-[#0f1229] p-4 rounded-2xl border border-purple-500/20 flex items-center justify-between gap-3"
-                >
-                  <div className="min-w-0">
-                    <h4 className="font-bold text-white truncate">{c.nombre}</h4>
-                    <p className="text-xs text-slate-400 truncate">
-                      Cupo: {formatCOP(c.limiteCredito)} {c.telefono ? `· ${c.telefono}` : ''}
-                    </p>
-                    <p className="text-lg font-black text-purple-300 mt-1">
-                      Debe: {formatCOP(c.saldoCxC || 0)}
-                    </p>
-                    {Number(c.saldoAFavor) > 0 && (
-                      <p className="text-xs font-bold text-emerald-400 mt-0.5">
-                        Saldo a favor: {formatCOP(c.saldoAFavor)}
-                      </p>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => openAbonoModal('client', c)}
-                    disabled={(c.saldoCxC || 0) <= 0}
-                    className="shrink-0 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-bold rounded-xl"
+              {visibleClients.map((c) => {
+                const st = statementsByClientId.get(c.id);
+                const pendingCount = st?.contributingOrders?.length || 0;
+                const totalCreditCount = st?.allCreditOrders?.length || 0;
+                const hasDebt = (Number(c.saldoCxC) || 0) > 0;
+
+                return (
+                  <div
+                    key={c.id}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => openClientDetail(c)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        openClientDetail(c);
+                      }
+                    }}
+                    className="group bg-[#0f1229] hover:bg-[#141838] p-4 rounded-2xl border border-purple-500/20 hover:border-purple-400/60 flex flex-col sm:flex-row sm:items-center justify-between gap-3 cursor-pointer transition text-left focus:outline-none focus:ring-2 focus:ring-purple-500/60"
                   >
-                    Registrar Abono
-                  </button>
-                </div>
-              ))}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <h4 className="font-bold text-white truncate group-hover:text-purple-200 transition">
+                          {c.nombre}
+                        </h4>
+                        <ChevronRight className="w-4 h-4 text-slate-500 group-hover:text-orange-400 shrink-0 transition" />
+                      </div>
+                      <p className="text-xs text-slate-400 truncate">
+                        Cupo: {formatCOP(c.limiteCredito)} {c.telefono ? `· ${c.telefono}` : ''}
+                      </p>
+                      <p className="text-lg font-black text-purple-300 mt-1">
+                        Debe: {formatCOP(c.saldoCxC || 0)}
+                      </p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {pendingCount > 0
+                          ? `${pendingCount} ${pendingCount === 1 ? 'entrega pendiente' : 'entregas pendientes'} · Clic para ver detalle`
+                          : totalCreditCount > 0
+                            ? `${totalCreditCount} ${totalCreditCount === 1 ? 'entrega a crédito histórica' : 'entregas a crédito históricas'} · Ver historial`
+                            : 'Sin entregas a crédito · Ver detalle'}
+                      </p>
+                      {Number(c.saldoAFavor) > 0 && (
+                        <p className="text-xs font-bold text-emerald-400 mt-0.5">
+                          Saldo a favor: {formatCOP(c.saldoAFavor)}
+                        </p>
+                      )}
+                    </div>
+                    <div
+                      className="flex sm:flex-col items-stretch sm:items-end gap-2 shrink-0"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => openAbonoModal('client', c)}
+                        disabled={!hasDebt}
+                        className="flex-1 sm:flex-none px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-bold rounded-xl transition"
+                      >
+                        Registrar Abono
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStatementClientId(c.id)}
+                        className="flex-1 sm:flex-none inline-flex items-center justify-center gap-1.5 px-3 py-1.5 bg-[#161a38] hover:bg-purple-600/25 border border-purple-500/35 text-purple-200 text-[11px] font-bold rounded-xl transition"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-orange-400" /> Estado de Cuenta
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>
@@ -645,6 +738,318 @@ export default function CreditsAndCrossingsView({
           </button>
         </div>
       </Modal>
+
+      <Modal
+        isOpen={!!detailClient && !!detailStatement}
+        onClose={() => setDetailClientId(null)}
+        title={`Detalle de Cartera (CxC) · ${detailClient?.nombre || ''}`}
+        maxWidth="max-w-3xl"
+      >
+        {detailClient && detailStatement && (
+          <div className="space-y-4 text-xs">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="bg-[#161a38] border border-purple-500/30 rounded-xl p-3">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Saldo CxC Actual
+                </p>
+                <p className="text-xl font-black text-purple-300 mt-0.5 tabular-nums">
+                  {formatCOP(detailStatement.currentCxC)}
+                </p>
+                {detailClient.telefono && (
+                  <p className="text-[11px] text-slate-400 mt-0.5">Tel: {detailClient.telefono}</p>
+                )}
+              </div>
+              <div className="bg-[#161a38] border border-purple-500/20 rounded-xl p-3">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Entregas Sumando a CxC
+                </p>
+                <p className="text-xl font-black text-white mt-0.5 tabular-nums">
+                  {detailStatement.contributingOrders.length}
+                </p>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {detailStatement.appliedPaymentsTotal > 0
+                    ? `Abonos aplicados: ${formatCOP(detailStatement.appliedPaymentsTotal)}`
+                    : 'Sin abonos globales aplicados'}
+                </p>
+              </div>
+              <div className="bg-[#161a38] border border-purple-500/20 rounded-xl p-3">
+                <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  Cupo Disponible
+                </p>
+                <p className="text-xl font-black text-emerald-300 mt-0.5 tabular-nums">
+                  {formatCOP(detailStatement.cupoDisponible)}
+                </p>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  Cupo total: {formatCOP(detailStatement.limiteCredito)}
+                  {detailStatement.saldoAFavor > 0 && (
+                    <span className="text-emerald-300 font-semibold">
+                      {' '}
+                      · Favor: {formatCOP(detailStatement.saldoAFavor)}
+                    </span>
+                  )}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <h4 className="text-xs font-extrabold uppercase tracking-wider text-slate-300">
+                  Entregas facturadas a crédito que suman al saldo actual
+                </h4>
+                <span className="text-[11px] text-slate-400 font-semibold tabular-nums">
+                  Total: {formatCOP(detailStatement.currentCxC)}
+                </span>
+              </div>
+
+              {detailStatement.contributingOrders.length === 0 &&
+              detailStatement.ajusteSaldoInicial === 0 ? (
+                <div className="bg-[#161a38] border border-purple-500/20 rounded-xl p-5 text-center text-slate-400">
+                  Este cliente no tiene entregas pendientes por cobrar en su cuenta.
+                </div>
+              ) : (
+                <div className="space-y-2.5 max-h-[360px] overflow-y-auto pr-1">
+                  {detailStatement.contributingOrders.map((entry) => {
+                    const { order, creditoOriginal, abonoAplicado, saldoPendienteActual } = entry;
+                    const orderPaid = Math.max(0, Math.round(Number(order.montoPagado) || 0));
+                    return (
+                      <div
+                        key={order.id}
+                        className="bg-[#161a38] border border-purple-500/25 rounded-xl p-3 space-y-2"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-mono text-[11px] font-bold text-purple-200 bg-purple-500/20 px-2 py-0.5 rounded-md">
+                              {order.consecutivo || 'Entrega'}
+                            </span>
+                            <StatusBadge status={order.estado || 'Pendiente'} />
+                            <span className="text-[11px] font-semibold text-slate-300 bg-[#0f1229] px-2 py-0.5 rounded-md border border-purple-500/20">
+                              {order.medioPago || 'Crédito'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="text-[11px] text-slate-400 tabular-nums">
+                              {formatDateTime(order.fecha)}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setReceiptOrder(order)}
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-[#0f1229] hover:bg-purple-600/25 border border-purple-500/30 text-[11px] font-bold text-purple-200 transition"
+                            >
+                              <FileText className="w-3 h-3" /> Comprobante
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="bg-[#0f1229] rounded-lg p-2 space-y-1 border border-purple-500/15">
+                          {(order.items || []).map((it, idx) => (
+                            <div key={idx} className="flex justify-between gap-2 text-slate-200">
+                              <span className="truncate">
+                                {it.cantidad}x {it.nombre}
+                              </span>
+                              <span className="font-semibold text-white shrink-0 tabular-nums">
+                                {formatCOP(
+                                  (Number(it.precioUnitario) || 0) * (Number(it.cantidad) || 0)
+                                )}
+                              </span>
+                            </div>
+                          ))}
+                          {Number(order.domicilioCosto) > 0 && (
+                            <div className="flex justify-between gap-2 text-slate-400 border-t border-purple-500/10 pt-1">
+                              <span>Domicilio</span>
+                              <span className="tabular-nums">
+                                {formatCOP(order.domicilioCosto)}
+                              </span>
+                            </div>
+                          )}
+                          {Number(order.descuentoTarifa) + Number(order.descuentoUnico) > 0 && (
+                            <div className="flex justify-between gap-2 text-emerald-300">
+                              <span>Descuentos</span>
+                              <span className="tabular-nums">
+                                -
+                                {formatCOP(
+                                  (Number(order.descuentoTarifa) || 0) +
+                                    (Number(order.descuentoUnico) || 0)
+                                )}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-purple-500/15 text-[11px]">
+                          <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-300 tabular-nums">
+                            <span>
+                              Total pedido: <strong className="text-white">{formatCOP(order.total)}</strong>
+                            </span>
+                            {orderPaid > 0 && (
+                              <span>
+                                Pagado en pedido:{' '}
+                                <strong className="text-emerald-300">{formatCOP(orderPaid)}</strong>
+                              </span>
+                            )}
+                            {abonoAplicado > 0 && (
+                              <span>
+                                Crédito inicial {formatCOP(creditoOriginal)} · Abonado:{' '}
+                                <strong className="text-cyan-300">
+                                  -{formatCOP(abonoAplicado)}
+                                </strong>
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-right tabular-nums">
+                            <span className="text-slate-400 mr-1.5">Suma a CxC:</span>
+                            <strong className="text-sm font-black text-orange-300">
+                              {formatCOP(saldoPendienteActual)}
+                            </strong>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                  {detailStatement.ajusteSaldoInicial > 0 && (
+                    <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 flex items-center justify-between gap-2">
+                      <div>
+                        <p className="font-bold text-amber-200">
+                          Saldo anterior / ajuste de cartera
+                        </p>
+                        <p className="text-[11px] text-amber-200/80">
+                          Valor en CxC sin pedido asociado en el historial actual.
+                        </p>
+                      </div>
+                      <span className="text-sm font-black text-amber-200 tabular-nums">
+                        {formatCOP(detailStatement.ajusteSaldoInicial)}
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="bg-purple-600/20 border border-purple-400/40 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2">
+                <span className="font-extrabold uppercase tracking-wide text-purple-100">
+                  Total CxC Conciliado
+                </span>
+                <span className="text-base font-black text-white tabular-nums">
+                  {formatCOP(detailStatement.currentCxC)}
+                </span>
+              </div>
+            </div>
+
+            {detailStatement.accountPayments.length > 0 && (
+              <div className="bg-[#161a38] border border-purple-500/20 rounded-xl p-3 space-y-1.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-slate-300">
+                  Últimos abonos y cruces aplicados ({detailStatement.accountPayments.length})
+                </p>
+                <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
+                  {detailStatement.accountPayments.slice(0, 6).map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-center justify-between gap-2 text-[11px] text-slate-300 border-b border-purple-500/10 pb-1 last:border-0 last:pb-0"
+                    >
+                      <span className="truncate">
+                        {formatDateTime(m.fecha)} ·{' '}
+                        {m.tipo === 'CRUCE_PROVEEDOR'
+                          ? 'Cruce de cuentas'
+                          : `Abono (${m.medioPago || 'Efectivo'})`}
+                      </span>
+                      <strong className="text-emerald-300 shrink-0 tabular-nums">
+                        -{formatCOP(m.monto)}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {detailStatement.coveredOrders.length > 0 && (
+              <div className="space-y-2">
+                <button
+                  type="button"
+                  onClick={() => setShowCoveredHistory((prev) => !prev)}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-bold text-slate-400 hover:text-purple-200 transition"
+                >
+                  {showCoveredHistory ? (
+                    <ChevronUp className="w-3.5 h-3.5" />
+                  ) : (
+                    <ChevronDown className="w-3.5 h-3.5" />
+                  )}
+                  {showCoveredHistory ? 'Ocultar' : 'Ver'} {detailStatement.coveredOrders.length}{' '}
+                  {detailStatement.coveredOrders.length === 1
+                    ? 'entrega a crédito ya cubierta por abonos'
+                    : 'entregas a crédito ya cubiertas por abonos'}
+                </button>
+                {showCoveredHistory && (
+                  <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
+                    {detailStatement.coveredOrders.map(({ order, creditoOriginal }) => (
+                      <div
+                        key={order.id}
+                        className="bg-[#0f1229] border border-emerald-500/20 rounded-xl px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <span className="font-mono font-bold text-emerald-300">
+                            {order.consecutivo}
+                          </span>{' '}
+                          <span className="text-slate-400">· {formatDateTime(order.fecha)}</span>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <span className="text-slate-300 tabular-nums">
+                            Crédito: {formatCOP(creditoOriginal)} (Cubierto)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setReceiptOrder(order)}
+                            className="text-purple-300 hover:text-white underline font-semibold"
+                          >
+                            Comprobante
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-2 border-t border-purple-500/20">
+              <button
+                type="button"
+                onClick={() => setStatementClientId(detailClient.id)}
+                className="py-2.5 px-4 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 shadow-lg transition"
+              >
+                <Receipt className="w-4 h-4" /> Generar Estado de Cuenta
+              </button>
+              <button
+                type="button"
+                disabled={detailStatement.currentCxC <= 0}
+                onClick={() => {
+                  const target = detailClient;
+                  setDetailClientId(null);
+                  openAbonoModal('client', target);
+                }}
+                className="py-2.5 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-extrabold inline-flex items-center justify-center gap-2 transition"
+              >
+                <Wallet className="w-4 h-4" /> Registrar Abono
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      <AccountStatementModal
+        client={statementClient}
+        statement={statementData}
+        config={config}
+        isOpen={!!statementClient && !!statementData}
+        onClose={() => setStatementClientId(null)}
+        showToast={showToast}
+      />
+
+      <ReceiptModal
+        order={receiptOrder}
+        config={config}
+        isOpen={!!receiptOrder}
+        onClose={() => setReceiptOrder(null)}
+        showToast={showToast}
+      />
     </div>
   );
 }

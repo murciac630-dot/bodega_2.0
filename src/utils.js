@@ -1923,3 +1923,166 @@ export const getCourierOrderFlowState = (
   };
 };
 
+export const buildClientCreditStatement = ({ client, orders = [], movements = [] } = {}) => {
+  if (!client) {
+    return {
+      currentCxC: 0,
+      saldoAFavor: 0,
+      limiteCredito: 0,
+      cupoDisponible: 0,
+      totalCreditOrdersOriginal: 0,
+      appliedPaymentsTotal: 0,
+      ajusteSaldoInicial: 0,
+      contributingOrders: [],
+      coveredOrders: [],
+      allCreditOrders: [],
+      accountPayments: []
+    };
+  }
+
+  const currentCxC = Math.max(0, Math.round(Number(client.saldoCxC) || 0));
+  const saldoAFavor = Math.max(0, Math.round(Number(client.saldoAFavor) || 0));
+  const limiteCredito = Math.max(0, Math.round(Number(client.limiteCredito) || 0));
+  const cupoDisponible = Math.max(0, limiteCredito - currentCxC);
+
+  const clientOrders = (Array.isArray(orders) ? orders : [])
+    .filter(
+      (o) =>
+        o &&
+        o.clienteId === client.id &&
+        o.estado !== 'Anulado' &&
+        Math.round(Number(o.saldoPendiente) || 0) > 0
+    )
+    .sort((a, b) => (Date.parse(a.fecha || '') || 0) - (Date.parse(b.fecha || '') || 0));
+
+  const totalCreditOrdersOriginal = clientOrders.reduce(
+    (sum, o) => sum + Math.max(0, Math.round(Number(o.saldoPendiente) || 0)),
+    0
+  );
+
+  const appliedPaymentsTotal = Math.max(0, totalCreditOrdersOriginal - currentCxC);
+  const ajusteSaldoInicial = Math.max(0, currentCxC - totalCreditOrdersOriginal);
+
+  let remainingPayments = appliedPaymentsTotal;
+  const annotatedAsc = clientOrders.map((order) => {
+    const creditoOriginal = Math.max(0, Math.round(Number(order.saldoPendiente) || 0));
+    const abonoAplicado = Math.min(creditoOriginal, remainingPayments);
+    remainingPayments -= abonoAplicado;
+    const saldoPendienteActual = Math.max(0, creditoOriginal - abonoAplicado);
+    const estadoCredito =
+      saldoPendienteActual === 0
+        ? 'CUBIERTO'
+        : abonoAplicado > 0
+          ? 'PARCIAL'
+          : 'PENDIENTE';
+    return {
+      order,
+      creditoOriginal,
+      abonoAplicado,
+      saldoPendienteActual,
+      estadoCredito
+    };
+  });
+
+  const allCreditOrders = [...annotatedAsc].reverse();
+  const contributingOrders = annotatedAsc
+    .filter((entry) => entry.saldoPendienteActual > 0)
+    .reverse();
+  const coveredOrders = annotatedAsc
+    .filter((entry) => entry.saldoPendienteActual === 0)
+    .reverse();
+
+  const accountPayments = (Array.isArray(movements) ? movements : [])
+    .filter(
+      (m) =>
+        m &&
+        ((m.tipo === 'ABONO_CLIENTE' && m.referenciaId === client.id) ||
+          (m.tipo === 'CRUCE_PROVEEDOR' && m.clienteId === client.id))
+    )
+    .sort((a, b) => (Date.parse(b.fecha || '') || 0) - (Date.parse(a.fecha || '') || 0));
+
+  return {
+    currentCxC,
+    saldoAFavor,
+    limiteCredito,
+    cupoDisponible,
+    totalCreditOrdersOriginal,
+    appliedPaymentsTotal,
+    ajusteSaldoInicial,
+    contributingOrders,
+    coveredOrders,
+    allCreditOrders,
+    accountPayments
+  };
+};
+
+export const buildWhatsAppAccountStatementText = ({
+  client,
+  statement,
+  config = {},
+  includeItems = true,
+  includePayments = false,
+  generatedAt = new Date().toISOString()
+} = {}) => {
+  if (!client || !statement) return '';
+  const bodega = config.nombreBodega || 'FERCO FARMA';
+  const lines = [
+    `*${bodega} · ESTADO DE CUENTA*`,
+    `Corte: ${formatDateTime(generatedAt)}`,
+    `Cliente: ${client.nombre || 'Cliente'}`,
+    `Estado: ${statement.currentCxC > 0 ? 'SALDO PENDIENTE' : 'AL DÍA'}`
+  ];
+
+  if (statement.contributingOrders.length > 0) {
+    lines.push('', `*Entregas pendientes (${statement.contributingOrders.length}):*`);
+    statement.contributingOrders.forEach((entry, idx) => {
+      const { order, creditoOriginal, abonoAplicado, saldoPendienteActual } = entry;
+      lines.push(
+        `${idx + 1}. ${formatDateTime(order.fecha)} · ${order.consecutivo || 'Entrega'} (${order.estado || 'Pendiente'})`
+      );
+      if (includeItems && Array.isArray(order.items) && order.items.length > 0) {
+        order.items.forEach((it) => {
+          const lineTotal = (Number(it.precioUnitario) || 0) * (Number(it.cantidad) || 0);
+          lines.push(`   • ${it.cantidad}x ${it.nombre}: ${formatCOP(lineTotal)}`);
+        });
+      }
+      if (Number(order.domicilioCosto) > 0) {
+        lines.push(`   • Domicilio: ${formatCOP(order.domicilioCosto)}`);
+      }
+      const orderPaid = Math.max(0, Math.round(Number(order.montoPagado) || 0));
+      const detailParts = [`Total: ${formatCOP(order.total)}`];
+      if (orderPaid > 0) detailParts.push(`Pagado: ${formatCOP(orderPaid)}`);
+      if (abonoAplicado > 0) {
+        detailParts.push(`Crédito: ${formatCOP(creditoOriginal)}`);
+        detailParts.push(`Abonado: -${formatCOP(abonoAplicado)}`);
+      }
+      detailParts.push(`*Saldo: ${formatCOP(saldoPendienteActual)}*`);
+      lines.push(`   ${detailParts.join(' | ')}`);
+    });
+  }
+
+  if (statement.ajusteSaldoInicial > 0) {
+    lines.push(
+      '',
+      `• Saldo anterior / ajuste de cartera: ${formatCOP(statement.ajusteSaldoInicial)}`
+    );
+  }
+
+  if (includePayments && statement.accountPayments.length > 0) {
+    lines.push('', '*Últimos abonos / cruces aplicados:*');
+    statement.accountPayments.slice(0, 8).forEach((m) => {
+      const kind = m.tipo === 'CRUCE_PROVEEDOR' ? 'Cruce' : `Abono (${m.medioPago || 'Efectivo'})`;
+      lines.push(`• ${formatDateTime(m.fecha)} · ${kind}: -${formatCOP(m.monto)}`);
+    });
+  }
+
+  lines.push('');
+  lines.push(`*SALDO TOTAL A PAGAR: ${formatCOP(statement.currentCxC)}*`);
+  if (statement.saldoAFavor > 0) {
+    lines.push(`Saldo a favor disponible: ${formatCOP(statement.saldoAFavor)}`);
+  }
+  lines.push('', '¡Gracias por tu confianza!');
+  return lines.join('\n');
+};
+
+
