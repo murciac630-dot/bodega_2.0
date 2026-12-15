@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { addDoc, doc, runTransaction } from 'firebase/firestore';
 import ClientAutocomplete from '../components/ClientAutocomplete';
+import DecimalQtyInput from '../components/DecimalQtyInput';
 import ReceiptModal from '../components/ReceiptModal';
 import MixtoPaymentSelector, {
   EMPTY_MIXTO_SPLIT,
@@ -28,9 +29,12 @@ import {
   compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
+  formatQuantity,
   isActiveDeliveryOrder,
   nextConsecutivo,
   normalizeSearchText,
+  parseQuantityInput,
+  roundQuantity,
   sanitizeLocationUrl
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
@@ -271,7 +275,7 @@ export default function DispatchPOSView({
     const cleanName = manualProdNombre.trim().slice(0, 200);
     const price = Math.round(Number(manualProdPrecio));
     const cost = isAdmin ? Math.round(Number(manualProdCosto) || 0) : 0;
-    const qty = Number(manualProdQty);
+    const qty = parseQuantityInput(manualProdQty);
 
     if (!cleanName) {
       return showToast('Ingresa el nombre del producto manual', 'warning');
@@ -282,8 +286,8 @@ export default function DispatchPOSView({
     if (!Number.isFinite(cost) || cost < 0) {
       return showToast('Ingresa un costo válido (>= 0)', 'warning');
     }
-    if (!Number.isInteger(qty) || qty <= 0) {
-      return showToast('La cantidad debe ser un número entero mayor que cero', 'warning');
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return showToast('La cantidad debe ser un número mayor que cero (acepta decimales)', 'warning');
     }
 
     const manualId = `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -306,23 +310,25 @@ export default function DispatchPOSView({
     if (prod.activo === false) {
       return showToast('Producto archivado: no se puede vender', 'warning');
     }
-    const liveStock = Number(prod.stock) || 0;
+    const liveStock = roundQuantity(prod.stock);
     if (liveStock <= 0) {
       return showToast('Producto sin stock disponible', 'warning');
     }
 
     const existing = cart.find((item) => item.productId === prod.id);
-    if (existing && existing.cantidad + 1 > liveStock) {
-      return showToast(`Stock máximo alcanzado (${liveStock})`, 'warning');
+    if (existing && existing.cantidad >= liveStock - 1e-6) {
+      return showToast(`Stock máximo alcanzado (${formatQuantity(liveStock)})`, 'warning');
     }
 
     setCart((prev) => {
       const current = prev.find((i) => i.productId === prod.id);
       if (current) {
+        const nextQty = Math.min(liveStock, roundQuantity(current.cantidad + 1));
         return prev.map((i) =>
-          i.productId === prod.id ? { ...i, cantidad: i.cantidad + 1 } : i
+          i.productId === prod.id ? { ...i, cantidad: nextQty } : i
         );
       }
+      const initialQty = Math.min(1, liveStock);
       return [
         ...prev,
         {
@@ -330,31 +336,43 @@ export default function DispatchPOSView({
           nombre: prod.nombre,
           precioUnitario: Number(prod.precio) || 0,
           costoUnitario: Number(prod.costo) || 0,
-          cantidad: 1,
+          cantidad: initialQty,
           esManual: false
         }
       ];
     });
   };
 
-  const updateQty = (productId, delta) => {
+  const setItemQty = (productId, rawNextQty) => {
     const currentItem = cart.find((item) => item.productId === productId);
-    if (!currentItem) return;
+    if (!currentItem) return false;
 
-    const nextQty = currentItem.cantidad + delta;
-    if (!currentItem.esManual && delta > 0) {
+    const nextQty = roundQuantity(rawNextQty);
+    if (nextQty <= 0) {
+      setCart((prev) => prev.filter((item) => item.productId !== productId));
+      return true;
+    }
+
+    if (!currentItem.esManual) {
       const liveProduct = productsById.get(productId);
-      const liveStock = Number(liveProduct?.stock) || 0;
-      if (nextQty > liveStock) {
-        return showToast(`Solo hay ${liveStock} disponibles`, 'warning');
+      const liveStock = roundQuantity(liveProduct?.stock);
+      if (nextQty > liveStock + 1e-6) {
+        showToast(`Solo hay ${formatQuantity(liveStock)} disponibles`, 'warning');
+        return false;
       }
     }
 
     setCart((prev) =>
-      prev
-        .map((item) => (item.productId === productId ? { ...item, cantidad: nextQty } : item))
-        .filter((item) => item.cantidad > 0)
+      prev.map((item) => (item.productId === productId ? { ...item, cantidad: nextQty } : item))
     );
+    return true;
+  };
+
+  const updateQty = (productId, delta) => {
+    const currentItem = cart.find((item) => item.productId === productId);
+    if (!currentItem) return;
+    const nextQty = roundQuantity(currentItem.cantidad + delta);
+    setItemQty(productId, nextQty);
   };
 
   const handleConfirmOrder = async () => {
@@ -536,9 +554,10 @@ export default function DispatchPOSView({
           if (current.activo === false) {
             throw new Error(`El producto ${item.nombre} está archivado y no se puede vender`);
           }
-          if (Number(current.stock || 0) < item.cantidad) {
+          const liveStock = roundQuantity(current.stock);
+          if (liveStock + 1e-6 < item.cantidad) {
             throw new Error(
-              `Stock insuficiente para ${item.nombre}. Disponible: ${current.stock || 0}`
+              `Stock insuficiente para ${item.nombre}. Disponible: ${formatQuantity(liveStock)}`
             );
           }
           if (
@@ -645,7 +664,7 @@ export default function DispatchPOSView({
           movimientoId: movRef.id,
           productIds: inventoryItems.map((item) => item.productId),
           stockReductions: Object.fromEntries(
-            inventoryItems.map((item) => [item.productId, item.cantidad])
+            inventoryItems.map((item) => [item.productId, roundQuantity(item.cantidad)])
           ),
           tieneSoportePago: hasBodegaProof,
           soporteCargadoEnBodega: hasBodegaProof,
@@ -673,8 +692,11 @@ export default function DispatchPOSView({
 
         productSnaps.forEach((snap, index) => {
           const { ref, item } = productRefs[index];
+          const nextStock = roundQuantity(
+            Math.max(0, Number(snap.data().stock || 0) - Number(item.cantidad || 0))
+          );
           tx.update(ref, {
-            stock: Number(snap.data().stock || 0) - item.cantidad,
+            stock: nextStock,
             ultimoPedidoId: orderRef.id
           });
         });
@@ -778,7 +800,9 @@ export default function DispatchPOSView({
     }
   };
 
-  const totalUnitsInCart = cart.reduce((sum, item) => sum + item.cantidad, 0);
+  const totalUnitsInCart = roundQuantity(
+    cart.reduce((sum, item) => sum + (Number(item.cantidad) || 0), 0)
+  );
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
@@ -1037,7 +1061,10 @@ export default function DispatchPOSView({
                       )}
                     </p>
                     <p className="text-xs text-slate-400">
-                      {formatCOP(item.precioUnitario)} x {item.cantidad}
+                      {formatCOP(item.precioUnitario)} x {formatQuantity(item.cantidad)} ·{' '}
+                      <span className="text-slate-200 font-semibold">
+                        {formatCOP(Math.round((Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0)))}
+                      </span>
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
@@ -1048,9 +1075,13 @@ export default function DispatchPOSView({
                     >
                       -
                     </button>
-                    <span className="w-6 text-center font-bold text-orange-300">
-                      {item.cantidad}
-                    </span>
+                    <DecimalQtyInput
+                      value={item.cantidad}
+                      ariaLabel={`Cantidad de ${item.nombre}`}
+                      onChange={(nextQty) => setItemQty(item.productId, nextQty)}
+                      onZeroOrEmpty={() => setItemQty(item.productId, 0)}
+                      className="w-14 sm:w-16 px-1.5 py-1 text-center font-bold text-orange-300 bg-[#0f1229] border border-purple-500/30 focus:border-purple-400 focus:outline-none rounded-lg text-xs sm:text-sm"
+                    />
                     <button
                       type="button"
                       onClick={() => updateQty(item.productId, 1)}
@@ -1529,13 +1560,17 @@ export default function DispatchPOSView({
             <div>
               <label className="text-slate-400 font-semibold block mb-1">Cantidad *</label>
               <input
-                type="number"
-                inputMode="numeric"
+                type="text"
+                inputMode="decimal"
                 required
-                min="1"
-                step="1"
                 value={manualProdQty}
-                onChange={(e) => setManualProdQty(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === '' || /^\d*[.,]?\d*$/.test(val)) {
+                    setManualProdQty(val);
+                  }
+                }}
+                placeholder="Ej: 1, 0.5, 2.5"
                 className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
               />
             </div>

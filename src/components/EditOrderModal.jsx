@@ -3,6 +3,7 @@ import { Percent, Plus, Trash2 } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import { Modal } from './ui';
 import ClientAutocomplete from './ClientAutocomplete';
+import DecimalQtyInput from './DecimalQtyInput';
 import MixtoPaymentSelector, {
   EMPTY_MIXTO_SPLIT,
   parseMixtoSplit
@@ -14,9 +15,12 @@ import {
   compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
+  formatQuantity,
   getOrderPaymentBreakdown,
   isActiveDeliveryOrder,
   nextConsecutivo,
+  parseQuantityInput,
+  roundQuantity,
   sanitizeLocationUrl
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
@@ -157,7 +161,10 @@ export default function EditOrderModal({
     const map = new Map();
     for (const item of order?.items || []) {
       if (!isInventoryCartItem(item)) continue;
-      map.set(item.productId, (map.get(item.productId) || 0) + (Number(item.cantidad) || 0));
+      map.set(
+        item.productId,
+        roundQuantity((map.get(item.productId) || 0) + (Number(item.cantidad) || 0))
+      );
     }
     return map;
   }, [order]);
@@ -227,9 +234,9 @@ export default function EditOrderModal({
 
   const getAvailableLimitForProduct = (productId) => {
     const live = productsById.get(productId);
-    const liveStock = Number(live?.stock) || 0;
-    const prevHeld = prevQtyByProductId.get(productId) || 0;
-    return liveStock + prevHeld;
+    const liveStock = roundQuantity(live?.stock);
+    const prevHeld = roundQuantity(prevQtyByProductId.get(productId) || 0);
+    return roundQuantity(liveStock + prevHeld);
   };
 
   const handleAddInventoryProduct = () => {
@@ -239,18 +246,22 @@ export default function EditOrderModal({
       return showToast('Producto no disponible para agregar', 'warning');
     }
     const maxAvail = getAvailableLimitForProduct(prod.id);
+    if (maxAvail <= 0) {
+      return showToast('Producto sin stock disponible', 'warning');
+    }
     const current = cart.find((item) => item.productId === prod.id);
-    const nextQty = (current?.cantidad || 0) + 1;
-    if (nextQty > maxAvail) {
-      return showToast(`Stock insuficiente (máx disponible: ${maxAvail})`, 'warning');
+    if (current && current.cantidad >= maxAvail - 1e-6) {
+      return showToast(`Stock insuficiente (máx disponible: ${formatQuantity(maxAvail)})`, 'warning');
     }
 
     setCart((prev) => {
       if (current) {
+        const nextQty = Math.min(maxAvail, roundQuantity(current.cantidad + 1));
         return prev.map((i) =>
-          i.productId === prod.id ? { ...i, cantidad: i.cantidad + 1 } : i
+          i.productId === prod.id ? { ...i, cantidad: nextQty } : i
         );
       }
+      const initialQty = Math.min(1, maxAvail);
       return [
         ...prev,
         {
@@ -258,7 +269,7 @@ export default function EditOrderModal({
           nombre: prod.nombre,
           precioUnitario: Number(prod.precio) || 0,
           costoUnitario: Number(prod.costo) || 0,
-          cantidad: 1,
+          cantidad: initialQty,
           esManual: false
         }
       ];
@@ -270,7 +281,7 @@ export default function EditOrderModal({
     const cleanName = manualName.trim().slice(0, 200);
     const price = Math.round(Number(manualPrice));
     const cost = isAdmin ? Math.round(Number(manualCost) || 0) : 0;
-    const qty = Number(manualQty);
+    const qty = parseQuantityInput(manualQty);
 
     if (!cleanName) return showToast('Ingresa el nombre del producto manual', 'warning');
     if (!Number.isFinite(price) || price < 0) {
@@ -279,8 +290,8 @@ export default function EditOrderModal({
     if (!Number.isFinite(cost) || cost < 0) {
       return showToast('Ingresa un costo válido (>= 0)', 'warning');
     }
-    if (!Number.isInteger(qty) || qty <= 0) {
-      return showToast('La cantidad debe ser un entero mayor que cero', 'warning');
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return showToast('La cantidad debe ser un número mayor que cero (acepta decimales)', 'warning');
     }
 
     const manualId = `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -302,26 +313,36 @@ export default function EditOrderModal({
     setShowManualForm(false);
   };
 
-  const handleUpdateQty = (productId, delta) => {
+  const handleSetQty = (productId, rawNextQty) => {
     const item = cart.find((i) => i.productId === productId);
-    if (!item) return;
-    const nextQty = item.cantidad + delta;
+    if (!item) return false;
+    const nextQty = roundQuantity(rawNextQty);
     if (nextQty <= 0) {
       if (cart.length <= 1) {
-        return showToast('El despacho debe conservar al menos un producto', 'warning');
+        showToast('El despacho debe conservar al menos un producto', 'warning');
+        return false;
       }
       setCart((prev) => prev.filter((i) => i.productId !== productId));
-      return;
+      return true;
     }
-    if (!item.esManual && delta > 0) {
+    if (!item.esManual) {
       const maxAvail = getAvailableLimitForProduct(productId);
-      if (nextQty > maxAvail) {
-        return showToast(`Solo hay ${maxAvail} unidades disponibles`, 'warning');
+      if (nextQty > maxAvail + 1e-6) {
+        showToast(`Solo hay ${formatQuantity(maxAvail)} unidades disponibles`, 'warning');
+        return false;
       }
     }
     setCart((prev) =>
       prev.map((i) => (i.productId === productId ? { ...i, cantidad: nextQty } : i))
     );
+    return true;
+  };
+
+  const handleUpdateQty = (productId, delta) => {
+    const item = cart.find((i) => i.productId === productId);
+    if (!item) return;
+    const nextQty = roundQuantity(item.cantidad + delta);
+    handleSetQty(productId, nextQty);
   };
 
   const handleSubmit = async (event) => {
@@ -404,7 +425,7 @@ export default function EditOrderModal({
           if (!isInventoryCartItem(item)) continue;
           livePrevQtyMap.set(
             item.productId,
-            (livePrevQtyMap.get(item.productId) || 0) + (Number(item.cantidad) || 0)
+            roundQuantity((livePrevQtyMap.get(item.productId) || 0) + (Number(item.cantidad) || 0))
           );
         }
         const nextQtyMap = new Map();
@@ -412,16 +433,16 @@ export default function EditOrderModal({
           if (!isInventoryCartItem(item)) continue;
           nextQtyMap.set(
             item.productId,
-            (nextQtyMap.get(item.productId) || 0) + (Number(item.cantidad) || 0)
+            roundQuantity((nextQtyMap.get(item.productId) || 0) + (Number(item.cantidad) || 0))
           );
         }
 
         const allProductIds = [...new Set([...livePrevQtyMap.keys(), ...nextQtyMap.keys()])];
         const productSnaps = new Map();
         for (const pid of allProductIds) {
-          const prevQ = livePrevQtyMap.get(pid) || 0;
-          const nextQ = nextQtyMap.get(pid) || 0;
-          if (prevQ !== nextQ) {
+          const prevQ = roundQuantity(livePrevQtyMap.get(pid) || 0);
+          const nextQ = roundQuantity(nextQtyMap.get(pid) || 0);
+          if (Math.abs(prevQ - nextQ) > 1e-6) {
             productSnaps.set(pid, await tx.get(getDocRef('products', pid)));
           }
         }
@@ -462,23 +483,23 @@ export default function EditOrderModal({
             throw new Error(`Un producto del pedido ya no existe en el inventario`);
           }
           const currentProd = snap.data();
-          const prevQ = livePrevQtyMap.get(pid) || 0;
-          const nextQ = nextQtyMap.get(pid) || 0;
-          const delta = nextQ - prevQ;
-          const liveStock = Number(currentProd.stock) || 0;
+          const prevQ = roundQuantity(livePrevQtyMap.get(pid) || 0);
+          const nextQ = roundQuantity(nextQtyMap.get(pid) || 0);
+          const delta = roundQuantity(nextQ - prevQ);
+          const liveStock = roundQuantity(currentProd.stock);
           if (delta > 0) {
             if (currentProd.activo === false) {
               throw new Error(`El producto ${currentProd.nombre} está archivado`);
             }
-            if (liveStock < delta) {
+            if (liveStock + 1e-6 < delta) {
               throw new Error(
-                `Stock insuficiente para ${currentProd.nombre} (disponible: ${liveStock}, faltan: ${delta})`
+                `Stock insuficiente para ${currentProd.nombre} (disponible: ${formatQuantity(liveStock)}, faltan: ${formatQuantity(delta)})`
               );
             }
           }
           stockPatches.push({
             ref: snap.ref,
-            nextStock: liveStock - delta
+            nextStock: roundQuantity(Math.max(0, liveStock - delta))
           });
         }
 
@@ -994,12 +1015,16 @@ export default function EditOrderModal({
                   className="p-2 bg-[#161a38] border border-purple-500/25 rounded-lg text-white"
                 />
                 <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  placeholder="Cant."
+                  type="text"
+                  inputMode="decimal"
+                  placeholder="Cant. (ej: 0.5)"
                   value={manualQty}
-                  onChange={(e) => setManualQty(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === '' || /^\d*[.,]?\d*$/.test(val)) {
+                      setManualQty(val);
+                    }
+                  }}
                   className="p-2 bg-[#161a38] border border-purple-500/25 rounded-lg text-white"
                 />
               </div>
@@ -1075,7 +1100,9 @@ export default function EditOrderModal({
                   <p className="text-[11px] text-slate-400">
                     {formatCOP(item.precioUnitario)} c/u · Subtotal:{' '}
                     <strong className="text-orange-300">
-                      {formatCOP((Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0))}
+                      {formatCOP(
+                        Math.round((Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0))
+                      )}
                     </strong>
                   </p>
                 </div>
@@ -1085,9 +1112,19 @@ export default function EditOrderModal({
                     onClick={() => handleUpdateQty(item.productId, -1)}
                     className="w-7 h-7 rounded-lg bg-[#161a38] border border-purple-500/30 font-bold text-white"
                   >
-                    {item.cantidad === 1 ? <Trash2 className="w-3.5 h-3.5 mx-auto text-rose-300" /> : '-'}
+                    {item.cantidad <= 1 ? (
+                      <Trash2 className="w-3.5 h-3.5 mx-auto text-rose-300" />
+                    ) : (
+                      '-'
+                    )}
                   </button>
-                  <span className="w-6 text-center font-bold text-white">{item.cantidad}</span>
+                  <DecimalQtyInput
+                    value={item.cantidad}
+                    ariaLabel={`Cantidad de ${item.nombre}`}
+                    onChange={(nextQty) => handleSetQty(item.productId, nextQty)}
+                    onZeroOrEmpty={() => handleSetQty(item.productId, 0)}
+                    className="w-14 sm:w-16 px-1.5 py-1 text-center font-bold text-white bg-[#161a38] border border-purple-500/30 focus:border-purple-400 focus:outline-none rounded-lg text-xs"
+                  />
                   <button
                     type="button"
                     onClick={() => handleUpdateQty(item.productId, 1)}

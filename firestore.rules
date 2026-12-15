@@ -155,7 +155,7 @@ service cloud.firestore {
         return beforeOrd.get('estado', '') in ['Pendiente', 'En Ruta']
           && afterOrd.get('estado', '') in ['Pendiente', 'En Ruta']
           && afterOrd.get('ultimoCambioPorId', '') == request.auth.uid
-          && returnedQty <= prevReduced;
+          && returnedQty <= prevReduced + 0.0001;
       }
 
       function dispatcherUpdatesOrderStock(targetProductId) {

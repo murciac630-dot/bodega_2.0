@@ -24,7 +24,9 @@ import {
   formatCOP,
   formatDateTime,
   formatFirestoreError,
-  nextConsecutivo
+  nextConsecutivo,
+  parseQuantityInput,
+  roundQuantity
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 
@@ -223,11 +225,11 @@ export default function CreditsAndCrossingsView({
     if (!isAdmin) {
       return showToast('Solo el administrador puede registrar compras a proveedores', 'warning');
     }
-    const qty = Number(buyQty);
+    const qty = parseQuantityInput(buyQty);
     const sup = suppliers.find((s) => s.id === buySupplierId);
     const prod = products.find((p) => p.id === buyProductId);
-    if (!Number.isInteger(qty) || qty <= 0) {
-      return showToast('La cantidad debe ser un entero mayor que cero', 'warning');
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return showToast('La cantidad debe ser un número mayor que cero (acepta decimales)', 'warning');
     }
     if (!sup || !prod) return showToast('Selecciona proveedor y producto', 'warning');
 
@@ -251,8 +253,10 @@ export default function CreditsAndCrossingsView({
           throw new Error('No se puede ingresar mercancía a un producto archivado. Reactívalo primero.');
         }
 
-        const total = (Number(currentProduct.costo) || 0) * qty;
-        tx.update(productRef, { stock: (Number(currentProduct.stock) || 0) + qty });
+        const total = Math.round((Number(currentProduct.costo) || 0) * qty);
+        tx.update(productRef, {
+          stock: roundQuantity((Number(currentProduct.stock) || 0) + qty)
+        });
         if (buyTipo === 'Crédito') {
           tx.update(supplierRef, { saldoCxP: (Number(currentSupplier.saldoCxP) || 0) + total });
         }
@@ -543,12 +547,16 @@ export default function CreditsAndCrossingsView({
             </select>
             <div className="grid grid-cols-2 gap-3">
               <input
-                type="number"
-                min="1"
-                step="1"
+                type="text"
+                inputMode="decimal"
                 value={buyQty}
-                onChange={(e) => setBuyQty(e.target.value)}
-                placeholder="Cantidad"
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (val === '' || /^\d*[.,]?\d*$/.test(val)) {
+                    setBuyQty(val);
+                  }
+                }}
+                placeholder="Cantidad (ej: 1, 0.5)"
                 className="p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
               />
               <select

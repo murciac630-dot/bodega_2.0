@@ -30,6 +30,7 @@ import {
   formatDateTimeWithSeconds,
   formatDistanceMeters,
   formatFirestoreError,
+  formatQuantity,
   formatScheduleWeekBanner,
   formatScheduleWeekOptionLabel,
   formatShiftDateWithWeekday,
@@ -47,7 +48,9 @@ import {
   normalizeWhatsAppPhone,
   parseExpenseDescription,
   parseMultiWeekScheduleMatrix,
+  parseQuantityInput,
   parseScheduleImportRows,
+  roundQuantity,
   sanitizeLocationUrl,
   validateBulkImportRows
 } from './utils';
@@ -1614,6 +1617,49 @@ describe('compareClientsByNameDesc & filterClientSuggestions', () => {
 
     const byPhone = filterClientSuggestions(sampleClients, '300466');
     expect(byPhone.map((c) => c.nombre)).toEqual(['Jorge Buitrago']);
+  });
+});
+
+describe('cantidades decimales (roundQuantity, parseQuantityInput, formatQuantity, POS y carga masiva)', () => {
+  it('parsea y redondea cantidades decimales con punto o coma sin deriva flotante', () => {
+    expect(parseQuantityInput('0.5')).toBe(0.5);
+    expect(parseQuantityInput('1,25')).toBe(1.25);
+    expect(parseQuantityInput('.75')).toBe(0.75);
+    expect(parseQuantityInput('0')).toBeNaN();
+    expect(parseQuantityInput('0', { allowZero: true })).toBe(0);
+    expect(parseQuantityInput('-1.5')).toBeNaN();
+    expect(parseQuantityInput('abc')).toBeNaN();
+
+    expect(roundQuantity(1.0 - 0.7)).toBe(0.3);
+    expect(roundQuantity(0.1 + 0.2)).toBe(0.3);
+    expect(formatQuantity(10 - 0.3 - 0.2)).toBe('9.5');
+    expect(formatQuantity(2.0)).toBe('2');
+  });
+
+  it('calcula totales de despacho exactos con cantidades decimales', () => {
+    const totals = calculatePosTotals({
+      cart: [
+        { precioUnitario: 10000, costoUnitario: 6000, cantidad: 0.5 },
+        { precioUnitario: 20000, costoUnitario: 12000, cantidad: 1.25 }
+      ],
+      medioPago: 'Efectivo'
+    });
+    expect(totals.subtotal).toBe(30000);
+    expect(totals.costoTotalMercancia).toBe(18000);
+    expect(totals.totalFinal).toBe(30000);
+    expect(Number.isInteger(totals.totalFinal)).toBe(true);
+  });
+
+  it('acepta stock decimal en la importación masiva de productos', () => {
+    const res = validateBulkImportRows(
+      'products',
+      [{ sku: 'DEC-1', nombre: 'A granel', costo: '5000', precio: '10000', stock: '12,5', minStock: '1.5' }],
+      { isAdmin: true }
+    );
+    expect(res.errors).toEqual([]);
+    expect(res.toCreate).toHaveLength(1);
+    expect(res.toCreate[0].stock).toBe(12.5);
+    expect(res.toCreate[0].minStock).toBe(1.5);
   });
 });
 

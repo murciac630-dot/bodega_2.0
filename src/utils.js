@@ -1089,11 +1089,11 @@ const normalizeTextKey = (value) =>
     .replace(/[\u0300-\u036f]/g, '')
     .toLocaleLowerCase('es-CO');
 
-const parseOptionalInt = (raw, fallback = null) => {
+const parseOptionalQuantity = (raw, fallback = null) => {
   if (raw === '' || raw === null || raw === undefined) return fallback;
-  const num = Number(String(raw).replace(/,/g, '.'));
-  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) return NaN;
-  return num;
+  const num = Number(String(raw).trim().replace(/,/g, '.'));
+  if (!Number.isFinite(num) || num < 0) return NaN;
+  return roundQuantity(num);
 };
 
 const parseOptionalMoney = (raw, fallback = null) => {
@@ -1175,8 +1175,11 @@ export const validateBulkImportRows = (
         }
         const costo = parseOptionalMoney(rawCosto, Number(existing.costo) || 0);
         const precio = parseOptionalMoney(rawPrecio, Number(existing.precio) || 0);
-        const stockInput = parseOptionalInt(rawStock, stockMode === 'add' ? 0 : Number(existing.stock) || 0);
-        const minStock = parseOptionalInt(rawMinStock, Number(existing.minStock) || 5);
+        const stockInput = parseOptionalQuantity(
+          rawStock,
+          stockMode === 'add' ? 0 : roundQuantity(existing.stock)
+        );
+        const minStock = parseOptionalQuantity(rawMinStock, roundQuantity(existing.minStock ?? 5));
 
         if ([costo, precio, stockInput, minStock].some(Number.isNaN)) {
           errors.push({
@@ -1186,8 +1189,9 @@ export const validateBulkImportRows = (
           return;
         }
 
-        const currentStock = Number(existing.stock) || 0;
-        const nextStock = stockMode === 'add' ? currentStock + stockInput : stockInput;
+        const currentStock = roundQuantity(existing.stock);
+        const nextStock =
+          stockMode === 'add' ? roundQuantity(currentStock + stockInput) : stockInput;
 
         toUpdate.push({
           id: existing.id,
@@ -1205,8 +1209,8 @@ export const validateBulkImportRows = (
       } else {
         const costo = isAdmin ? parseOptionalMoney(rawCosto, 0) : 0;
         const precio = parseOptionalMoney(rawPrecio, 0);
-        const stock = parseOptionalInt(rawStock, 0);
-        const minStock = parseOptionalInt(rawMinStock, 5);
+        const stock = parseOptionalQuantity(rawStock, 0);
+        const minStock = parseOptionalQuantity(rawMinStock, 5);
 
         if ([costo, precio, stock, minStock].some(Number.isNaN)) {
           errors.push({
@@ -2269,6 +2273,30 @@ export const filterClientSuggestions = (clients = [], query = '', { limit = 10 }
 
   const combined = [...startsWithName, ...startsWithWord, ...containsOther];
   return Number.isFinite(limit) && limit > 0 ? combined.slice(0, limit) : combined;
+};
+
+export const roundQuantity = (value, decimals = 3) => {
+  const num = Number(value);
+  if (!Number.isFinite(num)) return 0;
+  const factor = 10 ** decimals;
+  const rounded = Math.round((num + Number.EPSILON) * factor) / factor;
+  return Object.is(rounded, -0) ? 0 : rounded;
+};
+
+export const parseQuantityInput = (raw, { allowZero = false, decimals = 3 } = {}) => {
+  if (raw === '' || raw === null || raw === undefined) return NaN;
+  const normalized = String(raw).trim().replace(/,/g, '.');
+  if (!normalized || !/^\d*\.?\d+$/.test(normalized)) return NaN;
+  const num = Number(normalized);
+  if (!Number.isFinite(num)) return NaN;
+  const rounded = roundQuantity(num, decimals);
+  if (allowZero ? rounded < 0 : rounded <= 0) return NaN;
+  return rounded;
+};
+
+export const formatQuantity = (value, decimals = 3) => {
+  const rounded = roundQuantity(value, decimals);
+  return String(rounded);
 };
 
 

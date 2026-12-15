@@ -58,6 +58,7 @@ import {
   isActiveDeliveryOrder,
   isWithinPeriod,
   nextConsecutivo,
+  roundQuantity,
   sanitizeLocationUrl
 } from '../utils';
 import { captureCurrentPosition, logSystemActivity } from '../utils/activityLog';
@@ -1976,7 +1977,7 @@ export default function DeliveriesView({
           };
           productQtyMap.set(item.productId, {
             nombre: item.nombre || prev.nombre,
-            cantidad: prev.cantidad + (Number(item.cantidad) || 0)
+            cantidad: roundQuantity(prev.cantidad + (Number(item.cantidad) || 0))
           });
         }
 
@@ -2056,7 +2057,7 @@ export default function DeliveriesView({
 
         productSnaps.forEach(({ ref, entry, snap }) => {
           tx.update(ref, {
-            stock: (Number(snap.data().stock) || 0) + entry.cantidad
+            stock: roundQuantity((Number(snap.data().stock) || 0) + entry.cantidad)
           });
         });
 

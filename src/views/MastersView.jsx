@@ -19,6 +19,7 @@ import {
   formatCOP,
   formatFirestoreError,
   nextConsecutivo,
+  parseQuantityInput,
   sanitizeLocationUrl
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
@@ -282,8 +283,8 @@ export default function MastersView({
       payload.sku = (payload.sku || '').trim();
       payload.costo = isAdmin ? Math.round(Number(payload.costo)) : 0;
       payload.precio = Math.round(Number(payload.precio));
-      payload.stock = Number(payload.stock);
-      payload.minStock = Number(payload.minStock);
+      payload.stock = parseQuantityInput(payload.stock, { allowZero: true });
+      payload.minStock = parseQuantityInput(payload.minStock, { allowZero: true });
       payload.activo = isAdmin ? payload.activo !== false : true;
       if (
         ![payload.costo, payload.precio, payload.stock, payload.minStock].every(Number.isFinite) ||
@@ -293,9 +294,6 @@ export default function MastersView({
         payload.minStock < 0
       ) {
         return showToast('Costo, precio y existencias deben ser valores válidos no negativos', 'warning');
-      }
-      if (!Number.isInteger(payload.stock) || !Number.isInteger(payload.minStock)) {
-        return showToast('Las existencias deben ser números enteros', 'warning');
       }
     }
 
@@ -789,9 +787,9 @@ export default function MastersView({
                   <label className="text-[11px] text-slate-400 block mb-1">Stock inicial</label>
                   <input
                     type="number"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     min="0"
-                    step="1"
+                    step="any"
                     placeholder="Stock"
                     value={form.stock ?? ''}
                     onChange={(e) => setForm({ ...form, stock: e.target.value })}
@@ -802,9 +800,9 @@ export default function MastersView({
                   <label className="text-[11px] text-slate-400 block mb-1">Stock mínimo</label>
                   <input
                     type="number"
-                    inputMode="numeric"
+                    inputMode="decimal"
                     min="0"
-                    step="1"
+                    step="any"
                     placeholder="Mínimo"
                     value={form.minStock ?? ''}
                     onChange={(e) => setForm({ ...form, minStock: e.target.value })}
