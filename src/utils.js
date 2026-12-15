@@ -2085,4 +2085,191 @@ export const buildWhatsAppAccountStatementText = ({
   return lines.join('\n');
 };
 
+export const EXPENSE_CATEGORIES = [
+  'Nómina / Domiciliarios',
+  'Arriendo Bodega',
+  'Servicios Públicos',
+  'Transporte / Combustible',
+  'Caja Menor / Insumos',
+  'Delivery App',
+  'Otros Gastos'
+];
+
+export const parseExpenseDescription = (descripcion = '') => {
+  const raw = String(descripcion || '').trim();
+  const match = raw.match(/^\[([^\]]+)\]\s*(.*)$/);
+  if (match) {
+    return {
+      categoria: match[1].trim(),
+      concepto: match[2].trim()
+    };
+  }
+  return {
+    categoria: 'Caja Menor / Insumos',
+    concepto: raw
+  };
+};
+
+export const buildEditedMovementPayload = ({
+  movement,
+  descripcion,
+  categoria,
+  monto,
+  medioPago,
+  fecha,
+  observaciones,
+  costoReposicion,
+  montoOperativo,
+  montoUtilidad,
+  deltaEfectivo,
+  deltaTransferencia,
+  deltaDatafono,
+  operator,
+  nowIso = new Date().toISOString()
+}) => {
+  if (!movement) throw new Error('Movimiento inválido');
+  const tipo = movement.tipo || '';
+  const allowNegativeMonto = tipo === 'AJUSTE_PEDIDO';
+  const rawMonto = Math.round(Number(monto) || 0);
+  if (!allowNegativeMonto && rawMonto < 0) {
+    throw new Error('El monto no puede ser negativo para este tipo de movimiento');
+  }
+  if (tipo === 'GASTO_OPERATIVO' && rawMonto <= 0) {
+    throw new Error('El monto del gasto debe ser mayor a cero');
+  }
+
+  let cleanDesc = String(descripcion ?? '').trim();
+  if (tipo === 'GASTO_OPERATIVO' && categoria) {
+    const cleanCat = String(categoria).trim();
+    if (cleanCat) {
+      cleanDesc = `[${cleanCat}] ${cleanDesc}`.trim();
+    }
+  }
+  cleanDesc = cleanDesc.slice(0, 1000);
+  if (!cleanDesc) {
+    throw new Error('La descripción no puede estar vacía');
+  }
+
+  const parsedDateMs = fecha ? Date.parse(fecha) : NaN;
+  const finalFecha = Number.isFinite(parsedDateMs)
+    ? new Date(parsedDateMs).toISOString()
+    : movement.fecha || nowIso;
+
+  const finalMedioPago = String(medioPago || movement.medioPago || 'Efectivo').trim();
+  const cleanObs =
+    observaciones !== undefined ? String(observaciones || '').trim().slice(0, 500) : undefined;
+
+  const patch = {
+    descripcion: cleanDesc,
+    monto: rawMonto,
+    medioPago: finalMedioPago,
+    fecha: finalFecha,
+    ultimaEdicionAt: nowIso,
+    ultimaEdicionPor: operator?.nombre || 'Administrador'
+  };
+
+  if (cleanObs !== undefined) {
+    patch.observaciones = cleanObs;
+  }
+
+  if (tipo === 'GASTO_OPERATIVO') {
+    patch.costoReposicion = 0;
+    patch.montoOperativo = -rawMonto;
+    patch.montoUtilidad = 0;
+  } else if (tipo === 'COMPRA_PROVEEDOR' || tipo === 'ABONO_PROVEEDOR') {
+    patch.costoReposicion = -rawMonto;
+    patch.montoOperativo = 0;
+    patch.montoUtilidad = 0;
+  } else {
+    if (costoReposicion !== undefined && costoReposicion !== '') {
+      patch.costoReposicion = Math.round(Number(costoReposicion) || 0);
+    }
+    if (montoOperativo !== undefined && montoOperativo !== '') {
+      patch.montoOperativo = Math.round(Number(montoOperativo) || 0);
+    }
+    if (montoUtilidad !== undefined && montoUtilidad !== '') {
+      patch.montoUtilidad = Math.round(Number(montoUtilidad) || 0);
+    }
+
+    const usesPaymentDeltas = [
+      'VENTA',
+      'ABONO_CLIENTE',
+      'SALDO_A_FAVOR',
+      'AJUSTE_PEDIDO',
+      'ANULACION'
+    ].includes(tipo);
+
+    if (usesPaymentDeltas) {
+      const hasExistingDeltas =
+        movement.deltaEfectivo !== undefined ||
+        movement.deltaTransferencia !== undefined ||
+        movement.deltaDatafono !== undefined;
+
+      if (finalMedioPago === 'Mixto' || tipo === 'AJUSTE_PEDIDO') {
+        patch.deltaEfectivo = Math.round(Number(deltaEfectivo) || 0);
+        patch.deltaTransferencia = Math.round(Number(deltaTransferencia) || 0);
+        patch.deltaDatafono = Math.round(Number(deltaDatafono) || 0);
+      } else if (hasExistingDeltas || deltaEfectivo !== undefined) {
+        patch.deltaEfectivo = finalMedioPago === 'Efectivo' ? rawMonto : 0;
+        patch.deltaTransferencia = finalMedioPago === 'Transferencia' ? rawMonto : 0;
+        patch.deltaDatafono = finalMedioPago === 'Datáfono' ? rawMonto : 0;
+      }
+    }
+  }
+
+  return patch;
+};
+
+export const normalizeSearchText = (value) =>
+  String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+
+export const compareClientsByNameDesc = (a, b) => {
+  const nameA = String(a?.nombre || '').trim();
+  const nameB = String(b?.nombre || '').trim();
+  const cmp = nameB.localeCompare(nameA, 'es', { sensitivity: 'base', numeric: true });
+  if (cmp !== 0) return cmp;
+  return String(b?.id || '').localeCompare(String(a?.id || ''));
+};
+
+export const filterClientSuggestions = (clients = [], query = '', { limit = 10 } = {}) => {
+  const normQuery = normalizeSearchText(query);
+  if (!normQuery) return [];
+  const digitsQuery = normQuery.replace(/\D/g, '');
+
+  const startsWithName = [];
+  const startsWithWord = [];
+  const containsOther = [];
+
+  for (const client of clients) {
+    if (!client) continue;
+    const normName = normalizeSearchText(client.nombre);
+    const normPhone = normalizeSearchText(client.telefono);
+    const phoneDigits = String(client.telefono || '').replace(/\D/g, '');
+
+    if (normName.startsWith(normQuery)) {
+      startsWithName.push(client);
+    } else if (normName.split(/\s+/).some((word) => word.startsWith(normQuery))) {
+      startsWithWord.push(client);
+    } else if (
+      normName.includes(normQuery) ||
+      normPhone.includes(normQuery) ||
+      (digitsQuery.length >= 2 && phoneDigits.includes(digitsQuery))
+    ) {
+      containsOther.push(client);
+    }
+  }
+
+  startsWithName.sort(compareClientsByNameDesc);
+  startsWithWord.sort(compareClientsByNameDesc);
+  containsOther.sort(compareClientsByNameDesc);
+
+  const combined = [...startsWithName, ...startsWithWord, ...containsOther];
+  return Number.isFinite(limit) && limit > 0 ? combined.slice(0, limit) : combined;
+};
+
+
 

@@ -14,6 +14,7 @@ import BulkImportModal from '../components/BulkImportModal';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
+  compareClientsByNameDesc,
   compareProductsBySkuAsc,
   formatCOP,
   formatFirestoreError,
@@ -59,13 +60,15 @@ export default function MastersView({
 
   const filteredClients = useMemo(
     () =>
-      clients.filter(
-        (c) =>
-          !queryText ||
-          (c.nombre || '').toLowerCase().includes(queryText) ||
-          (c.telefono || '').toLowerCase().includes(queryText) ||
-          (c.direccion || '').toLowerCase().includes(queryText)
-      ),
+      clients
+        .filter(
+          (c) =>
+            !queryText ||
+            (c.nombre || '').toLowerCase().includes(queryText) ||
+            (c.telefono || '').toLowerCase().includes(queryText) ||
+            (c.direccion || '').toLowerCase().includes(queryText)
+        )
+        .sort(compareClientsByNameDesc),
     [clients, queryText]
   );
 

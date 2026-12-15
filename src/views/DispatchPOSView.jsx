@@ -1,6 +1,19 @@
 import React, { useMemo, useState } from 'react';
-import { ArrowUpDown, Camera, FileText, MapPin, Percent, Plus, Search, Trash2, Wallet, X } from 'lucide-react';
-import { doc, runTransaction } from 'firebase/firestore';
+import {
+  ArrowUpDown,
+  Camera,
+  FileText,
+  MapPin,
+  Percent,
+  Plus,
+  Search,
+  Trash2,
+  UserPlus,
+  Wallet,
+  X
+} from 'lucide-react';
+import { addDoc, doc, runTransaction } from 'firebase/firestore';
+import ClientAutocomplete from '../components/ClientAutocomplete';
 import ReceiptModal from '../components/ReceiptModal';
 import MixtoPaymentSelector, {
   EMPTY_MIXTO_SPLIT,
@@ -17,6 +30,7 @@ import {
   formatFirestoreError,
   isActiveDeliveryOrder,
   nextConsecutivo,
+  normalizeSearchText,
   sanitizeLocationUrl
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
@@ -61,6 +75,7 @@ export default function DispatchPOSView({
   const [observaciones, setObservaciones] = useState('');
   const [searchProd, setSearchProd] = useState('');
   const [saving, setSaving] = useState(false);
+  const [savingManualClient, setSavingManualClient] = useState(false);
   const [lastCreatedOrder, setLastCreatedOrder] = useState(null);
   const [receiptOrder, setReceiptOrder] = useState(null);
 
@@ -153,6 +168,64 @@ export default function DispatchPOSView({
       setManualClientNombre('');
       setManualClientTelefono('');
       setManualClientDireccion('');
+    }
+  };
+
+  const handleSaveManualClient = async () => {
+    const cleanName = manualClientNombre.trim().slice(0, 200);
+    if (!cleanName) {
+      return showToast('Ingresa al menos el nombre del cliente para guardarlo', 'warning');
+    }
+
+    const normName = normalizeSearchText(cleanName);
+    const duplicate = clients.find((c) => normalizeSearchText(c.nombre) === normName);
+    if (duplicate) {
+      return showToast(
+        `Ya existe el cliente "${duplicate.nombre}". Búscalo arriba para seleccionarlo.`,
+        'warning'
+      );
+    }
+
+    const rawLoc = ubicacionUrl.trim();
+    const cleanLocationUrl = sanitizeLocationUrl(rawLoc);
+    if (rawLoc && !cleanLocationUrl) {
+      return showToast('El link de ubicación no es válido (usa una URL https:// válida)', 'warning');
+    }
+
+    const payload = {
+      nombre: cleanName,
+      telefono: manualClientTelefono.trim().slice(0, 40),
+      direccion: manualClientDireccion.trim().slice(0, 250),
+      ubicacionUrl: cleanLocationUrl,
+      tarifaTipo: 'Estándar',
+      descuentoFijo: 0,
+      limiteCredito: 0,
+      saldoCxC: 0,
+      saldoAFavor: 0
+    };
+
+    setSavingManualClient(true);
+    try {
+      const createdRef = await addDoc(getColRef('clients'), payload);
+      logSystemActivity({
+        modulo: 'DESPACHOS',
+        accion: 'CLIENTE_CREADO',
+        descripcion: `Cliente "${cleanName}" registrado desde Despachos`,
+        operador: activeOperator,
+        entidadId: createdRef.id,
+        entidadNombre: cleanName
+      });
+      setSelectedClientId(createdRef.id);
+      setManualClientNombre('');
+      setManualClientTelefono('');
+      setManualClientDireccion('');
+      setUbicacionUrl(cleanLocationUrl);
+      setUsarSaldoAFavor(true);
+      showToast(`Cliente "${cleanName}" guardado y seleccionado`);
+    } catch (err) {
+      showToast(formatFirestoreError(err), 'error');
+    } finally {
+      setSavingManualClient(false);
     }
   };
 
@@ -865,46 +938,55 @@ export default function DispatchPOSView({
 
           <div>
             <label className="text-xs font-semibold text-slate-400 block mb-1">Cliente</label>
-            <select
-              value={selectedClientId}
-              onChange={(e) => handleClientChange(e.target.value)}
-              className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-            >
-              <option value="">Cliente Mostrador / Datos Manuales</option>
-              {clients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.nombre}
-                  {c.tarifaTipo === 'Especial' ? ` ★ (-${c.descuentoFijo}%)` : ''}
-                  {Number(c.saldoAFavor) > 0 ? ` · Saldo a favor: ${formatCOP(c.saldoAFavor)}` : ''}
-                </option>
-              ))}
-            </select>
+            <ClientAutocomplete
+              clients={clients}
+              selectedClientId={selectedClientId}
+              onSelect={handleClientChange}
+              emptyLabel="Cliente Mostrador / Datos Manuales"
+              placeholder="Escribe letras del nombre o teléfono..."
+            />
             {!selectedClient && (
-              <div className="mt-2 grid grid-cols-1 sm:grid-cols-2 gap-2 bg-[#161a38]/60 border border-purple-500/20 rounded-xl p-2.5">
-                <input
-                  type="text"
-                  maxLength={200}
-                  value={manualClientNombre}
-                  onChange={(e) => setManualClientNombre(e.target.value)}
-                  placeholder="Nombre cliente (opcional)"
-                  className="p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
-                />
-                <input
-                  type="text"
-                  maxLength={40}
-                  value={manualClientTelefono}
-                  onChange={(e) => setManualClientTelefono(e.target.value)}
-                  placeholder="WhatsApp / Teléfono"
-                  className="p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
-                />
-                <input
-                  type="text"
-                  maxLength={250}
-                  value={manualClientDireccion}
-                  onChange={(e) => setManualClientDireccion(e.target.value)}
-                  placeholder="Dirección entrega (opcional)"
-                  className="sm:col-span-2 p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
-                />
+              <div className="mt-2 space-y-2 bg-[#161a38]/60 border border-purple-500/20 rounded-xl p-2.5">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    maxLength={200}
+                    value={manualClientNombre}
+                    onChange={(e) => setManualClientNombre(e.target.value)}
+                    placeholder="Nombre cliente (opcional)"
+                    className="p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
+                  />
+                  <input
+                    type="text"
+                    maxLength={40}
+                    value={manualClientTelefono}
+                    onChange={(e) => setManualClientTelefono(e.target.value)}
+                    placeholder="WhatsApp / Teléfono"
+                    className="p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
+                  />
+                  <input
+                    type="text"
+                    maxLength={250}
+                    value={manualClientDireccion}
+                    onChange={(e) => setManualClientDireccion(e.target.value)}
+                    placeholder="Dirección entrega (opcional)"
+                    className="sm:col-span-2 p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2 pt-1 border-t border-purple-500/15">
+                  <span className="text-[11px] text-slate-400">
+                    ¿Cliente nuevo? Guárdalo en el directorio sin salir.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={savingManualClient || !manualClientNombre.trim()}
+                    onClick={handleSaveManualClient}
+                    className="shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-400 text-white text-xs font-bold transition"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    {savingManualClient ? 'Guardando...' : 'Guardar cliente'}
+                  </button>
+                </div>
               </div>
             )}
             {selectedClient?.tarifaTipo === 'Especial' && (

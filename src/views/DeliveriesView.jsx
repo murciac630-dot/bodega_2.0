@@ -28,6 +28,7 @@ import {
   X
 } from 'lucide-react';
 import { doc, increment, runTransaction, writeBatch } from 'firebase/firestore';
+import ClientAutocomplete from '../components/ClientAutocomplete';
 import EditOrderModal from '../components/EditOrderModal';
 import MixtoPaymentSelector, {
   EMPTY_MIXTO_SPLIT,
@@ -3605,18 +3606,16 @@ export default function DeliveriesView({
               <label className="text-xs font-semibold text-slate-400 block mb-1">
                 Cliente vinculado al pedido
               </label>
-              <select
-                value={adjustClientId}
-                onChange={(e) => setAdjustClientId(e.target.value)}
-                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
-              >
-                <option value="">Cliente Mostrador (sin cuenta CxC / Saldo a favor)</option>
-                {clients.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.nombre} (CxC: {formatCOP(c.saldoCxC)} · Favor: {formatCOP(c.saldoAFavor || 0)})
-                  </option>
-                ))}
-              </select>
+              <ClientAutocomplete
+                clients={clients}
+                selectedClientId={adjustClientId}
+                onSelect={setAdjustClientId}
+                emptyLabel="Cliente Mostrador (sin cuenta CxC / Saldo a favor)"
+                placeholder="Escribe letras del nombre o teléfono..."
+                showBalances
+                showSpecialBadge={false}
+                compact
+              />
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -3891,10 +3890,10 @@ export default function DeliveriesView({
                 <label className="text-xs font-semibold text-slate-400 block mb-1">
                   Vincular cliente del catálogo
                 </label>
-                <select
-                  value={annulledForm.clienteId}
-                  onChange={(e) => {
-                    const nextId = e.target.value;
+                <ClientAutocomplete
+                  clients={clients}
+                  selectedClientId={annulledForm.clienteId}
+                  onSelect={(nextId) => {
                     const chosen = nextId ? clients.find((c) => c.id === nextId) : null;
                     setAnnulledForm((prev) => ({
                       ...prev,
@@ -3905,15 +3904,10 @@ export default function DeliveriesView({
                       ubicacionUrl: chosen?.ubicacionUrl || prev.ubicacionUrl
                     }));
                   }}
-                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
-                >
-                  <option value="">Cliente Mostrador / Manual</option>
-                  {clients.map((c) => (
-                    <option key={c.id} value={c.id}>
-                      {c.nombre}
-                    </option>
-                  ))}
-                </select>
+                  emptyLabel="Cliente Mostrador / Manual"
+                  placeholder="Escribe letras del nombre o teléfono..."
+                  compact
+                />
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">

@@ -603,8 +603,11 @@ service cloud.firestore {
 
       allow read: if callerRole() == 'Administrador';
       allow create: if canCreateMovement();
-      // Financial and inventory audit ledger is append-only (immutable).
-      allow update, delete: if false;
+      // Only Administrador can edit or delete cash movements; consecutivo and tipo remain immutable.
+      allow update: if callerRole() == 'Administrador'
+        && isValidMovementPayload(request.resource.data)
+        && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['consecutivo', 'tipo']);
+      allow delete: if callerRole() == 'Administrador';
     }
 
     // =========================================================================

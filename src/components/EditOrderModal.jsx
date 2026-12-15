@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { Percent, Plus, Trash2 } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import { Modal } from './ui';
+import ClientAutocomplete from './ClientAutocomplete';
 import MixtoPaymentSelector, {
   EMPTY_MIXTO_SPLIT,
   parseMixtoSplit
@@ -897,10 +898,10 @@ export default function EditOrderModal({
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             <label className="text-slate-400 font-semibold block mb-1">Cliente del catálogo</label>
-            <select
-              value={selectedClientId}
-              onChange={(e) => {
-                const nextId = e.target.value;
+            <ClientAutocomplete
+              clients={clients}
+              selectedClientId={selectedClientId}
+              onSelect={(nextId) => {
                 setSelectedClientId(nextId);
                 const c = clients.find((item) => item.id === nextId);
                 if (c) {
@@ -910,16 +911,9 @@ export default function EditOrderModal({
                   setUbicacionUrl(c.ubicacionUrl || '');
                 }
               }}
-              className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-white"
-            >
-              <option value="">Cliente Mostrador / Manual</option>
-              {clients.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.nombre}
-                  {c.tarifaTipo === 'Especial' ? ` ★ (-${c.descuentoFijo}%)` : ''}
-                </option>
-              ))}
-            </select>
+              emptyLabel="Cliente Mostrador / Manual"
+              placeholder="Escribe letras del nombre o teléfono..."
+            />
           </div>
           <div>
             <label className="text-slate-400 font-semibold block mb-1">Nombre en pedido *</label>

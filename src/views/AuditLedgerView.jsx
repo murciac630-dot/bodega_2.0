@@ -1,6 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download, ShieldCheck } from 'lucide-react';
-import { formatCOP, formatDateTime } from '../utils';
+import { Download, Edit3, ShieldCheck, Trash2 } from 'lucide-react';
+import { deleteDoc } from 'firebase/firestore';
+import EditMovementModal from '../components/EditMovementModal';
+import { ConfirmModal } from '../components/ui';
+import { getDocRef } from '../firebase';
+import { formatCOP, formatDateTime, formatFirestoreError } from '../utils';
+import { logSystemActivity } from '../utils/activityLog';
 
 const PAGE_SIZE = 50;
 
@@ -28,10 +33,22 @@ const EVENT_TYPE_OPTIONS = [
   { value: 'ELIMINACION_MAESTRO', label: 'Eliminaciones de Maestros' }
 ];
 
-export default function AuditLedgerView({ movements, onExportCSV }) {
+export default function AuditLedgerView({
+  movements,
+  onExportCSV,
+  config,
+  activeOperator,
+  isAdmin = false,
+  showToast
+}) {
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState('ALL');
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
+  const [editTarget, setEditTarget] = useState(null);
+  const [deleteTarget, setDeleteTarget] = useState(null);
+  const [deleting, setDeleting] = useState(false);
+
+  const canModify = isAdmin || activeOperator?.rol === 'Administrador';
 
   useEffect(() => {
     setVisibleLimit(PAGE_SIZE);
@@ -53,12 +70,43 @@ export default function AuditLedgerView({ movements, onExportCSV }) {
   const visibleRows = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
   const hasMore = filtered.length > visibleLimit;
 
+  const handleConfirmDelete = async () => {
+    if (!deleteTarget || !canModify) return;
+    setDeleting(true);
+    try {
+      const nowIso = new Date().toISOString();
+      await deleteDoc(getDocRef('movements', deleteTarget.id));
+      if (activeOperator) {
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'MOVIMIENTO_ELIMINADO',
+          categoria: 'FINANZAS',
+          descripcion: `Movimiento ${deleteTarget.consecutivo || deleteTarget.id} (${deleteTarget.tipo}) eliminado desde Auditoría por ${activeOperator.nombre}: ${formatCOP(deleteTarget.monto)} · ${deleteTarget.descripcion}`,
+          referenciaId: deleteTarget.id,
+          referenciaCodigo: deleteTarget.consecutivo || deleteTarget.id,
+          config,
+          fecha: nowIso
+        });
+      }
+      setDeleteTarget(null);
+      showToast?.('Movimiento eliminado correctamente');
+    } catch (err) {
+      console.error(err);
+      showToast?.(
+        formatFirestoreError(err, 'No fue posible eliminar el movimiento', 'Eliminar movimiento'),
+        'error'
+      );
+    } finally {
+      setDeleting(false);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
           <h2 className="text-2xl font-extrabold text-white flex items-center gap-2">
-            <ShieldCheck className="w-6 h-6 text-orange-400" /> Libro Inmutable de Auditoría
+            <ShieldCheck className="w-6 h-6 text-orange-400" /> Libro de Auditoría y Caja
           </h2>
           <p className="text-sm text-slate-400">
             Registro cronológico de operaciones y repartos ({filtered.length} registros)
@@ -103,12 +151,13 @@ export default function AuditLedgerView({ movements, onExportCSV }) {
               <th className="p-3">Monto</th>
               <th className="p-3">Reparto (Rep / Op / Util)</th>
               <th className="p-3">Usuario</th>
+              {canModify && <th className="p-3 text-right">Acciones</th>}
             </tr>
           </thead>
           <tbody className="divide-y divide-purple-500/10">
             {visibleRows.length === 0 ? (
               <tr>
-                <td colSpan={6} className="p-8 text-center text-slate-500 text-sm">
+                <td colSpan={canModify ? 7 : 6} className="p-8 text-center text-slate-500 text-sm">
                   No hay movimientos que coincidan con el filtro.
                 </td>
               </tr>
@@ -119,7 +168,12 @@ export default function AuditLedgerView({ movements, onExportCSV }) {
                     <span className="font-mono font-bold text-purple-300 block">
                       {m.consecutivo || m.id}
                     </span>
-                    <span className="text-[11px] text-slate-500">{formatDateTime(m.fecha)}</span>
+                    <span className="text-[11px] text-slate-500">
+                      {formatDateTime(m.fecha)}
+                      {m.ultimaEdicionAt && (
+                        <span className="text-amber-300/90"> · Editado</span>
+                      )}
+                    </span>
                   </td>
                   <td className="p-3">
                     <span className="px-2 py-0.5 rounded-md bg-purple-500/20 text-purple-200 font-bold text-[11px]">
@@ -127,10 +181,10 @@ export default function AuditLedgerView({ movements, onExportCSV }) {
                     </span>
                   </td>
                   <td className="p-3 max-w-xs text-slate-200">{m.descripcion}</td>
-                  <td className="p-3 font-bold text-white whitespace-nowrap">
+                  <td className="p-3 font-bold text-white whitespace-nowrap tabular-nums">
                     {m.monto ? formatCOP(m.monto) : '-'}
                   </td>
-                  <td className="p-3 text-xs whitespace-nowrap text-slate-400">
+                  <td className="p-3 text-xs whitespace-nowrap text-slate-400 tabular-nums">
                     {m.monto
                       ? `${formatCOP(m.costoReposicion)} / ${formatCOP(m.montoOperativo)} / `
                       : '-'}
@@ -139,6 +193,30 @@ export default function AuditLedgerView({ movements, onExportCSV }) {
                     ) : null}
                   </td>
                   <td className="p-3 text-xs text-slate-300">{m.usuario}</td>
+                  {canModify && (
+                    <td className="p-3 text-right whitespace-nowrap">
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setEditTarget(m)}
+                          title="Editar movimiento"
+                          aria-label={`Editar movimiento ${m.consecutivo || m.id}`}
+                          className="p-1.5 rounded-lg bg-[#161a38] hover:bg-purple-600/30 border border-purple-500/30 text-purple-200 hover:text-white transition"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeleteTarget(m)}
+                          title="Eliminar movimiento"
+                          aria-label={`Eliminar movimiento ${m.consecutivo || m.id}`}
+                          className="p-1.5 rounded-lg bg-[#161a38] hover:bg-rose-600/30 border border-rose-500/30 text-rose-300 hover:text-white transition"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </td>
+                  )}
                 </tr>
               ))
             )}
@@ -157,6 +235,29 @@ export default function AuditLedgerView({ movements, onExportCSV }) {
           </button>
         </div>
       )}
+
+      <EditMovementModal
+        movement={editTarget}
+        isOpen={!!editTarget}
+        onClose={() => setEditTarget(null)}
+        config={config}
+        activeOperator={activeOperator}
+        showToast={showToast}
+      />
+
+      <ConfirmModal
+        isOpen={!!deleteTarget}
+        onClose={() => !deleting && setDeleteTarget(null)}
+        onConfirm={handleConfirmDelete}
+        title="Eliminar movimiento"
+        message={
+          deleteTarget
+            ? `¿Eliminar permanentemente el movimiento ${deleteTarget.consecutivo || ''} ("${deleteTarget.descripcion}", ${formatCOP(deleteTarget.monto)})? Los totales financieros se recalcularán automáticamente.`
+            : ''
+        }
+        confirmLabel="Sí, eliminar"
+        busy={deleting}
+      />
     </div>
   );
 }

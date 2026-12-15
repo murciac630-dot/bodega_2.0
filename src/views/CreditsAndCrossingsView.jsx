@@ -12,12 +12,14 @@ import {
 } from 'lucide-react';
 import { doc, runTransaction } from 'firebase/firestore';
 import AccountStatementModal from '../components/AccountStatementModal';
+import ClientAutocomplete from '../components/ClientAutocomplete';
 import ReceiptModal from '../components/ReceiptModal';
 import { Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   buildClientCreditStatement,
   calcularRepartoFinanciero,
+  compareClientsByNameDesc,
   compareProductsBySkuAsc,
   formatCOP,
   formatDateTime,
@@ -72,7 +74,11 @@ export default function CreditsAndCrossingsView({
           (c.telefono || '').toLowerCase().includes(term)
         );
       })
-      .sort((a, b) => (Number(b.saldoCxC) || 0) - (Number(a.saldoCxC) || 0));
+      .sort((a, b) => {
+        const diff = (Number(b.saldoCxC) || 0) - (Number(a.saldoCxC) || 0);
+        if (diff !== 0) return diff;
+        return compareClientsByNameDesc(a, b);
+      });
   }, [clients, cxcSearch, onlyDebtors]);
 
   const statementsByClientId = useMemo(() => {
@@ -633,18 +639,15 @@ export default function CreditsAndCrossingsView({
               <label className="text-xs font-semibold text-slate-400 block mb-1">
                 Cliente / Cuenta (Descuenta CxC)
               </label>
-              <select
-                value={crossClientId}
-                onChange={(e) => setCrossClientId(e.target.value)}
-                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-              >
-                <option value="">Seleccionar...</option>
-                {clients.map((c) => (
-                  <option key={c.id} value={c.id}>
-                    {c.nombre} (CxC: {formatCOP(c.saldoCxC)})
-                  </option>
-                ))}
-              </select>
+              <ClientAutocomplete
+                clients={clients}
+                selectedClientId={crossClientId}
+                onSelect={setCrossClientId}
+                emptyLabel="Sin cliente seleccionado"
+                placeholder="Buscar cliente por nombre o teléfono..."
+                showBalances
+                showSpecialBadge={false}
+              />
             </div>
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

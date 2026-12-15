@@ -7,6 +7,7 @@ import {
   buildClientCreditStatement,
   buildClientWhatsAppChatUrl,
   buildCsvContent,
+  buildEditedMovementPayload,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
   buildWhatsAppAccountStatementText,
@@ -17,11 +18,13 @@ import {
   calculateDistanceMeters,
   calculatePosTotals,
   compareByDateDesc,
+  compareClientsByNameDesc,
   compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
   computeCourierRouteMap,
   computeFinancialKpis,
   escapeHtml,
+  filterClientSuggestions,
   formatCOP,
   formatDateTime,
   formatDateTimeWithSeconds,
@@ -42,6 +45,7 @@ import {
   isWithinPeriod,
   nextConsecutivo,
   normalizeWhatsAppPhone,
+  parseExpenseDescription,
   parseMultiWeekScheduleMatrix,
   parseScheduleImportRows,
   sanitizeLocationUrl,
@@ -1489,6 +1493,130 @@ describe('buildClientCreditStatement & buildWhatsAppAccountStatementText (Estado
     expect(st.currentCxC).toBe(150000);
   });
 });
+
+describe('parseExpenseDescription & buildEditedMovementPayload (edición de movimientos de caja)', () => {
+  it('extrae categoría y concepto de un gasto operativo y recalcula montoOperativo negativo', () => {
+    expect(parseExpenseDescription('[Transporte / Combustible] Pago combustible')).toEqual({
+      categoria: 'Transporte / Combustible',
+      concepto: 'Pago combustible'
+    });
+    expect(parseExpenseDescription('Gasto sin corchetes')).toEqual({
+      categoria: 'Caja Menor / Insumos',
+      concepto: 'Gasto sin corchetes'
+    });
+
+    const patch = buildEditedMovementPayload({
+      movement: {
+        id: 'm1',
+        tipo: 'GASTO_OPERATIVO',
+        descripcion: '[Transporte / Combustible] Pago combustible',
+        monto: 140000,
+        medioPago: 'Transferencia',
+        fecha: '2026-12-14T10:00:00.000Z'
+      },
+      categoria: 'Caja Menor / Insumos',
+      descripcion: 'Pago gasolina ajustado',
+      monto: 120000,
+      medioPago: 'Efectivo',
+      operator: { nombre: 'Administrador' },
+      nowIso: '2026-12-14T15:00:00.000Z'
+    });
+
+    expect(patch.descripcion).toBe('[Caja Menor / Insumos] Pago gasolina ajustado');
+    expect(patch.monto).toBe(120000);
+    expect(patch.costoReposicion).toBe(0);
+    expect(patch.montoOperativo).toBe(-120000);
+    expect(patch.montoUtilidad).toBe(0);
+    expect(patch.medioPago).toBe('Efectivo');
+    expect(patch.ultimaEdicionPor).toBe('Administrador');
+  });
+
+  it('sincroniza deltaEfectivo/deltaTransferencia/deltaDatafono al cambiar medio de pago en una venta', () => {
+    const patch = buildEditedMovementPayload({
+      movement: {
+        id: 'm2',
+        tipo: 'VENTA',
+        descripcion: 'Venta DES-1',
+        monto: 100000,
+        medioPago: 'Mixto',
+        deltaEfectivo: 40000,
+        deltaTransferencia: 60000,
+        deltaDatafono: 0,
+        fecha: '2026-12-14T10:00:00.000Z'
+      },
+      descripcion: 'Venta DES-1 corregida',
+      monto: 100000,
+      medioPago: 'Transferencia',
+      costoReposicion: 60000,
+      montoOperativo: 24000,
+      montoUtilidad: 16000,
+      operator: { nombre: 'Administrador' }
+    });
+
+    expect(patch.deltaEfectivo).toBe(0);
+    expect(patch.deltaTransferencia).toBe(100000);
+    expect(patch.deltaDatafono).toBe(0);
+    expect(patch.costoReposicion).toBe(60000);
+    expect(patch.montoOperativo).toBe(24000);
+    expect(patch.montoUtilidad).toBe(16000);
+  });
+
+  it('rechaza gastos con monto <= 0 o descripción vacía', () => {
+    expect(() =>
+      buildEditedMovementPayload({
+        movement: { id: 'm3', tipo: 'GASTO_OPERATIVO', monto: 10000 },
+        descripcion: 'Prueba',
+        monto: 0
+      })
+    ).toThrow();
+    expect(() =>
+      buildEditedMovementPayload({
+        movement: { id: 'm4', tipo: 'VENTA', monto: 10000 },
+        descripcion: '   ',
+        monto: 10000
+      })
+    ).toThrow();
+  });
+});
+
+describe('compareClientsByNameDesc & filterClientSuggestions', () => {
+  const sampleClients = [
+    { id: 'c1', nombre: 'Andrés Núñez', telefono: '3135060265' },
+    { id: 'c2', nombre: 'Zulema Díaz', telefono: '3001112233' },
+    { id: 'c3', nombre: 'Jorge Buitrago', telefono: '3004668231' },
+    { id: 'c4', nombre: 'Juan Jose', telefono: '3225132031' },
+    { id: 'c5', nombre: 'María José', telefono: '3119998877' },
+    { id: 'c6', nombre: 'Carlos Andrés', telefono: '3150001122' }
+  ];
+
+  it('ordena clientes descendente alfabéticamente (Z → A) ignorando tildes', () => {
+    const sorted = [...sampleClients].sort(compareClientsByNameDesc).map((c) => c.nombre);
+    expect(sorted).toEqual([
+      'Zulema Díaz',
+      'María José',
+      'Juan Jose',
+      'Jorge Buitrago',
+      'Carlos Andrés',
+      'Andrés Núñez'
+    ]);
+  });
+
+  it('devuelve vacío cuando no hay texto y prioriza nombres que inician con las letras escritas', () => {
+    expect(filterClientSuggestions(sampleClients, '   ')).toEqual([]);
+
+    const byJ = filterClientSuggestions(sampleClients, 'j');
+    // Starts with "j" (desc): Juan Jose, Jorge Buitrago -> then word starting with "j": María José
+    expect(byJ.map((c) => c.nombre)).toEqual(['Juan Jose', 'Jorge Buitrago', 'María José']);
+
+    const byAndres = filterClientSuggestions(sampleClients, 'andres');
+    // Starts with "andres" (accent-insensitive): Andrés Núñez -> then word starting with "andres": Carlos Andrés
+    expect(byAndres.map((c) => c.nombre)).toEqual(['Andrés Núñez', 'Carlos Andrés']);
+
+    const byPhone = filterClientSuggestions(sampleClients, '300466');
+    expect(byPhone.map((c) => c.nombre)).toEqual(['Jorge Buitrago']);
+  });
+});
+
 
 
 

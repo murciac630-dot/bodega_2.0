@@ -1256,7 +1256,14 @@ export default function App() {
         )}
 
         {activeTab === 'audit' && isAdmin && (
-          <AuditLedgerView movements={movements} onExportCSV={handleExportCSV} />
+          <AuditLedgerView
+            movements={movements}
+            onExportCSV={handleExportCSV}
+            config={config}
+            activeOperator={activeOperator}
+            isAdmin={isAdmin}
+            showToast={showToast}
+          />
         )}
 
         {activeTab === 'timehistory' && isAdmin && (
