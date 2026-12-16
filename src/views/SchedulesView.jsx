@@ -951,13 +951,12 @@ export default function SchedulesView({
                     </th>
                   ))}
                   <th className="p-3 min-w-[175px]">Notas</th>
-                  <th className="p-3 w-[68px] text-center">Acción</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-purple-500/10">
                 {filteredMembersInWeek.length === 0 ? (
                   <tr>
-                    <td colSpan={visibleDays.length + 3} className="p-8 text-center text-slate-500">
+                    <td colSpan={visibleDays.length + 2} className="p-8 text-center text-slate-500">
                       {activeMembersInWeek.length === 0
                         ? 'No hay colaboradores asignados en esta semana. Puedes agregarlos desde el selector superior.'
                         : 'Ningún colaborador coincide con los filtros seleccionados.'}
@@ -969,8 +968,22 @@ export default function SchedulesView({
                     return (
                       <tr key={member.uid} className="hover:bg-[#161a38]/40">
                         <td className="p-3">
-                          <p className="font-bold text-white">{member.nombre}</p>
-                          <p className="text-[10px] text-orange-300 uppercase">{member.rol}</p>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <p className="font-bold text-white truncate">{member.nombre}</p>
+                              <p className="text-[10px] text-orange-300 uppercase">{member.rol}</p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveMember(member)}
+                              disabled={removingMember || saving}
+                              title={`Borrar a ${member.nombre} de esta semana`}
+                              aria-label={`Borrar a ${member.nombre} de la malla de esta semana`}
+                              className="shrink-0 inline-flex items-center justify-center p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/25 text-rose-300 hover:text-rose-200 disabled:opacity-40 transition-colors"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         </td>
                         {visibleDays.map((d) => {
                           const val = row.dias?.[d.key] ?? '';
@@ -1004,18 +1017,6 @@ export default function SchedulesView({
                             placeholder="Observación"
                             className="w-full px-2 py-1.5 bg-[#161a38] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-600"
                           />
-                        </td>
-                        <td className="p-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() => setConfirmRemoveMember(member)}
-                            disabled={removingMember || saving}
-                            title={`Borrar a ${member.nombre} de esta semana`}
-                            aria-label={`Borrar a ${member.nombre} de la malla de esta semana`}
-                            className="inline-flex items-center justify-center p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/25 text-rose-300 hover:text-rose-200 disabled:opacity-40 transition-colors"
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
                         </td>
                       </tr>
                     );
