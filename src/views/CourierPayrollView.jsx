@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
+  ClipboardList,
   Clock,
   Download,
   Plus,
@@ -15,6 +16,7 @@ import { addDoc, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/fire
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
+  DEFAULT_DISPATCHER_HOURLY_RATE,
   SHIFT_TYPES,
   buildCsvContent,
   calculateCourierSettlement,
@@ -28,16 +30,19 @@ import {
   staffHasRole
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
+import DispatcherPayrollSection from './DispatcherPayrollSection';
 
 export default function CourierPayrollView({
   staff,
   shifts,
   orders,
   settlements,
+  schedules = [],
   config,
   activeOperator,
   showToast
 }) {
+  const [payrollTab, setPayrollTab] = useState('domiciliarios');
   const [manualModalCourier, setManualModalCourier] = useState(null);
   const [manualShiftType, setManualShiftType] = useState('NOCHE_18_24');
   const [manualShiftDate, setManualShiftDate] = useState(() => getBogotaDateKey());
@@ -53,6 +58,11 @@ export default function CourierPayrollView({
   const [confirmDeleteShift, setConfirmDeleteShift] = useState(null);
   const [confirmExcludeOrder, setConfirmExcludeOrder] = useState(null);
   const [busy, setBusy] = useState(false);
+
+  const courierSettlements = useMemo(
+    () => settlements.filter((s) => s.tipoLiquidacion !== 'DESPACHADOR'),
+    [settlements]
+  );
 
   const couriers = useMemo(
     () => staff.filter((member) => staffHasRole(member, 'Domiciliario') && member.uid === member.id),
@@ -92,7 +102,7 @@ export default function CourierPayrollView({
       totalDomiciliosPendientes += item.totalDomiciliosRegulares;
       totalDomisExtraPendientes += item.totalDomisExtra;
     }
-    const totalLiquidadoHistorico = settlements.reduce(
+    const totalLiquidadoHistorico = courierSettlements.reduce(
       (sum, s) => sum + (Number(s.totalPagar) || 0),
       0
     );
@@ -103,7 +113,7 @@ export default function CourierPayrollView({
       totalDomisExtraPendientes,
       totalLiquidadoHistorico
     };
-  }, [courierSummaries, settlements]);
+  }, [courierSummaries, courierSettlements]);
 
   const openManualShiftModal = (courier) => {
     setManualModalCourier(courier);
@@ -509,7 +519,7 @@ export default function CourierPayrollView({
       'Notas',
       'Liquidado Por'
     ];
-    const rows = settlements.map((s) => [
+    const rows = courierSettlements.map((s) => [
       s.consecutivo || s.id,
       s.tipoLiquidacion === 'DOMI_EXTRA' ? 'Domi Extra (Diario)' : 'Semanal (Turnos + Domis)',
       formatDateTime(s.fecha),
@@ -539,44 +549,84 @@ export default function CourierPayrollView({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h2 className="text-2xl font-extrabold text-white">Liquidación de Domiciliarios</h2>
-        <p className="text-sm text-slate-400">
-          Turnos 18:00–23:59 ({formatCOP(config?.tarifaTurnoNoche ?? 50000)}) · Turnos 00:00–06:00 (
-          {formatCOP(config?.tarifaTurnoMadrugada ?? 70000)}) + domicilios asignados (se descuentan automáticamente como Gasto Operativo)
-        </p>
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+        <div>
+          <h2 className="text-2xl font-extrabold text-white">Liquidación de Nómina</h2>
+          <p className="text-sm text-slate-400">
+            {payrollTab === 'despachadores'
+              ? `Despachadores por hora (${formatCOP(config?.tarifaHoraDespachador ?? DEFAULT_DISPATCHER_HOURLY_RATE)}/h) validados contra la Malla de Turnos`
+              : `Turnos 18:00–23:59 (${formatCOP(config?.tarifaTurnoNoche ?? 50000)}) · Turnos 00:00–06:00 (${formatCOP(config?.tarifaTurnoMadrugada ?? 70000)}) + domicilios asignados`}
+          </p>
+        </div>
+
+        <div className="inline-flex bg-[#0f1229] border border-purple-500/25 rounded-2xl p-1 self-start">
+          <button
+            type="button"
+            onClick={() => setPayrollTab('domiciliarios')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition ${
+              payrollTab === 'domiciliarios'
+                ? 'bg-gradient-to-r from-purple-600 to-orange-500 text-white shadow'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <Truck className="w-3.5 h-3.5" /> Domiciliarios
+          </button>
+          <button
+            type="button"
+            onClick={() => setPayrollTab('despachadores')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition ${
+              payrollTab === 'despachadores'
+                ? 'bg-gradient-to-r from-purple-600 to-orange-500 text-white shadow'
+                : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            <ClipboardList className="w-3.5 h-3.5" /> Despachadores ($/hora)
+          </button>
+        </div>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KpiCard
-          title="Pendiente por Pagar"
-          value={formatCOP(totals.totalPendientePagar)}
-          subtitle="Turnos + domicilios sin liquidar"
-          icon={Wallet}
-          accent="orange"
+      {payrollTab === 'despachadores' ? (
+        <DispatcherPayrollSection
+          staff={staff}
+          shifts={shifts}
+          settlements={settlements}
+          schedules={schedules}
+          config={config}
+          activeOperator={activeOperator}
+          showToast={showToast}
         />
-        <KpiCard
-          title="Turnos Pendientes"
-          value={formatCOP(totals.totalTurnosPendientes)}
-          subtitle="Base acumulada de turnos"
-          icon={Clock}
-          accent="purple"
-        />
-        <KpiCard
-          title="Domicilios Pendientes"
-          value={formatCOP(totals.totalDomiciliosPendientes + totals.totalDomisExtraPendientes)}
-          subtitle={`Turno: ${formatCOP(totals.totalDomiciliosPendientes)} · Extra: ${formatCOP(totals.totalDomisExtraPendientes)}`}
-          icon={Truck}
-          accent="indigo"
-        />
-        <KpiCard
-          title="Total Liquidado Histórico"
-          value={formatCOP(totals.totalLiquidadoHistorico)}
-          subtitle={`${settlements.length} liquidaciones registradas`}
-          icon={CheckCircle2}
-          accent="emerald"
-        />
-      </div>
+      ) : (
+        <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+            <KpiCard
+              title="Pendiente por Pagar"
+              value={formatCOP(totals.totalPendientePagar)}
+              subtitle="Turnos + domicilios sin liquidar"
+              icon={Wallet}
+              accent="orange"
+            />
+            <KpiCard
+              title="Turnos Pendientes"
+              value={formatCOP(totals.totalTurnosPendientes)}
+              subtitle="Base acumulada de turnos"
+              icon={Clock}
+              accent="purple"
+            />
+            <KpiCard
+              title="Domicilios Pendientes"
+              value={formatCOP(totals.totalDomiciliosPendientes + totals.totalDomisExtraPendientes)}
+              subtitle={`Turno: ${formatCOP(totals.totalDomiciliosPendientes)} · Extra: ${formatCOP(totals.totalDomisExtraPendientes)}`}
+              icon={Truck}
+              accent="indigo"
+            />
+            <KpiCard
+              title="Total Liquidado Histórico"
+              value={formatCOP(totals.totalLiquidadoHistorico)}
+              subtitle={`${courierSettlements.length} liquidaciones registradas`}
+              icon={CheckCircle2}
+              accent="emerald"
+            />
+          </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         {courierSummaries.length === 0 ? (
@@ -896,8 +946,10 @@ export default function CourierPayrollView({
 
       <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="font-bold text-white">Historial de Liquidaciones ({settlements.length})</h3>
-          {settlements.length > 0 && (
+          <h3 className="font-bold text-white">
+            Historial de Liquidaciones · Domiciliarios ({courierSettlements.length})
+          </h3>
+          {courierSettlements.length > 0 && (
             <button
               type="button"
               onClick={handleExportSettlementsCSV}
@@ -920,14 +972,14 @@ export default function CourierPayrollView({
               </tr>
             </thead>
             <tbody className="divide-y divide-purple-500/10">
-              {settlements.length === 0 ? (
+              {courierSettlements.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-6 text-center text-slate-500">
                     Aún no hay liquidaciones registradas.
                   </td>
                 </tr>
               ) : (
-                settlements.map((s) => (
+                courierSettlements.map((s) => (
                   <tr key={s.id} className="hover:bg-[#161a38]/50">
                     <td className="p-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
@@ -964,6 +1016,8 @@ export default function CourierPayrollView({
           </table>
         </div>
       </div>
+        </>
+      )}
 
       <Modal
         isOpen={!!manualModalCourier}

@@ -300,10 +300,14 @@ export const notifyCourierShiftEvent = async (shift, kind = 'INICIO_TURNO') => {
   if (!shift) return;
   playOrderAlertSound();
   const started = kind === 'INICIO_TURNO';
+  const isDispatcher = shift.tipoTurno === 'DESPACHADOR_HORAS';
+  const roleLabel = isDispatcher ? 'Despachador' : 'Domiciliario';
   const title = started
-    ? `🟢 Domiciliario inició turno: ${shift.domiciliarioNombre || 'Domiciliario'}`
-    : `🔴 Domiciliario finalizó turno: ${shift.domiciliarioNombre || 'Domiciliario'}`;
-  const body = `Franja: ${shift.tipoTurno === 'MADRUGADA_00_06' ? '00:00 - 06:00' : '18:00 - 23:59'}`;
+    ? `🟢 ${roleLabel} inició turno: ${shift.domiciliarioNombre || roleLabel}`
+    : `🔴 ${roleLabel} finalizó turno: ${shift.domiciliarioNombre || roleLabel}`;
+  const body = isDispatcher
+    ? `Horario malla: ${shift.horarioProgramado || 'Sin horario programado'}`
+    : `Franja: ${shift.tipoTurno === 'MADRUGADA_00_06' ? '00:00 - 06:00' : '18:00 - 23:59'}`;
   await showBrowserNotification(title, {
     body,
     tag: `shift-${kind}-${shift.id || 'upd'}`,

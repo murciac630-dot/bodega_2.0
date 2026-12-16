@@ -4,6 +4,7 @@ import { setDoc } from 'firebase/firestore';
 import { getDocRef } from '../firebase';
 import {
   DEFAULT_DISPATCH_CENTER,
+  DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
   formatFirestoreError
 } from '../utils';
@@ -20,6 +21,9 @@ export default function SettingsView({ config, activeOperator, showToast }) {
   const [tarifaTurnoNoche, setTarifaTurnoNoche] = useState(config.tarifaTurnoNoche ?? 50000);
   const [tarifaTurnoMadrugada, setTarifaTurnoMadrugada] = useState(
     config.tarifaTurnoMadrugada ?? 70000
+  );
+  const [tarifaHoraDespachador, setTarifaHoraDespachador] = useState(
+    config.tarifaHoraDespachador ?? DEFAULT_DISPATCHER_HOURLY_RATE
   );
   const [nitBodega, setNitBodega] = useState(config.nitBodega || '');
   const [telefonoBodega, setTelefonoBodega] = useState(config.telefonoBodega || '');
@@ -44,6 +48,7 @@ export default function SettingsView({ config, activeOperator, showToast }) {
     setPctOp(config.porcentajeOperativo ?? 60);
     setTarifaTurnoNoche(config.tarifaTurnoNoche ?? 50000);
     setTarifaTurnoMadrugada(config.tarifaTurnoMadrugada ?? 70000);
+    setTarifaHoraDespachador(config.tarifaHoraDespachador ?? DEFAULT_DISPATCHER_HOURLY_RATE);
     setNitBodega(config.nitBodega || '');
     setTelefonoBodega(config.telefonoBodega || '');
     setDireccionBodega(config.direccionBodega || DEFAULT_DISPATCH_CENTER.direccion);
@@ -90,6 +95,7 @@ export default function SettingsView({ config, activeOperator, showToast }) {
     const op = Math.round(Math.min(100, Math.max(0, Number(pctOp) || 0)));
     const noche = Math.max(0, Math.round(Number(tarifaTurnoNoche) || 0));
     const madrugada = Math.max(0, Math.round(Number(tarifaTurnoMadrugada) || 0));
+    const horaDespachador = Math.max(0, Math.round(Number(tarifaHoraDespachador) || 0));
     const radio = Math.round(
       Math.min(5000, Math.max(20, Number(radioCentroDespachoMetros) || DEFAULT_DISPATCH_CENTER.radioMetros))
     );
@@ -106,6 +112,7 @@ export default function SettingsView({ config, activeOperator, showToast }) {
         porcentajeUtilidad: 100 - op,
         tarifaTurnoNoche: noche,
         tarifaTurnoMadrugada: madrugada,
+        tarifaHoraDespachador: horaDespachador,
         nitBodega: nitBodega.trim(),
         telefonoBodega: telefonoBodega.trim(),
         direccionBodega: cleanDir,
@@ -182,12 +189,12 @@ export default function SettingsView({ config, activeOperator, showToast }) {
 
         <div className="space-y-3 border-t border-purple-500/15 pt-4">
           <h4 className="text-xs font-bold uppercase tracking-wider text-orange-300">
-            Tarifas Base por Turno de Domiciliario (COP)
+            Tarifas Base de Nómina (COP)
           </h4>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
               <label className="text-xs font-semibold text-slate-400 block mb-1">
-                Turno 18:00 a 23:59 ($)
+                Domi · 18:00 a 23:59 ($)
               </label>
               <input
                 type="number"
@@ -201,7 +208,7 @@ export default function SettingsView({ config, activeOperator, showToast }) {
             </div>
             <div>
               <label className="text-xs font-semibold text-slate-400 block mb-1">
-                Turno 00:00 a 06:00 ($)
+                Domi · 00:00 a 06:00 ($)
               </label>
               <input
                 type="number"
@@ -213,7 +220,24 @@ export default function SettingsView({ config, activeOperator, showToast }) {
                 className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
               />
             </div>
+            <div>
+              <label className="text-xs font-semibold text-purple-300 block mb-1">
+                Despachador · Valor Hora ($/h)
+              </label>
+              <input
+                type="number"
+                inputMode="numeric"
+                min="0"
+                step="100"
+                value={tarifaHoraDespachador}
+                onChange={(e) => setTarifaHoraDespachador(e.target.value)}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/35 rounded-xl text-sm text-white"
+              />
+            </div>
           </div>
+          <p className="text-[11px] text-slate-500">
+            El pago al despachador se calcula por hora trabajada dentro de su horario programado en la Malla de Turnos (defecto: $10.000/h).
+          </p>
         </div>
 
         <div className="space-y-3 border-t border-purple-500/15 pt-4">

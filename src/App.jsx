@@ -10,6 +10,7 @@ import {
   ArrowLeftRight,
   Bell,
   CalendarDays,
+  Clock,
   Coins,
   FileText,
   History,
@@ -18,9 +19,11 @@ import {
   MapPin,
   Menu,
   Package,
+  Play,
   RefreshCw,
   Settings,
   ShoppingCart,
+  Square,
   Truck,
   Users,
   Wallet,
@@ -30,6 +33,7 @@ import { auth, ensureMemoryAuthPersistence, getColRef, getDocRef, isFirebaseConf
 import {
   APP_VERSION,
   DEFAULT_DISPATCH_CENTER,
+  DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
   buildCsvContent,
   compareByDateDesc,
@@ -54,6 +58,7 @@ import {
   sendTestPushNotification
 } from './utils/notifications';
 import { useCourierShiftAndLocation } from './hooks/useCourierShiftAndLocation';
+import { useDispatcherShift } from './hooks/useDispatcherShift';
 import { useInactivityLogout } from './hooks/useInactivityLogout';
 import { FercoLogo, Toast, ViewErrorBoundary } from './components/ui';
 import LoginScreen from './views/LoginScreen';
@@ -91,6 +96,7 @@ export default function App() {
     porcentajeUtilidad: 40,
     tarifaTurnoNoche: 50000,
     tarifaTurnoMadrugada: 70000,
+    tarifaHoraDespachador: DEFAULT_DISPATCHER_HOURLY_RATE,
     bodegaLat: DEFAULT_DISPATCH_CENTER.lat,
     bodegaLng: DEFAULT_DISPATCH_CENTER.lng,
     radioCentroDespachoMetros: DEFAULT_DISPATCH_CENTER.radioMetros,
@@ -584,6 +590,20 @@ export default function App() {
           }
         )
       );
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('shifts'), where('domiciliarioId', '==', user.uid)),
+          (snap) =>
+            setShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)),
+          (err) => {
+            if (err?.code === 'permission-denied') {
+              setShifts([]);
+              return;
+            }
+            onErr('mis turnos')(err);
+          }
+        )
+      );
     }
 
     if (isAdmin || isDespachador) {
@@ -680,7 +700,7 @@ export default function App() {
       if (!isDespachador) setMovements([]);
       setCourierLocations([]);
       setSettlements([]);
-      if (!isDomiciliario) setShifts([]);
+      if (!isDomiciliario && !isDespachador) setShifts([]);
     }
 
     return () => unsubs.forEach((unsubscribe) => unsubscribe());
@@ -725,6 +745,16 @@ export default function App() {
     isDomiciliario,
     shifts,
     orders,
+    config,
+    showToast
+  });
+
+  const dispatcherShiftControls = useDispatcherShift({
+    user,
+    activeOperator,
+    isDespachador,
+    shifts,
+    schedules,
     config,
     showToast
   });
@@ -903,7 +933,7 @@ export default function App() {
         roles: ['Administrador', 'Despachador', 'Domiciliario']
       },
       { id: 'livemap', label: 'Mapa en Vivo', icon: MapPin, roles: ['Administrador'] },
-      { id: 'payroll', label: 'Liquidación Domis', icon: Coins, roles: ['Administrador'] },
+      { id: 'payroll', label: 'Liquidación Nómina', icon: Coins, roles: ['Administrador'] },
       {
         id: 'finance',
         label: isAdmin ? 'Caja y Gastos' : 'Gastos',
@@ -1193,6 +1223,95 @@ export default function App() {
           </div>
         )}
 
+        {isDespachador && (
+          <div className="mb-5 bg-[#0f1229] border border-purple-500/30 rounded-2xl px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold uppercase tracking-wider text-purple-300">
+                  <Clock className="w-3.5 h-3.5 text-orange-400" />
+                  Control de Turno · Despachador
+                </span>
+                {dispatcherShiftControls.activeShift ? (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/35">
+                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                    Turno activo
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-700/60 text-slate-300">
+                    Sin turno activo
+                  </span>
+                )}
+                <span className="text-[11px] font-semibold text-orange-300">
+                  {formatCOP(dispatcherShiftControls.hourlyRate)}/h
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-300">
+                <span>
+                  Malla hoy:{' '}
+                  <strong className={dispatcherShiftControls.todaySchedule?.parsed ? 'text-white' : 'text-amber-300'}>
+                    {dispatcherShiftControls.todaySchedule?.parsed
+                      ? `${dispatcherShiftControls.todaySchedule.rawValue} (${dispatcherShiftControls.todaySchedule.parsed.durationHours.toFixed(1)} h)`
+                      : 'Sin turno programado'}
+                  </strong>
+                </span>
+                {dispatcherShiftControls.activeShift && dispatcherShiftControls.activeEvaluation && (
+                  <>
+                    <span>
+                      Inicio:{' '}
+                      <strong className="text-white">
+                        {formatDateTime(dispatcherShiftControls.activeShift.inicioAt)}
+                      </strong>
+                    </span>
+                    <span>
+                      Transcurrido:{' '}
+                      <strong className="text-emerald-300">
+                        {dispatcherShiftControls.activeEvaluation.horasTrabajadas.toFixed(2)} h
+                      </strong>
+                    </span>
+                    {dispatcherShiftControls.activeEvaluation.horasProgramadas > 0 && (
+                      <span>
+                        Dentro de horario:{' '}
+                        <strong className="text-purple-200">
+                          {dispatcherShiftControls.activeEvaluation.horasPagables.toFixed(2)} /{' '}
+                          {dispatcherShiftControls.activeEvaluation.horasProgramadas.toFixed(2)} h
+                        </strong>
+                      </span>
+                    )}
+                    {dispatcherShiftControls.activeEvaluation.minutosTarde > 1 && (
+                      <span className="text-amber-300 font-semibold">
+                        Llegada +{dispatcherShiftControls.activeEvaluation.minutosTarde} min tarde
+                      </span>
+                    )}
+                  </>
+                )}
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {dispatcherShiftControls.activeShift ? (
+                <button
+                  type="button"
+                  disabled={dispatcherShiftControls.shiftBusy}
+                  onClick={dispatcherShiftControls.endShift}
+                  className="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg shadow-rose-900/30"
+                >
+                  <Square className="w-3.5 h-3.5 fill-current" />
+                  {dispatcherShiftControls.shiftBusy ? 'Finalizando...' : 'Finalizar Turno'}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={dispatcherShiftControls.shiftBusy}
+                  onClick={dispatcherShiftControls.startShift}
+                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 disabled:opacity-50 text-white text-xs font-extrabold inline-flex items-center gap-1.5 shadow-lg shadow-emerald-900/30"
+                >
+                  <Play className="w-3.5 h-3.5 fill-current" />
+                  {dispatcherShiftControls.shiftBusy ? 'Iniciando...' : 'Iniciar Turno'}
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {activeTab === 'dashboard' && isAdmin && (
           <ViewErrorBoundary viewName="Dashboard">
             <Suspense
@@ -1271,6 +1390,7 @@ export default function App() {
             shifts={shifts}
             orders={orders}
             settlements={settlements}
+            schedules={schedules}
             config={config}
             activeOperator={activeOperator}
             showToast={showToast}

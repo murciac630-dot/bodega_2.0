@@ -3,7 +3,9 @@ import {
   APP_VERSION,
   CREDIT_ABONO_PAYMENT_METHODS,
   DEFAULT_DISPATCH_CENTER,
+  DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
+  DISPATCHER_SHIFT_TYPE,
   STAFF_ROLES,
   addDaysToDateKey,
   allocateSurplusToClientAccounts,
@@ -19,6 +21,7 @@ import {
   buildWhatsAppUrl,
   calcularRepartoFinanciero,
   calculateCourierSettlement,
+  calculateDispatcherSettlement,
   calculateDistanceMeters,
   calculatePosTotals,
   compareByDateDesc,
@@ -28,7 +31,9 @@ import {
   computeCourierRouteMap,
   computeFinancialKpis,
   escapeHtml,
+  evaluateDispatcherShift,
   filterClientSuggestions,
+  findScheduledShiftForDate,
   formatCOP,
   formatDateTime,
   formatDateTimeWithSeconds,
@@ -57,6 +62,7 @@ import {
   parseMultiWeekScheduleMatrix,
   parseQuantityInput,
   parseScheduleImportRows,
+  parseScheduleTimeRange,
   roundQuantity,
   sanitizeLocationUrl,
   staffHasRole,
@@ -1913,6 +1919,198 @@ describe('gestión de múltiples perfiles por usuario (STAFF_ROLES, getUserAssig
     expect(parsed.matched[0].dias.miercoles).toBe('18:00-23:59');
   });
 });
+
+describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turnos', () => {
+  const schedules = [
+    {
+      uid: 'disp1',
+      weekStart: '2026-12-16',
+      dias: {
+        miercoles: '22:00 - 06:00',
+        jueves: '22:00 - 06:00',
+        viernes: '22:00 - 06:00',
+        sabado: '22:00 - 06:00',
+        domingo: '16:00 - 23:59',
+        lunes: 'DAY OFF',
+        martes: 'DAY OFF'
+      }
+    }
+  ];
+
+  it('interpreta rangos horarios diurnos, nocturnos que cruzan medianoche y días de descanso', () => {
+    const overnight = parseScheduleTimeRange('22:00 - 06:00');
+    expect(overnight.durationHours).toBe(8);
+    expect(overnight.crossesMidnight).toBe(true);
+
+    const sunday = parseScheduleTimeRange('16:00 - 23:59');
+    expect(sunday.durationHours).toBe(8);
+    expect(sunday.crossesMidnight).toBe(false);
+
+    const evening = parseScheduleTimeRange('18:00–23:59');
+    expect(evening.durationHours).toBe(6);
+
+    expect(parseScheduleTimeRange('DAY OFF')).toBeNull();
+    expect(parseScheduleTimeRange('—')).toBeNull();
+    expect(parseScheduleTimeRange('')).toBeNull();
+  });
+
+  it('liquida exactamente a $10.000/h cuando cumple el horario programado en la malla', () => {
+    expect(DEFAULT_DISPATCHER_HOURLY_RATE).toBe(10000);
+
+    const result = evaluateDispatcherShift({
+      shift: {
+        id: 'sh1',
+        domiciliarioId: 'disp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        estado: 'FINALIZADO',
+        tarifaHora: 10000,
+        fechaClave: '2026-12-16',
+        inicioAt: '2026-12-16T22:00:00-05:00',
+        finAt: '2026-12-17T06:00:00-05:00'
+      },
+      schedules,
+      hourlyRate: 10000
+    });
+
+    expect(result.cumplimiento).toBe('CUMPLIDO');
+    expect(result.horasProgramadas).toBe(8);
+    expect(result.horasPagables).toBe(8);
+    expect(result.minutosTarde).toBe(0);
+    expect(result.minutosSalidaAnticipada).toBe(0);
+    expect(result.valorCalculado).toBe(80000);
+  });
+
+  it('descuenta llegadas tarde y salidas anticipadas y marca el turno como INCOMPLETO', () => {
+    const result = evaluateDispatcherShift({
+      shift: {
+        id: 'sh2',
+        domiciliarioId: 'disp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        estado: 'FINALIZADO',
+        tarifaHora: 10000,
+        fechaClave: '2026-12-16',
+        inicioAt: '2026-12-16T22:30:00-05:00',
+        finAt: '2026-12-17T05:30:00-05:00'
+      },
+      schedules,
+      hourlyRate: 10000
+    });
+
+    expect(result.cumplimiento).toBe('INCOMPLETO');
+    expect(result.horasTrabajadas).toBe(7);
+    expect(result.horasPagables).toBe(7);
+    expect(result.minutosTarde).toBe(30);
+    expect(result.minutosSalidaAnticipada).toBe(30);
+    expect(result.valorCalculado).toBe(70000);
+  });
+
+  it('limita el pago estrictamente a las horas dentro de la franja programada aunque marque antes o después', () => {
+    const result = evaluateDispatcherShift({
+      shift: {
+        id: 'sh3',
+        domiciliarioId: 'disp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        estado: 'FINALIZADO',
+        tarifaHora: 10000,
+        fechaClave: '2026-12-20',
+        inicioAt: '2026-12-20T15:00:00-05:00',
+        finAt: '2026-12-21T01:00:00-05:00'
+      },
+      schedules,
+      hourlyRate: 10000
+    });
+
+    expect(result.cumplimiento).toBe('CUMPLIDO');
+    expect(result.horasTrabajadas).toBe(10);
+    expect(result.horasProgramadas).toBe(8);
+    expect(result.horasPagables).toBe(8);
+    expect(result.minutosFueraHorario).toBe(120);
+    expect(result.valorCalculado).toBe(80000);
+  });
+
+  it('detecta días sin turno en la malla (DAY OFF) con 0 horas pagables y asocia ingresos pasada medianoche al turno nocturno previo', () => {
+    const dayOff = evaluateDispatcherShift({
+      shift: {
+        id: 'sh4',
+        domiciliarioId: 'disp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        estado: 'FINALIZADO',
+        tarifaHora: 10000,
+        fechaClave: '2026-12-21',
+        inicioAt: '2026-12-21T18:00:00-05:00',
+        finAt: '2026-12-21T22:00:00-05:00'
+      },
+      schedules,
+      hourlyRate: 10000
+    });
+    expect(dayOff.cumplimiento).toBe('SIN_MALLA');
+    expect(dayOff.horasPagables).toBe(0);
+    expect(dayOff.valorCalculado).toBe(0);
+
+    const lateOvernightMatch = findScheduledShiftForDate({
+      schedules,
+      uid: 'disp1',
+      fechaClave: '2026-12-17',
+      inicioAt: '2026-12-17T00:15:00-05:00'
+    });
+    expect(lateOvernightMatch.fechaClave).toBe('2026-12-16');
+    expect(lateOvernightMatch.rawValue).toBe('22:00 - 06:00');
+  });
+
+  it('consolida turnos finalizados del despachador y no mezcla turnos DESPACHADOR_HORAS en liquidación de domiciliarios', () => {
+    const allShifts = [
+      {
+        id: 'd1',
+        domiciliarioId: 'disp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        estado: 'FINALIZADO',
+        tarifaHora: 10000,
+        fechaClave: '2026-12-16',
+        inicioAt: '2026-12-16T22:00:00-05:00',
+        finAt: '2026-12-17T06:00:00-05:00'
+      },
+      {
+        id: 'd2',
+        domiciliarioId: 'disp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        estado: 'ACTIVO',
+        tarifaHora: 10000,
+        fechaClave: '2026-12-17',
+        inicioAt: '2026-12-17T22:00:00-05:00',
+        finAt: null
+      },
+      {
+        id: 'c1',
+        domiciliarioId: 'disp1',
+        tipoTurno: 'NOCHE_18_24',
+        valorTurno: 50000,
+        estado: 'FINALIZADO'
+      }
+    ];
+
+    const dispSummary = calculateDispatcherSettlement({
+      shifts: allShifts,
+      schedules,
+      dispatcherId: 'disp1',
+      hourlyRate: 10000,
+      nowDate: new Date('2026-12-18T00:00:00-05:00')
+    });
+    expect(dispSummary.settleableShifts).toHaveLength(1);
+    expect(dispSummary.activeShifts).toHaveLength(1);
+    expect(dispSummary.totalHorasPagables).toBe(8);
+    expect(dispSummary.totalPagar).toBe(80000);
+    expect(dispSummary.cumplidosCount).toBe(1);
+
+    const courierSummary = calculateCourierSettlement({
+      shifts: allShifts,
+      orders: [],
+      courierId: 'disp1'
+    });
+    expect(courierSummary.unsettledShifts.map((s) => s.id)).toEqual(['c1']);
+    expect(courierSummary.totalTurnos).toBe(50000);
+  });
+});
+
 
 
 

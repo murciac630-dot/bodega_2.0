@@ -56,6 +56,9 @@ const BOGOTA_SHORT_DATE_FORMATTER = new Intl.DateTimeFormat('es-CO', {
   year: 'numeric'
 });
 
+export const DEFAULT_DISPATCHER_HOURLY_RATE = 10000;
+export const DISPATCHER_SHIFT_TYPE = 'DESPACHADOR_HORAS';
+
 export const SHIFT_TYPES = {
   NOCHE_18_24: {
     id: 'NOCHE_18_24',
@@ -901,7 +904,11 @@ export const getDefaultShiftType = (date = new Date()) => {
 
 export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId }) => {
   const unsettledShifts = shifts.filter(
-    (s) => s.domiciliarioId === courierId && s.estado !== 'LIQUIDADO' && !s.liquidacionId
+    (s) =>
+      s.domiciliarioId === courierId &&
+      s.tipoTurno !== DISPATCHER_SHIFT_TYPE &&
+      s.estado !== 'LIQUIDADO' &&
+      !s.liquidacionId
   );
   const nocheCount = unsettledShifts.filter((s) => s.tipoTurno === 'NOCHE_18_24').length;
   const madrugadaCount = unsettledShifts.filter((s) => s.tipoTurno === 'MADRUGADA_00_06').length;
@@ -974,6 +981,298 @@ export const calculateCourierSettlement = ({ shifts = [], orders = [], courierId
     totalPagarDomisExtra,
     totalPagar,
     efectivoRecaudadoReferencia
+  };
+};
+
+const getBogotaDayStartMs = (dateKey) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateKey || ''))) return NaN;
+  return new Date(`${dateKey}T00:00:00-05:00`).getTime();
+};
+
+const getWeekdayKeyForDateKey = (dateKey) => {
+  const noonUtc = new Date(`${dateKey}T12:00:00Z`);
+  if (Number.isNaN(noonUtc.getTime())) return 'lunes';
+  const map = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'];
+  return map[noonUtc.getUTCDay()] || 'lunes';
+};
+
+export const parseScheduleTimeRange = (rawValue) => {
+  const raw = String(rawValue ?? '').trim();
+  if (!raw || isRestOrEmptyScheduleValue(raw)) return null;
+  const match = raw.match(/(\d{1,2}):(\d{2})\s*(?:[-–—]|a)\s*(\d{1,2}):(\d{2})/i);
+  if (!match) return null;
+
+  const startH = Number(match[1]);
+  const startM = Number(match[2]);
+  const endH = Number(match[3]);
+  const endM = Number(match[4]);
+
+  if (
+    !Number.isFinite(startH) ||
+    !Number.isFinite(startM) ||
+    !Number.isFinite(endH) ||
+    !Number.isFinite(endM) ||
+    startH < 0 ||
+    startH > 23 ||
+    startM < 0 ||
+    startM > 59 ||
+    endH < 0 ||
+    endH > 24 ||
+    endM < 0 ||
+    endM > 59 ||
+    (endH === 24 && endM > 0)
+  ) {
+    return null;
+  }
+
+  const startMinutes = startH * 60 + startM;
+  // Treat e.g. 16:00 - 23:59 as 16:00 - 24:00 (8h) and 14:00 - 17:59 as 14:00 - 18:00 (4h)
+  let endMinutes = endM === 59 && startM === 0 ? endH * 60 + 60 : endH * 60 + endM;
+  let crossesMidnight = false;
+  if (endMinutes <= startMinutes) {
+    endMinutes += 1440;
+    crossesMidnight = true;
+  }
+  const durationMinutes = endMinutes - startMinutes;
+  if (durationMinutes <= 0) return null;
+
+  return {
+    startMinutes,
+    endMinutes,
+    durationMinutes,
+    durationHours: durationMinutes / 60,
+    crossesMidnight,
+    rawLabel: raw
+  };
+};
+
+const buildScheduleWindow = (dateKey, parsed) => {
+  const dayStartMs = getBogotaDayStartMs(dateKey);
+  if (!parsed || !Number.isFinite(dayStartMs)) {
+    return { windowStartMs: null, windowEndMs: null };
+  }
+  return {
+    windowStartMs: dayStartMs + parsed.startMinutes * 60000,
+    windowEndMs: dayStartMs + parsed.endMinutes * 60000
+  };
+};
+
+const lookupScheduleCell = (schedules, uid, dateKey) => {
+  const noonDate = new Date(`${dateKey}T12:00:00Z`);
+  if (Number.isNaN(noonDate.getTime())) {
+    return { weekStart: '', weekdayKey: '', fechaClave: dateKey, rawValue: '', parsed: null };
+  }
+  const weekStart = getScheduleWeekStart(noonDate);
+  const weekdayKey = getWeekdayKeyForDateKey(dateKey);
+  const doc = (Array.isArray(schedules) ? schedules : []).find(
+    (s) => s?.uid === uid && s?.weekStart === weekStart
+  );
+  const rawValue = String(doc?.dias?.[weekdayKey] ?? '').trim();
+  const parsed = parseScheduleTimeRange(rawValue);
+  return {
+    weekStart,
+    weekdayKey,
+    fechaClave: dateKey,
+    rawValue,
+    parsed,
+    ...buildScheduleWindow(dateKey, parsed)
+  };
+};
+
+export const findScheduledShiftForDate = ({ schedules = [], uid, fechaClave, inicioAt } = {}) => {
+  const resolvedDateKey =
+    fechaClave && /^\d{4}-\d{2}-\d{2}$/.test(String(fechaClave))
+      ? String(fechaClave)
+      : inicioAt
+        ? getBogotaDateKey(new Date(inicioAt))
+        : getBogotaDateKey(new Date());
+
+  const inicioMs = inicioAt ? new Date(inicioAt).getTime() : NaN;
+
+  // Check if an early-morning clock-in actually belongs to the previous day's overnight shift
+  if (Number.isFinite(inicioMs)) {
+    const prevDateKey = addDaysToDateKey(resolvedDateKey, -1);
+    const prevCell = lookupScheduleCell(schedules, uid, prevDateKey);
+    if (
+      prevCell.parsed?.crossesMidnight &&
+      Number.isFinite(prevCell.windowStartMs) &&
+      Number.isFinite(prevCell.windowEndMs) &&
+      inicioMs >= prevCell.windowStartMs &&
+      inicioMs < prevCell.windowEndMs
+    ) {
+      return prevCell;
+    }
+  }
+
+  return lookupScheduleCell(schedules, uid, resolvedDateKey);
+};
+
+export const evaluateDispatcherShift = ({
+  shift,
+  schedules = [],
+  hourlyRate = DEFAULT_DISPATCHER_HOURLY_RATE,
+  nowDate = new Date()
+} = {}) => {
+  const safeShift = shift || {};
+  const effectiveRate =
+    Number(safeShift.tarifaHora) > 0
+      ? Number(safeShift.tarifaHora)
+      : Number(hourlyRate) >= 0 && Number.isFinite(Number(hourlyRate))
+        ? Number(hourlyRate)
+        : DEFAULT_DISPATCHER_HOURLY_RATE;
+
+  const inicioMs = safeShift.inicioAt ? new Date(safeShift.inicioAt).getTime() : NaN;
+  const isActive = safeShift.estado === 'ACTIVO' || !safeShift.finAt;
+  const finMs = isActive
+    ? nowDate instanceof Date
+      ? nowDate.getTime()
+      : Date.now()
+    : new Date(safeShift.finAt).getTime();
+
+  const workedMs =
+    Number.isFinite(inicioMs) && Number.isFinite(finMs) && finMs > inicioMs ? finMs - inicioMs : 0;
+  const horasTrabajadas = workedMs / 3600000;
+
+  let scheduleMatch = findScheduledShiftForDate({
+    schedules,
+    uid: safeShift.domiciliarioId,
+    fechaClave: safeShift.fechaClave,
+    inicioAt: safeShift.inicioAt
+  });
+
+  // Fallback to horarioProgramado captured on the shift if Malla cell is missing
+  if (!scheduleMatch.parsed && safeShift.horarioProgramado) {
+    const fallbackParsed = parseScheduleTimeRange(safeShift.horarioProgramado);
+    if (fallbackParsed) {
+      const dateKey =
+        safeShift.fechaClave ||
+        (safeShift.inicioAt ? getBogotaDateKey(new Date(safeShift.inicioAt)) : getBogotaDateKey(nowDate));
+      scheduleMatch = {
+        ...scheduleMatch,
+        fechaClave: dateKey,
+        rawValue: String(safeShift.horarioProgramado).trim(),
+        parsed: fallbackParsed,
+        ...buildScheduleWindow(dateKey, fallbackParsed)
+      };
+    }
+  }
+
+  const hasSchedule = Boolean(
+    scheduleMatch.parsed &&
+      Number.isFinite(scheduleMatch.windowStartMs) &&
+      Number.isFinite(scheduleMatch.windowEndMs)
+  );
+
+  let horasProgramadas = 0;
+  let horasPagables = 0;
+  let minutosTarde = 0;
+  let minutosSalidaAnticipada = 0;
+  let minutosFueraHorario = 0;
+  let cumplimiento = 'SIN_MALLA';
+
+  if (hasSchedule) {
+    horasProgramadas = scheduleMatch.parsed.durationHours;
+    const overlapStart = Math.max(inicioMs, scheduleMatch.windowStartMs);
+    const overlapEnd = Math.min(finMs, scheduleMatch.windowEndMs);
+    const payableMs =
+      Number.isFinite(overlapStart) && Number.isFinite(overlapEnd) && overlapEnd > overlapStart
+        ? overlapEnd - overlapStart
+        : 0;
+
+    horasPagables = payableMs / 3600000;
+    minutosTarde =
+      Number.isFinite(inicioMs) && inicioMs > scheduleMatch.windowStartMs
+        ? Math.round((inicioMs - scheduleMatch.windowStartMs) / 60000)
+        : 0;
+    minutosSalidaAnticipada =
+      !isActive && Number.isFinite(finMs) && finMs < scheduleMatch.windowEndMs
+        ? Math.round((scheduleMatch.windowEndMs - finMs) / 60000)
+        : 0;
+    minutosFueraHorario = Math.max(0, Math.round((workedMs - payableMs) / 60000));
+
+    if (isActive) {
+      cumplimiento = 'EN_CURSO';
+    } else if (minutosTarde <= 1 && minutosSalidaAnticipada <= 1 && horasPagables >= horasProgramadas - 1 / 60) {
+      cumplimiento = 'CUMPLIDO';
+      // Snap to exact scheduled duration within 1-minute grace tolerance
+      horasPagables = horasProgramadas;
+    } else {
+      cumplimiento = 'INCOMPLETO';
+    }
+  } else if (isActive) {
+    cumplimiento = 'SIN_MALLA';
+  }
+
+  const valorCalculado = Math.round(horasPagables * effectiveRate);
+
+  return {
+    shift: safeShift,
+    isActive,
+    tarifaHora: effectiveRate,
+    horarioProgramado: scheduleMatch.rawValue || '',
+    fechaClave: scheduleMatch.fechaClave || safeShift.fechaClave || '',
+    windowStartMs: scheduleMatch.windowStartMs ?? null,
+    windowEndMs: scheduleMatch.windowEndMs ?? null,
+    horasTrabajadas: Math.round(horasTrabajadas * 100) / 100,
+    horasProgramadas: Math.round(horasProgramadas * 100) / 100,
+    horasPagables: Math.round(horasPagables * 100) / 100,
+    minutosTarde,
+    minutosSalidaAnticipada,
+    minutosFueraHorario,
+    cumplimiento,
+    valorCalculado
+  };
+};
+
+export const calculateDispatcherSettlement = ({
+  shifts = [],
+  schedules = [],
+  dispatcherId,
+  hourlyRate = DEFAULT_DISPATCHER_HOURLY_RATE,
+  nowDate = new Date()
+} = {}) => {
+  const unsettledShifts = (Array.isArray(shifts) ? shifts : [])
+    .filter(
+      (s) =>
+        s.domiciliarioId === dispatcherId &&
+        s.tipoTurno === DISPATCHER_SHIFT_TYPE &&
+        s.estado !== 'LIQUIDADO' &&
+        !s.liquidacionId
+    )
+    .sort((a, b) => new Date(b.inicioAt || 0) - new Date(a.inicioAt || 0));
+
+  const evaluatedShifts = unsettledShifts.map((shift) =>
+    evaluateDispatcherShift({ shift, schedules, hourlyRate, nowDate })
+  );
+
+  const activeShifts = evaluatedShifts.filter((item) => item.isActive);
+  const settleableShifts = evaluatedShifts.filter((item) => !item.isActive);
+
+  const totalHorasTrabajadas =
+    Math.round(settleableShifts.reduce((sum, item) => sum + item.horasTrabajadas, 0) * 100) / 100;
+  const totalHorasProgramadas =
+    Math.round(settleableShifts.reduce((sum, item) => sum + item.horasProgramadas, 0) * 100) / 100;
+  const totalHorasPagables =
+    Math.round(settleableShifts.reduce((sum, item) => sum + item.horasPagables, 0) * 100) / 100;
+  const totalPagar = settleableShifts.reduce((sum, item) => sum + item.valorCalculado, 0);
+
+  const cumplidosCount = settleableShifts.filter((item) => item.cumplimiento === 'CUMPLIDO').length;
+  const incompletosCount = settleableShifts.filter((item) => item.cumplimiento === 'INCOMPLETO').length;
+  const sinMallaCount = settleableShifts.filter((item) => item.cumplimiento === 'SIN_MALLA').length;
+
+  return {
+    unsettledShifts,
+    evaluatedShifts,
+    activeShifts,
+    settleableShifts,
+    totalHorasTrabajadas,
+    totalHorasProgramadas,
+    totalHorasPagables,
+    totalPagar,
+    cumplidosCount,
+    incompletosCount,
+    sinMallaCount,
+    enCursoCount: activeShifts.length
   };
 };
 

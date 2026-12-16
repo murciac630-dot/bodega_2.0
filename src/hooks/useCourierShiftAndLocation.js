@@ -44,7 +44,12 @@ export function useCourierShiftAndLocation({
   const activeShift = useMemo(() => {
     if (!isDomiciliario || !activeOperator) return null;
     return (
-      shifts.find((s) => s.domiciliarioId === activeOperator.id && s.estado === 'ACTIVO') || null
+      shifts.find(
+        (s) =>
+          s.domiciliarioId === activeOperator.id &&
+          s.tipoTurno !== 'DESPACHADOR_HORAS' &&
+          s.estado === 'ACTIVO'
+      ) || null
     );
   }, [shifts, isDomiciliario, activeOperator]);
 

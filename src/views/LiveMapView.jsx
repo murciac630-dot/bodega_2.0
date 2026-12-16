@@ -119,7 +119,12 @@ export default function LiveMapView({
   const activeShiftByCourier = useMemo(() => {
     const map = new Map();
     for (const shift of Array.isArray(shifts) ? shifts : []) {
-      if (shift?.estado === 'ACTIVO' && shift.domiciliarioId && !map.has(shift.domiciliarioId)) {
+      if (
+        shift?.estado === 'ACTIVO' &&
+        shift.tipoTurno !== 'DESPACHADOR_HORAS' &&
+        shift.domiciliarioId &&
+        !map.has(shift.domiciliarioId)
+      ) {
         map.set(shift.domiciliarioId, shift);
       }
     }
