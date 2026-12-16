@@ -311,18 +311,29 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
     const utilidad = Number(m.montoUtilidad) || 0;
 
     if (m.tipo === 'VENTA' || m.tipo === 'ABONO_CLIENTE') {
-      ingresosRecaudados += monto;
+      const isFavorTransfer = m.tipo === 'ABONO_CLIENTE' && m.medioPago === 'Saldo a Favor';
+      if (!isFavorTransfer) {
+        ingresosRecaudados += monto;
+      }
       fondoReposicion += reposicion;
       bolsaOperativa += operativo;
       bolsaUtilidades += utilidad;
-      if (hasExplicitDeltas(m)) {
-        recaudoEfectivo += Number(m.deltaEfectivo) || 0;
-        recaudoTransferencia += Number(m.deltaTransferencia) || 0;
-        recaudoDatafono += Number(m.deltaDatafono) || 0;
-      } else {
-        if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
-        if (m.medioPago === 'Transferencia') recaudoTransferencia += monto;
-        if (m.medioPago === 'Datáfono') recaudoDatafono += monto;
+      if (!isFavorTransfer) {
+        if (hasExplicitDeltas(m)) {
+          recaudoEfectivo += Number(m.deltaEfectivo) || 0;
+          recaudoTransferencia += Number(m.deltaTransferencia) || 0;
+          recaudoDatafono += Number(m.deltaDatafono) || 0;
+        } else {
+          if (m.medioPago === 'Efectivo') recaudoEfectivo += monto;
+          if (
+            m.medioPago === 'Transferencia' ||
+            m.medioPago === 'Nequi / Daviplata' ||
+            m.medioPago === 'Otro medio digital'
+          ) {
+            recaudoTransferencia += monto;
+          }
+          if (m.medioPago === 'Datáfono') recaudoDatafono += monto;
+        }
       }
     } else if (m.tipo === 'SALDO_A_FAVOR') {
       ingresosRecaudados += monto;
@@ -2297,6 +2308,265 @@ export const parseQuantityInput = (raw, { allowZero = false, decimals = 3 } = {}
 export const formatQuantity = (value, decimals = 3) => {
   const rounded = roundQuantity(value, decimals);
   return String(rounded);
+};
+
+export const CREDIT_ABONO_PAYMENT_METHODS = [
+  'Efectivo',
+  'Transferencia',
+  'Datáfono',
+  'Nequi / Daviplata',
+  'Otro medio digital'
+];
+
+export const isDigitalPaymentMethod = (method) => {
+  const clean = String(method || '').trim();
+  return Boolean(clean && clean !== 'Efectivo' && clean !== 'Saldo a Favor' && clean !== 'Crédito');
+};
+
+export const allocateSurplusToClientAccounts = ({
+  surplus = 0,
+  currentCxC = 0,
+  currentSaldoAFavor = 0
+} = {}) => {
+  const cleanSurplus = Math.max(0, Math.round(Number(surplus) || 0));
+  const cleanCxC = Math.max(0, Math.round(Number(currentCxC) || 0));
+  const cleanFavor = Math.max(0, Math.round(Number(currentSaldoAFavor) || 0));
+  const appliedToCxC = Math.min(cleanCxC, cleanSurplus);
+  const remainingToFavor = cleanSurplus - appliedToCxC;
+  return {
+    appliedToCxC,
+    remainingToFavor,
+    nextCxC: cleanCxC - appliedToCxC,
+    nextSaldoAFavor: cleanFavor + remainingToFavor
+  };
+};
+
+export const buildSupplierSalesReport = ({
+  suppliers = [],
+  products = [],
+  orders = [],
+  movements = [],
+  periodFilter = 'ALL'
+} = {}) => {
+  const suppliersById = new Map(suppliers.map((s) => [s.id, s]));
+  const productsById = new Map(products.map((p) => [p.id, p]));
+
+  // Map linked abonos by purchase movement ID
+  const salesAbonosByPurchaseId = new Map();
+  const totalAbonosByPurchaseId = new Map();
+  for (const m of movements) {
+    if (m.tipo !== 'ABONO_PROVEEDOR') continue;
+    const purchaseId = m.compraReferenciaId || null;
+    if (!purchaseId) continue;
+    const amt = Math.max(0, Math.round(Number(m.monto) || 0));
+    totalAbonosByPurchaseId.set(purchaseId, (totalAbonosByPurchaseId.get(purchaseId) || 0) + amt);
+    if (m.origenAbono === 'INFORME_VENTAS') {
+      salesAbonosByPurchaseId.set(purchaseId, (salesAbonosByPurchaseId.get(purchaseId) || 0) + amt);
+    }
+  }
+
+  // Extract supplier purchases (both Crédito and Contado) sorted chronologically (oldest first for FIFO)
+  const rawPurchases = movements
+    .filter((m) => m.tipo === 'COMPRA_CREDITO' || m.tipo === 'COMPRA_PROVEEDOR')
+    .sort((a, b) => new Date(a.fecha || 0).getTime() - new Date(b.fecha || 0).getTime());
+
+  const purchases = rawPurchases.map((m) => {
+    const product = productsById.get(m.productoId) || null;
+    const supplier = suppliersById.get(m.proveedorId) || null;
+    const qty = roundQuantity(m.cantidad || 0);
+    const inferredCost =
+      Math.round(Number(m.valorTotalCompra) || 0) ||
+      Math.round(Number(m.monto) || 0) ||
+      Math.round((Number(m.costoUnitarioCompra ?? product?.costo) || 0) * qty);
+    const valorTotalCompra = Math.max(0, inferredCost);
+    const isCredit = m.tipo === 'COMPRA_CREDITO';
+    const linkedPaid = totalAbonosByPurchaseId.get(m.id) || 0;
+    const storedPaid = Math.max(0, Math.round(Number(m.montoAbonadoCompra) || 0));
+    const montoAbonadoCompra = isCredit
+      ? Math.min(valorTotalCompra, Math.max(storedPaid, linkedPaid))
+      : valorTotalCompra;
+    const storedPending =
+      typeof m.saldoPendienteCompra === 'number'
+        ? Math.max(0, Math.round(m.saldoPendienteCompra))
+        : Math.max(0, valorTotalCompra - montoAbonadoCompra);
+    const saldoPendienteCompra = isCredit
+      ? Math.min(storedPending, Math.max(0, valorTotalCompra - montoAbonadoCompra))
+      : 0;
+    const costoUnitarioCompra =
+      Number(m.costoUnitarioCompra) > 0
+        ? Math.round(Number(m.costoUnitarioCompra))
+        : qty > 0
+          ? Math.round(valorTotalCompra / qty)
+          : Math.round(Number(product?.costo) || 0);
+
+    return {
+      id: m.id,
+      consecutivo: m.consecutivo || m.id,
+      fecha: m.fecha || '',
+      tipo: m.tipo,
+      esCredito: isCredit,
+      proveedorId: m.proveedorId || '',
+      proveedorNombre: supplier?.nombre || m.proveedorNombre || 'Proveedor',
+      supplierCxP: Math.max(0, Math.round(Number(supplier?.saldoCxP) || 0)),
+      productoId: m.productoId || '',
+      productoNombre: product?.nombre || m.productoNombre || 'Producto',
+      productoSku: product?.sku || '',
+      cantidad: qty,
+      costoUnitarioCompra,
+      valorTotalCompra,
+      montoAbonadoCompra,
+      montoAbonadoDesdeVentas: Math.max(
+        Math.round(Number(m.montoAbonadoDesdeVentas) || 0),
+        salesAbonosByPurchaseId.get(m.id) || 0
+      ),
+      saldoPendienteCompra
+    };
+  });
+
+  // Collect all valid non-annulled sales sorted chronologically
+  const validOrders = orders
+    .filter((o) => o && o.estado !== 'Anulado')
+    .sort((a, b) => new Date(a.fecha || 0).getTime() - new Date(b.fecha || 0).getTime());
+
+  // Period sales aggregated by productId (for the full sales report table)
+  const periodProductSalesMap = new Map();
+  for (const order of validOrders) {
+    if (periodFilter && periodFilter !== 'ALL' && !isWithinPeriod(order.fecha, periodFilter)) {
+      continue;
+    }
+    for (const item of order.items || []) {
+      if (!item || !item.productId) continue;
+      const qty = roundQuantity(item.cantidad || 0);
+      if (qty <= 0) continue;
+      const product = productsById.get(item.productId) || null;
+      const unitPrice = Number(item.precioUnitario) || 0;
+      const unitCost =
+        Number(item.costoUnitario) > 0 ? Number(item.costoUnitario) : Number(product?.costo) || 0;
+      const ventaLine = Math.round(unitPrice * qty);
+      const costoLine = Math.round(unitCost * qty);
+      const prev = periodProductSalesMap.get(item.productId) || {
+        productId: item.productId,
+        nombre: product?.nombre || item.nombre || 'Producto',
+        sku: product?.sku || '',
+        esManual: Boolean(item.esManual),
+        cantidadVendida: 0,
+        ventaTotal: 0,
+        costoVendido: 0
+      };
+      periodProductSalesMap.set(item.productId, {
+        ...prev,
+        cantidadVendida: roundQuantity(prev.cantidadVendida + qty),
+        ventaTotal: prev.ventaTotal + ventaLine,
+        costoVendido: prev.costoVendido + costoLine
+      });
+    }
+  }
+
+  // FIFO allocation of post-purchase sales cost to credit purchases of the same product
+  const creditPurchasesByProduct = new Map();
+  for (const p of purchases) {
+    if (!p.esCredito || !p.productoId) continue;
+    const list = creditPurchasesByProduct.get(p.productoId) || [];
+    list.push({
+      ...p,
+      cantidadVendidaDesdeCompra: 0,
+      ventaTotalDesdeCompra: 0,
+      costoVendidoDesdeCompra: 0,
+      disponibleParaAbonar: 0
+    });
+    creditPurchasesByProduct.set(p.productoId, list);
+  }
+
+  for (const [productId, prodPurchases] of creditPurchasesByProduct.entries()) {
+    const product = productsById.get(productId) || null;
+    // Track remaining sales capacity per purchase (up to purchase valorTotalCompra)
+    const remainingCapacity = prodPurchases.map((p) => p.valorTotalCompra);
+
+    for (const order of validOrders) {
+      const orderTs = new Date(order.fecha || 0).getTime();
+      for (const item of order.items || []) {
+        if (!item || item.productId !== productId) continue;
+        const qty = roundQuantity(item.cantidad || 0);
+        if (qty <= 0) continue;
+        const unitCost =
+          Number(item.costoUnitario) > 0 ? Number(item.costoUnitario) : Number(product?.costo) || 0;
+        const unitPrice = Number(item.precioUnitario) || 0;
+        let remainingCost = Math.round(unitCost * qty);
+        let remainingQty = qty;
+        let remainingSale = Math.round(unitPrice * qty);
+
+        for (let i = 0; i < prodPurchases.length && remainingCost > 0; i += 1) {
+          const purchase = prodPurchases[i];
+          const purchaseTs = new Date(purchase.fecha || 0).getTime();
+          if (orderTs < purchaseTs) continue;
+          const cap = remainingCapacity[i];
+          if (cap <= 0) continue;
+          const allocCost = Math.min(cap, remainingCost);
+          const ratio = remainingCost > 0 ? allocCost / remainingCost : 0;
+          const allocQty = roundQuantity(remainingQty * ratio);
+          const allocSale = Math.round(remainingSale * ratio);
+
+          purchase.costoVendidoDesdeCompra += allocCost;
+          purchase.cantidadVendidaDesdeCompra = roundQuantity(
+            purchase.cantidadVendidaDesdeCompra + allocQty
+          );
+          purchase.ventaTotalDesdeCompra += allocSale;
+          remainingCapacity[i] -= allocCost;
+          remainingCost -= allocCost;
+          remainingQty = roundQuantity(remainingQty - allocQty);
+          remainingSale -= allocSale;
+        }
+      }
+    }
+
+    for (const purchase of prodPurchases) {
+      const periodStats = periodProductSalesMap.get(productId);
+      purchase.cantidadVendidaPeriodo = periodStats?.cantidadVendida || 0;
+      purchase.ventaTotalPeriodo = periodStats?.ventaTotal || 0;
+      purchase.costoVendidoPeriodo = periodStats?.costoVendido || 0;
+
+      const earnedUnpaid = Math.max(
+        0,
+        purchase.costoVendidoDesdeCompra - purchase.montoAbonadoCompra
+      );
+      const effectivePending = Math.min(purchase.saldoPendienteCompra, purchase.supplierCxP);
+      purchase.saldoEfectivoPendiente = effectivePending;
+      purchase.disponibleParaAbonar = Math.min(effectivePending, earnedUnpaid);
+      purchase.porcentajeCostoSobreVenta =
+        purchase.ventaTotalDesdeCompra > 0
+          ? Math.round((purchase.costoVendidoDesdeCompra / purchase.ventaTotalDesdeCompra) * 1000) /
+            10
+          : 0;
+    }
+  }
+
+  const activeCreditPurchases = [...creditPurchasesByProduct.values()]
+    .flat()
+    .filter((p) => p.saldoEfectivoPendiente > 0)
+    .sort((a, b) => b.disponibleParaAbonar - a.disponibleParaAbonar || b.saldoEfectivoPendiente - a.saldoEfectivoPendiente);
+
+  const allProductSales = [...periodProductSalesMap.values()]
+    .map((row) => {
+      const linkedPurchases = (creditPurchasesByProduct.get(row.productId) || []).filter(
+        (p) => p.saldoEfectivoPendiente > 0
+      );
+      const primaryCredit =
+        linkedPurchases.find((p) => p.disponibleParaAbonar > 0) || linkedPurchases[0] || null;
+      return {
+        ...row,
+        porcentajeCostoSobreVenta:
+          row.ventaTotal > 0 ? Math.round((row.costoVendido / row.ventaTotal) * 1000) / 10 : 0,
+        creditPurchasesCount: linkedPurchases.length,
+        primaryCredit
+      };
+    })
+    .sort((a, b) => b.costoVendido - a.costoVendido || b.ventaTotal - a.ventaTotal);
+
+  return {
+    purchases: [...purchases].reverse(),
+    activeCreditPurchases,
+    allProductSales
+  };
 };
 
 

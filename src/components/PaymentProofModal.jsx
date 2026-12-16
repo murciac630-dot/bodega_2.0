@@ -6,7 +6,13 @@ import { formatDateTime, formatFirestoreError } from '../utils';
 import { isValidProofDataUrl } from '../utils/imageProof';
 import { Modal } from './ui';
 
-export default function PaymentProofModal({ isOpen, onClose, order, showToast }) {
+export default function PaymentProofModal({
+  isOpen,
+  onClose,
+  order,
+  entityLabel = 'Cliente',
+  showToast
+}) {
   const [proof, setProof] = useState(null);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
@@ -28,7 +34,7 @@ export default function PaymentProofModal({ isOpen, onClose, order, showToast })
       .then((snap) => {
         if (cancelled) return;
         if (!snap.exists()) {
-          setErrorMsg('No se encontró soporte fotográfico registrado para este pedido.');
+          setErrorMsg('No se encontró soporte fotográfico registrado para este registro.');
           setLoading(false);
           return;
         }
@@ -66,8 +72,14 @@ export default function PaymentProofModal({ isOpen, onClose, order, showToast })
       <div className="space-y-4">
         <div className="bg-[#161a38] border border-purple-500/20 rounded-xl p-3 text-xs text-slate-300 space-y-1">
           <p>
-            <strong className="text-white">Cliente:</strong> {order.clienteNombre || 'Mostrador'}
+            <strong className="text-white">{order.entityLabel || entityLabel}:</strong>{' '}
+            {order.clienteNombre || 'Mostrador'}
           </p>
+          {order.medioPago && (
+            <p>
+              <strong className="text-white">Medio de pago:</strong> {order.medioPago}
+            </p>
+          )}
           {proof && (
             <p>
               <strong className="text-white">Subido por:</strong> {proof.subidoPor || '-'} ·{' '}

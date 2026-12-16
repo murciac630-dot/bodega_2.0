@@ -1138,11 +1138,16 @@ export default function App() {
               <DashboardView
                 kpis={kpis}
                 orders={filteredOrders}
+                allOrders={orders}
                 products={products}
+                suppliers={suppliers}
+                movements={movements}
                 periodFilter={periodFilter}
                 setPeriodFilter={setPeriodFilter}
                 onExportCSV={handleExportCSV}
                 config={config}
+                activeOperator={activeOperator}
+                showToast={showToast}
               />
             </Suspense>
           </ViewErrorBoundary>

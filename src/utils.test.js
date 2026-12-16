@@ -1,15 +1,18 @@
 import { describe, expect, it } from 'vitest';
 import {
   APP_VERSION,
+  CREDIT_ABONO_PAYMENT_METHODS,
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_INACTIVITY_MINUTES,
   addDaysToDateKey,
+  allocateSurplusToClientAccounts,
   buildClientCreditStatement,
   buildClientWhatsAppChatUrl,
   buildCsvContent,
   buildEditedMovementPayload,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
+  buildSupplierSalesReport,
   buildWhatsAppAccountStatementText,
   buildWhatsAppReceiptText,
   buildWhatsAppUrl,
@@ -42,6 +45,7 @@ import {
   getOrderPaymentBreakdown,
   getScheduleDays,
   getScheduleWeekStart,
+  isDigitalPaymentMethod,
   isShiftPastAssignedSchedule,
   isWithinPeriod,
   nextConsecutivo,
@@ -55,6 +59,7 @@ import {
   validateBulkImportRows
 } from './utils';
 import { buildActivityLogPayload, getDispatchCenter } from './utils/activityLog';
+import { buildSafePngFilename } from './utils/exportPng';
 import { isValidProofDataUrl } from './utils/imageProof';
 
 describe('calcularRepartoFinanciero', () => {
@@ -1662,6 +1667,190 @@ describe('cantidades decimales (roundQuantity, parseQuantityInput, formatQuantit
     expect(res.toCreate[0].minStock).toBe(1.5);
   });
 });
+
+describe('medios digitales en abonos, aplicación de saldo a favor a CxC e informe de ventas a proveedores', () => {
+  it('identifica medios digitales que requieren soporte obligatorio de pago', () => {
+    expect(CREDIT_ABONO_PAYMENT_METHODS).toContain('Efectivo');
+    expect(CREDIT_ABONO_PAYMENT_METHODS).toContain('Transferencia');
+    expect(CREDIT_ABONO_PAYMENT_METHODS).toContain('Nequi / Daviplata');
+    expect(isDigitalPaymentMethod('Efectivo')).toBe(false);
+    expect(isDigitalPaymentMethod('Saldo a Favor')).toBe(false);
+    expect(isDigitalPaymentMethod('Crédito')).toBe(false);
+    expect(isDigitalPaymentMethod('Transferencia')).toBe(true);
+    expect(isDigitalPaymentMethod('Datáfono')).toBe(true);
+    expect(isDigitalPaymentMethod('Nequi / Daviplata')).toBe(true);
+    expect(isDigitalPaymentMethod('Otro medio digital')).toBe(true);
+  });
+
+  it('abona primero el excedente a CxC pendiente y deja solo el sobrante en saldo a favor', () => {
+    expect(
+      allocateSurplusToClientAccounts({ surplus: 20000, currentCxC: 50000, currentSaldoAFavor: 0 })
+    ).toEqual({
+      appliedToCxC: 20000,
+      remainingToFavor: 0,
+      nextCxC: 30000,
+      nextSaldoAFavor: 0
+    });
+
+    expect(
+      allocateSurplusToClientAccounts({ surplus: 65000, currentCxC: 50000, currentSaldoAFavor: 5000 })
+    ).toEqual({
+      appliedToCxC: 50000,
+      remainingToFavor: 15000,
+      nextCxC: 0,
+      nextSaldoAFavor: 20000
+    });
+
+    expect(
+      allocateSurplusToClientAccounts({ surplus: 12000, currentCxC: 0, currentSaldoAFavor: 3000 })
+    ).toEqual({
+      appliedToCxC: 0,
+      remainingToFavor: 12000,
+      nextCxC: 0,
+      nextSaldoAFavor: 15000
+    });
+  });
+
+  it('no duplica recaudo cuando ABONO_CLIENTE viene de Saldo a Favor y clasifica medios digitales', () => {
+    const kpi = computeFinancialKpis(
+      [
+        {
+          tipo: 'SALDO_A_FAVOR',
+          monto: 20000,
+          costoReposicion: 0,
+          montoOperativo: 0,
+          montoUtilidad: 0,
+          medioPago: 'Efectivo'
+        },
+        {
+          tipo: 'ABONO_CLIENTE',
+          monto: 20000,
+          costoReposicion: 14000,
+          montoOperativo: 3600,
+          montoUtilidad: 2400,
+          medioPago: 'Saldo a Favor'
+        },
+        {
+          tipo: 'ABONO_CLIENTE',
+          monto: 30000,
+          costoReposicion: 21000,
+          montoOperativo: 5400,
+          montoUtilidad: 3600,
+          medioPago: 'Nequi / Daviplata'
+        }
+      ],
+      [],
+      []
+    );
+    expect(kpi.ingresosRecaudados).toBe(50000);
+    expect(kpi.recaudoEfectivo).toBe(20000);
+    expect(kpi.recaudoTransferencia).toBe(30000);
+    expect(kpi.fondoReposicion).toBe(35000);
+    expect(kpi.bolsaOperativa).toBe(9000);
+    expect(kpi.bolsaUtilidades).toBe(6000);
+  });
+
+  it('calcula costo x cantidad vendida con FIFO y descuenta abonos previos en informe a proveedores', () => {
+    const suppliers = [{ id: 'sup1', nombre: 'Lab Norte', saldoCxP: 80000 }];
+    const products = [
+      { id: 'prod1', sku: 'MED-1', nombre: 'Vitamina D', costo: 10000, precio: 18000 }
+    ];
+    const movements = [
+      {
+        id: 'buy1',
+        consecutivo: 'MOV-BUY1',
+        tipo: 'COMPRA_CREDITO',
+        fecha: '2026-12-01T10:00:00Z',
+        proveedorId: 'sup1',
+        productoId: 'prod1',
+        cantidad: 5,
+        valorTotalCompra: 50000,
+        costoUnitarioCompra: 10000,
+        saldoPendienteCompra: 30000,
+        montoAbonadoCompra: 20000
+      },
+      {
+        id: 'buy2',
+        consecutivo: 'MOV-BUY2',
+        tipo: 'COMPRA_CREDITO',
+        fecha: '2026-12-05T10:00:00Z',
+        proveedorId: 'sup1',
+        productoId: 'prod1',
+        cantidad: 5,
+        valorTotalCompra: 50000,
+        costoUnitarioCompra: 10000,
+        saldoPendienteCompra: 50000,
+        montoAbonadoCompra: 0
+      },
+      {
+        id: 'abono1',
+        tipo: 'ABONO_PROVEEDOR',
+        fecha: '2026-12-03T10:00:00Z',
+        proveedorId: 'sup1',
+        compraReferenciaId: 'buy1',
+        origenAbono: 'INFORME_VENTAS',
+        monto: 20000
+      }
+    ];
+    const orders = [
+      // Venta antes de la compra -> no cuenta para la compra a crédito
+      {
+        id: 'ord0',
+        estado: 'Entregado',
+        fecha: '2026-11-30T10:00:00Z',
+        items: [{ productId: 'prod1', nombre: 'Vitamina D', cantidad: 2, costoUnitario: 10000, precioUnitario: 18000 }]
+      },
+      // Venta de 6 unidades después de ambas compras (costo total vendido = 60.000)
+      {
+        id: 'ord1',
+        estado: 'Entregado',
+        fecha: '2026-12-06T12:00:00Z',
+        items: [{ productId: 'prod1', nombre: 'Vitamina D', cantidad: 6, costoUnitario: 10000, precioUnitario: 18000 }]
+      },
+      // Pedido anulado -> se ignora
+      {
+        id: 'ord2',
+        estado: 'Anulado',
+        fecha: '2026-12-07T12:00:00Z',
+        items: [{ productId: 'prod1', nombre: 'Vitamina D', cantidad: 4, costoUnitario: 10000, precioUnitario: 18000 }]
+      }
+    ];
+
+    const report = buildSupplierSalesReport({
+      suppliers,
+      products,
+      orders,
+      movements,
+      periodFilter: 'ALL'
+    });
+
+    expect(report.activeCreditPurchases).toHaveLength(2);
+    const p1 = report.activeCreditPurchases.find((p) => p.id === 'buy1');
+    const p2 = report.activeCreditPurchases.find((p) => p.id === 'buy2');
+
+    // buy1: 50.000 de compra cubiertos por costo vendido (5 uds), ya se abonaron 20.000 -> quedan 30.000 disponibles
+    expect(p1.costoVendidoDesdeCompra).toBe(50000);
+    expect(p1.montoAbonadoCompra).toBe(20000);
+    expect(p1.saldoEfectivoPendiente).toBe(30000);
+    expect(p1.disponibleParaAbonar).toBe(30000);
+
+    // buy2: recibe el excedente FIFO de 1 unidad (10.000 de costo vendido), 0 abonados -> 10.000 disponibles
+    expect(p2.costoVendidoDesdeCompra).toBe(10000);
+    expect(p2.saldoEfectivoPendiente).toBe(50000);
+    expect(p2.disponibleParaAbonar).toBe(10000);
+  });
+
+  it('genera nombres de archivo PNG limpios y seguros para comprobantes y estados de cuenta', () => {
+    expect(buildSafePngFilename('Comprobante', 'DES-20261215-ABC')).toBe(
+      'Comprobante_DES-20261215-ABC.png'
+    );
+    expect(buildSafePngFilename('Estado de Cuenta', 'Andrés Núñez / #42')).toBe(
+      'Estado_de_Cuenta_Andres_Nunez_42.png'
+    );
+    expect(buildSafePngFilename('', '')).toBe('Comprobante.png');
+  });
+});
+
 
 
 

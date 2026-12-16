@@ -361,8 +361,7 @@ service cloud.firestore {
           )
           && (!('notasEntrega' in changed) || isValidOptionalString(d.get('notasEntrega', null), 500))
           && (!('observaciones' in changed) || isValidOptionalString(d.get('observaciones', null), 500))
-          && (!addingProof || hasPaymentProof(targetOrderId))
-          && (!isConfirming || resource.data.get('tipoEntrega', '') in ['DELIVERY_APP', 'RETIRO_BODEGA']);
+          && (!addingProof || hasPaymentProof(targetOrderId));
       }
 
       function courierDeliveryValid(targetOrderId, d) {
@@ -513,10 +512,14 @@ service cloud.firestore {
 
       function canDispatcherWriteProof(targetOrderId) {
         let orderPath = /databases/$(database)/documents/orders/$(targetOrderId);
+        let movPath = /databases/$(database)/documents/movements/$(targetOrderId);
         return (!exists(orderPath)
             && existsAfter(orderPath)
             && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid)
-          || (exists(orderPath) && dispatcherCanWriteOrderProof(orderPath));
+          || (exists(orderPath) && dispatcherCanWriteOrderProof(orderPath))
+          || (existsAfter(movPath)
+            && getAfter(movPath).data.get('tipo', '') == 'ABONO_CLIENTE'
+            && getAfter(movPath).data.get('rol', '') == 'Despachador');
       }
 
       function canWriteProof(targetOrderId) {

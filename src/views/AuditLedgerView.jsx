@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Download, Edit3, ShieldCheck, Trash2 } from 'lucide-react';
+import { Download, Edit3, Image as ImageIcon, ShieldCheck, Trash2 } from 'lucide-react';
 import { deleteDoc } from 'firebase/firestore';
 import EditMovementModal from '../components/EditMovementModal';
+import PaymentProofModal from '../components/PaymentProofModal';
 import { ConfirmModal } from '../components/ui';
 import { getDocRef } from '../firebase';
 import { formatCOP, formatDateTime, formatFirestoreError } from '../utils';
@@ -46,6 +47,7 @@ export default function AuditLedgerView({
   const [visibleLimit, setVisibleLimit] = useState(PAGE_SIZE);
   const [editTarget, setEditTarget] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
+  const [proofViewerRecord, setProofViewerRecord] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
   const canModify = isAdmin || activeOperator?.rol === 'Administrador';
@@ -196,6 +198,24 @@ export default function AuditLedgerView({
                   {canModify && (
                     <td className="p-3 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
+                        {m.tieneSoportePago && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setProofViewerRecord({
+                                id: m.soportePagoId || m.id,
+                                consecutivo: m.consecutivo || m.id,
+                                entityLabel: m.descripcion || m.tipo,
+                                medioPago: m.medioPago
+                              })
+                            }
+                            title="Ver soporte de pago"
+                            aria-label={`Ver soporte de pago ${m.consecutivo || m.id}`}
+                            className="p-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/30 border border-cyan-500/35 text-cyan-200 hover:text-white transition"
+                          >
+                            <ImageIcon className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => setEditTarget(m)}
@@ -257,6 +277,13 @@ export default function AuditLedgerView({
         }
         confirmLabel="Sí, eliminar"
         busy={deleting}
+      />
+
+      <PaymentProofModal
+        isOpen={!!proofViewerRecord}
+        onClose={() => setProofViewerRecord(null)}
+        order={proofViewerRecord}
+        showToast={showToast}
       />
     </div>
   );

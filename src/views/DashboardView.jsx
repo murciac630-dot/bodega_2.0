@@ -21,17 +21,23 @@ import {
   XAxis,
   YAxis
 } from 'recharts';
+import SupplierSalesReportSection from '../components/SupplierSalesReportSection';
 import { KpiCard } from '../components/ui';
 import { compareProductsBySkuAsc, formatCOP } from '../utils';
 
 export default function DashboardView({
   kpis,
   orders,
+  allOrders,
   products,
+  suppliers = [],
+  movements = [],
   periodFilter,
   setPeriodFilter,
   onExportCSV,
-  config
+  config,
+  activeOperator,
+  showToast
 }) {
   const lowStockProducts = useMemo(
     () =>
@@ -225,6 +231,18 @@ export default function DashboardView({
           )}
         </div>
       </div>
+
+      <SupplierSalesReportSection
+        suppliers={suppliers}
+        products={products}
+        orders={allOrders || orders}
+        movements={movements}
+        config={config}
+        activeOperator={activeOperator}
+        showToast={showToast}
+        periodFilter={periodFilter}
+        onPeriodChange={setPeriodFilter}
+      />
 
       {lowStockProducts.length > 0 && (
         <div className="bg-orange-500/10 border border-orange-500/30 rounded-2xl p-4">

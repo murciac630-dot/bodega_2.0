@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Copy, MessageCircle, Printer } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, ImageDown, MessageCircle, Printer } from 'lucide-react';
 import { Modal } from './ui';
 import {
   buildWhatsAppAccountStatementText,
@@ -8,6 +8,7 @@ import {
   formatCOP,
   formatDateTime
 } from '../utils';
+import { buildSafePngFilename, downloadElementAsPng } from '../utils/exportPng';
 
 const LOGO_RELATIVE_PATH = `${import.meta.env.BASE_URL || './'}assets/aistudio/logo_ferco_nobg.png`;
 
@@ -23,6 +24,8 @@ export default function AccountStatementModal({
   const [includeItems, setIncludeItems] = useState(true);
   const [includePayments, setIncludePayments] = useState(false);
   const [generatedAt, setGeneratedAt] = useState(() => new Date().toISOString());
+  const [downloadingPng, setDownloadingPng] = useState(false);
+  const sheetRef = useRef(null);
 
   useEffect(() => {
     if (isOpen) {
@@ -30,6 +33,7 @@ export default function AccountStatementModal({
       setGeneratedAt(new Date().toISOString());
       setIncludeItems(true);
       setIncludePayments(false);
+      setDownloadingPng(false);
     }
   }, [client?.id, isOpen]);
 
@@ -321,6 +325,24 @@ export default function AccountStatementModal({
     }
   };
 
+  const handleDownloadPng = async () => {
+    if (downloadingPng) return;
+    setDownloadingPng(true);
+    try {
+      const filename = buildSafePngFilename(
+        'Estado_de_Cuenta',
+        client.nombre || client.id
+      );
+      await downloadElementAsPng(sheetRef.current, filename, { minWidth: 740 });
+      showToast?.('Estado de cuenta descargado en formato PNG');
+    } catch (err) {
+      console.error('Error exportando estado de cuenta PNG:', err);
+      showToast?.('No fue posible generar la imagen PNG del estado de cuenta', 'error');
+    } finally {
+      setDownloadingPng(false);
+    }
+  };
+
   const handleCopyText = async () => {
     try {
       await navigator.clipboard.writeText(whatsappText);
@@ -361,7 +383,10 @@ export default function AccountStatementModal({
           )}
         </div>
 
-        <div className="bg-white text-black rounded-2xl p-5 shadow-lg border-2 border-slate-900 space-y-4">
+        <div
+          ref={sheetRef}
+          className="bg-white text-black rounded-2xl p-5 shadow-lg border-2 border-slate-900 space-y-4"
+        >
           <div className="flex flex-row items-center justify-between gap-3 border-b-2 border-slate-900 pb-4">
             <div className="text-left space-y-1 min-w-0">
               <h4 className="text-base font-black uppercase tracking-wide text-black leading-tight">
@@ -563,13 +588,22 @@ export default function AccountStatementModal({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+          <button
+            type="button"
+            disabled={downloadingPng}
+            onClick={handleDownloadPng}
+            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white text-xs font-extrabold transition shadow-md"
+          >
+            <ImageDown className="w-4 h-4 shrink-0" />{' '}
+            {downloadingPng ? 'Generando...' : 'Descargar PNG'}
+          </button>
           <button
             type="button"
             onClick={handlePrint}
-            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold transition"
+            className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-purple-600/80 hover:bg-purple-600 text-white text-xs font-bold transition"
           >
-            <Printer className="w-4 h-4" /> Imprimir / PDF
+            <Printer className="w-4 h-4 shrink-0" /> Imprimir / PDF
           </button>
           <a
             href={whatsappUrl}
@@ -577,14 +611,14 @@ export default function AccountStatementModal({
             rel="noopener noreferrer"
             className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition"
           >
-            <MessageCircle className="w-4 h-4" /> WhatsApp
+            <MessageCircle className="w-4 h-4 shrink-0" /> WhatsApp
           </a>
           <button
             type="button"
             onClick={handleCopyText}
             className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-slate-200 text-xs font-bold transition"
           >
-            <Copy className="w-4 h-4" /> Copiar texto
+            <Copy className="w-4 h-4 shrink-0" /> Copiar texto
           </button>
         </div>
       </div>

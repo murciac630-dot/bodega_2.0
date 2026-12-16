@@ -21,6 +21,7 @@ import {
   NotebookPen,
   Phone,
   Radio,
+  RotateCcw,
   ShieldCheck,
   Trash2,
   Truck,
@@ -40,6 +41,7 @@ import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   SHIFT_TYPES,
+  allocateSurplusToClientAccounts,
   buildClientWhatsAppChatUrl,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
@@ -101,8 +103,7 @@ export default function DeliveriesView({
   const canReorderRoutes = isAdmin || isDesp;
   const canResolveNovelties = isAdmin || isDesp;
   const canEditUndeliveredOrder = isAdmin || isDesp;
-  const canOrderBeConfirmedByOperator = (o) =>
-    isDom || isAdmin || (isDesp && (o.tipoEntrega === 'DELIVERY_APP' || o.tipoEntrega === 'RETIRO_BODEGA'));
+  const canOrderBeConfirmedByOperator = () => isDom || isAdmin || isDesp;
 
   const [filterStatus, setFilterStatus] = useState('ALL');
   const [filterCourierId, setFilterCourierId] = useState('ALL');
@@ -535,19 +536,26 @@ export default function DeliveriesView({
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('El pedido ya no existe');
         const live = snap.data();
-        if (live.estado !== 'Pendiente') throw new Error('El pedido ya cambió de estado');
+        if (newStatus === 'En Ruta' && live.estado !== 'Pendiente') {
+          throw new Error('El pedido ya cambió de estado');
+        }
+        if (newStatus === 'Pendiente' && live.estado !== 'En Ruta') {
+          throw new Error('Solo se puede devolver a Pendiente un pedido que esté En Ruta');
+        }
         const patch = {
           estado: newStatus,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id
         };
-        if (isDom && newStatus === 'En Ruta') {
+        if (newStatus === 'En Ruta') {
           if (!live.ordenAceptadaAt) {
-            patch.ordenAceptadaAt = localAcceptedOrderIds[order.id] || nowIso;
+            patch.ordenAceptadaAt = (isDom ? localAcceptedOrderIds[order.id] : null) || nowIso;
           }
           if (!live.saludoWhatsappAt) {
-            patch.saludoWhatsappAt = localWhatsappOrderIds[order.id] || nowIso;
+            patch.saludoWhatsappAt = (isDom ? localWhatsappOrderIds[order.id] : null) || nowIso;
           }
+        } else if (newStatus === 'Pendiente') {
+          patch.llegadaClienteAt = null;
         }
         tx.update(ref, patch);
       });
@@ -1116,10 +1124,62 @@ export default function DeliveriesView({
         const cxcReconcileNeeded = Boolean(skipClientCxCDecrement && clientRef && collectedForOrder > 0);
         const effectiveFlagNovelty = flagNovelty || cxcReconcileNeeded;
         const hasExactConfirmation = !effectiveFlagNovelty;
+
+        // Si el excedente corresponde a un cliente con deuda CxC pendiente (y el operador puede leer cartera),
+        // se abona primero a su cuenta de créditos y solo el sobrante pasa a Saldo a Favor.
+        let surplusAppliedToCxC = 0;
+        let surplusRemainingToFavor = creditSurplus;
+        let surplusCxCCash = 0;
+        let surplusCxCTransfer = 0;
+        let surplusCxCDatafono = 0;
+        let finalFavorCash = surplusCash;
+        let finalFavorTransfer = surplusTransfer;
+        let finalFavorDatafono = surplusDatafono;
+        let computedNextClientCxC = null;
+        let computedNextClientAFavor = null;
+
+        if (!isDom && clientRef && liveClientSnap?.exists()) {
+          const liveClientData = liveClientSnap.data() || {};
+          const liveCxC = Math.max(0, Math.round(Number(liveClientData.saldoCxC) || 0));
+          const liveAFavor = Math.max(0, Math.round(Number(liveClientData.saldoAFavor) || 0));
+          const safeOrderCxCReduction =
+            !skipClientCxCDecrement && collectedForOrder > 0
+              ? Math.min(liveCxC, collectedForOrder)
+              : 0;
+          const cxcAfterOrder = Math.max(0, liveCxC - safeOrderCxCReduction);
+
+          if (creditSurplus > 0) {
+            const alloc = allocateSurplusToClientAccounts({
+              surplus: creditSurplus,
+              currentCxC: cxcAfterOrder,
+              currentSaldoAFavor: liveAFavor
+            });
+            surplusAppliedToCxC = alloc.appliedToCxC;
+            surplusRemainingToFavor = alloc.remainingToFavor;
+            computedNextClientCxC = alloc.nextCxC;
+            computedNextClientAFavor = alloc.nextSaldoAFavor;
+
+            if (surplusAppliedToCxC > 0) {
+              surplusCxCCash = Math.min(surplusCash, surplusAppliedToCxC);
+              const remCxC1 = Math.max(0, surplusAppliedToCxC - surplusCxCCash);
+              surplusCxCTransfer = Math.min(surplusTransfer, remCxC1);
+              const remCxC2 = Math.max(0, remCxC1 - surplusCxCTransfer);
+              surplusCxCDatafono = Math.min(surplusDatafono, remCxC2);
+
+              finalFavorCash = Math.max(0, surplusCash - surplusCxCCash);
+              finalFavorTransfer = Math.max(0, surplusTransfer - surplusCxCTransfer);
+              finalFavorDatafono = Math.max(0, surplusDatafono - surplusCxCDatafono);
+            }
+          } else if (safeOrderCxCReduction > 0) {
+            computedNextClientCxC = cxcAfterOrder;
+          }
+        }
+
+        const surplusCxCMovRef = surplusAppliedToCxC > 0 ? doc(getColRef('movements')) : null;
         const surplusMovIds = [];
-        if (surplusCash > 0) surplusMovIds.push(saldoCashMovRef.id);
-        if (surplusTransfer > 0) surplusMovIds.push(saldoTransferMovRef.id);
-        if (surplusDatafono > 0) surplusMovIds.push(saldoDatafonoMovRef.id);
+        if (finalFavorCash > 0) surplusMovIds.push(saldoCashMovRef.id);
+        if (finalFavorTransfer > 0) surplusMovIds.push(saldoTransferMovRef.id);
+        if (finalFavorDatafono > 0) surplusMovIds.push(saldoDatafonoMovRef.id);
         const prevSurplusIds = Array.isArray(liveOrder.movimientosSaldoAFavorIds)
           ? liveOrder.movimientosSaldoAFavorIds
           : liveOrder.movimientoSaldoAFavorId
@@ -1172,12 +1232,18 @@ export default function DeliveriesView({
                 soportePagoSubidoRol: activeOperator.rol
               }
             : {}),
-          ...(creditSurplus > 0
+          ...(surplusRemainingToFavor > 0
             ? {
                 excedenteSaldoAFavor:
-                  (Number(liveOrder.excedenteSaldoAFavor) || 0) + creditSurplus,
+                  (Number(liveOrder.excedenteSaldoAFavor) || 0) + surplusRemainingToFavor,
                 movimientoSaldoAFavorId: surplusMovIds[0] || null,
                 movimientosSaldoAFavorIds: [...new Set([...prevSurplusIds, ...surplusMovIds])]
+              }
+            : {}),
+          ...(surplusAppliedToCxC > 0
+            ? {
+                excedenteAplicadoACxC:
+                  (Number(liveOrder.excedenteAplicadoACxC) || 0) + surplusAppliedToCxC
               }
             : {}),
           ...(effectiveFlagNovelty
@@ -1206,19 +1272,20 @@ export default function DeliveriesView({
 
         if (clientRef && ((!skipClientCxCDecrement && collectedForOrder > 0) || creditSurplus > 0)) {
           const clientPatch = { ultimoAbonoPedidoId: order.id };
-          if (!skipClientCxCDecrement && collectedForOrder > 0) {
-            if (!isDom && liveClientSnap?.exists()) {
-              const liveCxC = Math.max(0, Math.round(Number(liveClientSnap.data()?.saldoCxC) || 0));
-              const safeReduction = Math.min(liveCxC, collectedForOrder);
-              if (safeReduction > 0) {
-                clientPatch.saldoCxC = liveCxC - safeReduction;
-              }
-            } else {
+          if (!isDom && liveClientSnap?.exists()) {
+            if (computedNextClientCxC !== null) {
+              clientPatch.saldoCxC = computedNextClientCxC;
+            }
+            if (computedNextClientAFavor !== null && surplusRemainingToFavor > 0) {
+              clientPatch.saldoAFavor = computedNextClientAFavor;
+            }
+          } else {
+            if (!skipClientCxCDecrement && collectedForOrder > 0) {
               attemptedCourierCxCDecrement = true;
               clientPatch.saldoCxC = increment(-collectedForOrder);
             }
+            if (creditSurplus > 0) clientPatch.saldoAFavor = increment(creditSurplus);
           }
-          if (creditSurplus > 0) clientPatch.saldoAFavor = increment(creditSurplus);
           if ('saldoCxC' in clientPatch || 'saldoAFavor' in clientPatch) {
             tx.update(clientRef, clientPatch);
           }
@@ -1314,13 +1381,47 @@ export default function DeliveriesView({
           });
         }
 
-        if (surplusCash > 0) {
+        if (surplusAppliedToCxC > 0 && surplusCxCMovRef) {
+          const surplusCxCMethods = [
+            surplusCxCCash > 0 ? 'Efectivo' : null,
+            surplusCxCTransfer > 0 ? 'Transferencia' : null,
+            surplusCxCDatafono > 0 ? 'Datáfono' : null
+          ].filter(Boolean);
+          const surplusCxCMethod =
+            surplusCxCMethods.length > 1 ? 'Mixto' : surplusCxCMethods[0] || finalMethod;
+          const surplusCxCSplit = calcularRepartoFinanciero(
+            surplusAppliedToCxC,
+            Math.round(surplusAppliedToCxC * 0.7),
+            config.porcentajeOperativo
+          );
+          tx.set(surplusCxCMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'ABONO_CLIENTE',
+            descripcion: `Excedente de entrega ${liveOrder.consecutivo} aplicado automáticamente a crédito CxC de ${liveOrder.clienteNombre}`,
+            observaciones: cleanNotes,
+            monto: surplusAppliedToCxC,
+            deltaEfectivo: surplusCxCCash,
+            deltaTransferencia: surplusCxCTransfer,
+            deltaDatafono: surplusCxCDatafono,
+            costoReposicion: surplusCxCSplit.costoReposicion,
+            montoOperativo: surplusCxCSplit.montoOperativo,
+            montoUtilidad: surplusCxCSplit.montoUtilidad,
+            medioPago: surplusCxCMethod,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: liveOrder.clienteId,
+            pedidoReferenciaId: order.id
+          });
+        }
+
+        if (finalFavorCash > 0) {
           tx.set(saldoCashMovRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'SALDO_A_FAVOR',
             descripcion: `Excedente en efectivo abonado a saldo a favor de ${liveOrder.clienteNombre} (${liveOrder.consecutivo})`,
             observaciones: cleanNotes,
-            monto: surplusCash,
+            monto: finalFavorCash,
             costoReposicion: 0,
             montoOperativo: 0,
             montoUtilidad: 0,
@@ -1333,13 +1434,13 @@ export default function DeliveriesView({
           });
         }
 
-        if (surplusTransfer > 0) {
+        if (finalFavorTransfer > 0) {
           tx.set(saldoTransferMovRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'SALDO_A_FAVOR',
             descripcion: `Excedente en transferencia abonado a saldo a favor de ${liveOrder.clienteNombre} (${liveOrder.consecutivo})`,
             observaciones: cleanNotes,
-            monto: surplusTransfer,
+            monto: finalFavorTransfer,
             costoReposicion: 0,
             montoOperativo: 0,
             montoUtilidad: 0,
@@ -1352,13 +1453,13 @@ export default function DeliveriesView({
           });
         }
 
-        if (surplusDatafono > 0) {
+        if (finalFavorDatafono > 0) {
           tx.set(saldoDatafonoMovRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'SALDO_A_FAVOR',
             descripcion: `Excedente en datáfono abonado a saldo a favor de ${liveOrder.clienteNombre} (${liveOrder.consecutivo})`,
             observaciones: cleanNotes,
-            monto: surplusDatafono,
+            monto: finalFavorDatafono,
             costoReposicion: 0,
             montoOperativo: 0,
             montoUtilidad: 0,
@@ -1731,16 +1832,27 @@ export default function DeliveriesView({
           deltaUtilidad = sign * deltaSplit.montoUtilidad || 0;
         }
 
+        let adjustSurplusAppliedToCxC = 0;
+        let netDeltaAFavor = deltaAFavor;
+        let finalExcedenteNew = excedenteNew;
+
         if (targetClientRef) {
           const liveClient = targetClientSnap.data();
           const liveCxC = Math.max(0, Math.round(Number(liveClient.saldoCxC) || 0));
           const liveAFavor = Math.max(0, Math.round(Number(liveClient.saldoAFavor) || 0));
-          const updatedCxC = liveCxC + deltaCxC;
-          const updatedAFavor = liveAFavor + deltaAFavor;
+          let updatedCxC = liveCxC + deltaCxC;
+          let updatedAFavor = liveAFavor + deltaAFavor;
           if (updatedCxC < 0 || updatedAFavor < 0) {
             throw new Error(
               'La cartera o el saldo a favor del cliente ya fue utilizado en otra operación.'
             );
+          }
+          if (deltaAFavor > 0 && updatedCxC > 0) {
+            adjustSurplusAppliedToCxC = Math.min(updatedCxC, deltaAFavor);
+            updatedCxC -= adjustSurplusAppliedToCxC;
+            updatedAFavor -= adjustSurplusAppliedToCxC;
+            netDeltaAFavor = deltaAFavor - adjustSurplusAppliedToCxC;
+            finalExcedenteNew = Math.max(0, excedenteNew - adjustSurplusAppliedToCxC);
           }
           tx.update(targetClientRef, {
             saldoCxC: updatedCxC,
@@ -1749,6 +1861,8 @@ export default function DeliveriesView({
           });
         }
 
+        const adjustSurplusCxCMovRef =
+          adjustSurplusAppliedToCxC > 0 ? doc(getColRef('movements')) : null;
         const cleanAdjustNote = adjustNote.trim().slice(0, 500);
         const prevAdjustIds = Array.isArray(liveOrder.movimientosAjusteIds)
           ? liveOrder.movimientosAjusteIds
@@ -1782,7 +1896,13 @@ export default function DeliveriesView({
           montoRecibidoTransferenciaEntrega: targetTransferRaw,
           montoRecibidoDatafonoEntrega: targetDatafonoRaw,
           saldoPendiente: nextSaldoPendiente,
-          excedenteSaldoAFavor: excedenteNew,
+          excedenteSaldoAFavor: finalExcedenteNew,
+          ...(adjustSurplusAppliedToCxC > 0
+            ? {
+                excedenteAplicadoACxC:
+                  (Number(liveOrder.excedenteAplicadoACxC) || 0) + adjustSurplusAppliedToCxC
+              }
+            : {}),
           reparto: nextReparto,
           novedadPendiente: false,
           novedadResumen: '',
@@ -1798,7 +1918,7 @@ export default function DeliveriesView({
                 soportePagoSubidoRol: activeOperator.rol
               }
             : {}),
-          ...(deltaAFavor > 0 && !liveOrder.movimientoSaldoAFavorId
+          ...(netDeltaAFavor > 0 && !liveOrder.movimientoSaldoAFavorId
             ? { movimientoSaldoAFavorId: saldoMovRef.id }
             : {}),
           ...(shouldWriteAdjustMov
@@ -1850,13 +1970,37 @@ export default function DeliveriesView({
           });
         }
 
-        if (deltaAFavor !== 0) {
+        if (adjustSurplusAppliedToCxC > 0 && adjustSurplusCxCMovRef) {
+          const splitCxC = calcularRepartoFinanciero(
+            adjustSurplusAppliedToCxC,
+            Math.round(adjustSurplusAppliedToCxC * 0.7),
+            config.porcentajeOperativo
+          );
+          tx.set(adjustSurplusCxCMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'ABONO_CLIENTE',
+            descripcion: `Excedente de ajuste (${liveOrder.consecutivo}) aplicado automáticamente a crédito CxC de ${selectedClientObj?.nombre || liveOrder.clienteNombre}`,
+            observaciones: cleanAdjustNote,
+            monto: adjustSurplusAppliedToCxC,
+            costoReposicion: splitCxC.costoReposicion,
+            montoOperativo: splitCxC.montoOperativo,
+            montoUtilidad: splitCxC.montoUtilidad,
+            medioPago: adjustMethod,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: nextClientId,
+            pedidoReferenciaId: adjustModalOrder.id
+          });
+        }
+
+        if (netDeltaAFavor !== 0) {
           tx.set(saldoMovRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'SALDO_A_FAVOR',
-            descripcion: `Ajuste saldo a favor cliente (${liveOrder.consecutivo}) · ${deltaAFavor > 0 ? '+' : ''}${formatCOP(deltaAFavor)}`,
+            descripcion: `Ajuste saldo a favor cliente (${liveOrder.consecutivo}) · ${netDeltaAFavor > 0 ? '+' : ''}${formatCOP(netDeltaAFavor)}`,
             observaciones: cleanAdjustNote,
-            monto: deltaAFavor,
+            monto: netDeltaAFavor,
             costoReposicion: 0,
             montoOperativo: 0,
             montoUtilidad: 0,
@@ -3134,7 +3278,17 @@ export default function DeliveriesView({
                         onClick={() => updateOrderStatus(o, 'En Ruta')}
                         className="px-3 py-2 bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl"
                       >
-                        {isBusy ? 'Actualizando...' : 'Salir a Ruta'}
+                        {isBusy ? 'Actualizando...' : 'Iniciar Ruta'}
+                      </button>
+                    )}
+                    {o.estado === 'En Ruta' && (isAdmin || isDesp) && (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => updateOrderStatus(o, 'Pendiente')}
+                        className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" /> Pendiente
                       </button>
                     )}
                     {canOrderBeConfirmedByOperator(o) &&
