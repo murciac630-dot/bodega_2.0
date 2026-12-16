@@ -1,15 +1,44 @@
-import React, { useState } from 'react';
-import { Check, Copy, Eye, EyeOff, KeyRound, LogOut, ShieldAlert } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import {
+  Check,
+  Copy,
+  Eye,
+  EyeOff,
+  KeyRound,
+  LogOut,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingCart,
+  Truck
+} from 'lucide-react';
 import { FercoLogo } from '../components/ui';
 import { isFirebaseConfigured } from '../firebase';
 import { formatFirestoreError } from '../utils';
 
+const ROLE_META = {
+  Administrador: {
+    icon: ShieldCheck,
+    description: 'Panel financiero, caja, proveedores, usuarios y configuración'
+  },
+  Despachador: {
+    icon: ShoppingCart,
+    description: 'Despachos POS, seguimiento de entregas, clientes y cobro de créditos'
+  },
+  Domiciliario: {
+    icon: Truck,
+    description: 'Mis entregas asignadas, ruta GPS y horario semanal'
+  }
+};
+
 export default function LoginScreen({
   user,
   ownProfile,
+  assignedRoles = [],
   profileError,
   sessionNotice,
+  roleSwitchBusy = false,
   onLogin,
+  onSelectRole,
   onResetPassword,
   onLogout,
   showToast
@@ -20,6 +49,19 @@ export default function LoginScreen({
   const [busy, setBusy] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
   const [copiedUid, setCopiedUid] = useState(false);
+  const [chosenRole, setChosenRole] = useState('');
+
+  useEffect(() => {
+    if (!user || assignedRoles.length === 0) {
+      setChosenRole('');
+      return;
+    }
+    setChosenRole((prev) => {
+      if (prev && assignedRoles.includes(prev)) return prev;
+      if (ownProfile?.rol && assignedRoles.includes(ownProfile.rol)) return ownProfile.rol;
+      return assignedRoles[0];
+    });
+  }, [user, assignedRoles, ownProfile?.rol]);
 
   const submit = async (event) => {
     event.preventDefault();
@@ -147,6 +189,88 @@ export default function LoginScreen({
           <div className="mt-6 rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-sm text-rose-200">
             Firebase no está configurado. Verifica las variables en <code className="font-mono">src/firebase.js</code>.
           </div>
+        ) : user && assignedRoles.length > 0 && !profileError && ownProfile?.activo !== false ? (
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              if (!chosenRole || !assignedRoles.includes(chosenRole)) {
+                return showToast('Selecciona un perfil para ingresar', 'warning');
+              }
+              onSelectRole?.(chosenRole);
+            }}
+            className="mt-6 space-y-4"
+          >
+            <div className="text-center space-y-1">
+              <p className="text-sm font-extrabold text-white">
+                Hola, {ownProfile?.nombre || user.email}
+              </p>
+              <p className="text-xs text-slate-400">
+                Selecciona 1 perfil de tu lista configurada para iniciar sesión:
+              </p>
+            </div>
+
+            <div className="space-y-2.5" role="radiogroup" aria-label="Perfiles disponibles">
+              {assignedRoles.map((role) => {
+                const meta = ROLE_META[role] || ROLE_META.Domiciliario;
+                const Icon = meta.icon;
+                const selected = chosenRole === role;
+                return (
+                  <label
+                    key={role}
+                    className={`flex items-start gap-3 p-3.5 rounded-2xl border-2 cursor-pointer transition select-none ${
+                      selected
+                        ? 'bg-gradient-to-r from-purple-600/25 to-orange-500/15 border-purple-400 text-white shadow-lg shadow-purple-900/25'
+                        : 'bg-[#161a38] border-purple-500/20 text-slate-300 hover:border-purple-400/50'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="session-role"
+                      value={role}
+                      checked={selected}
+                      onChange={() => setChosenRole(role)}
+                      disabled={roleSwitchBusy}
+                      className="mt-1 accent-orange-500 w-4 h-4 shrink-0"
+                    />
+                    <div
+                      className={`p-2 rounded-xl shrink-0 ${
+                        selected
+                          ? 'bg-purple-500/30 text-orange-300'
+                          : 'bg-[#0f1229] text-slate-400'
+                      }`}
+                    >
+                      <Icon className="w-4 h-4" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <p className="text-sm font-extrabold leading-tight">{role}</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5 leading-snug">
+                        {meta.description}
+                      </p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+
+            <button
+              type="submit"
+              disabled={roleSwitchBusy || !chosenRole}
+              className="w-full py-3.5 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-60 text-white font-extrabold rounded-xl shadow-lg shadow-purple-900/30 transition"
+            >
+              {roleSwitchBusy
+                ? 'Activando perfil...'
+                : `Ingresar como ${chosenRole || 'usuario'}`}
+            </button>
+
+            <button
+              type="button"
+              disabled={roleSwitchBusy}
+              onClick={onLogout}
+              className="w-full py-2.5 bg-[#161a38] hover:bg-rose-600/20 border border-rose-500/30 text-rose-300 rounded-xl text-xs font-bold flex items-center justify-center gap-2 transition"
+            >
+              <LogOut className="w-4 h-4" /> Cambiar de cuenta / Cerrar sesión
+            </button>
+          </form>
         ) : user ? (
           <div className="mt-6 space-y-4">
             {renderProfileIssue()}

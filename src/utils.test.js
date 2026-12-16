@@ -4,6 +4,7 @@ import {
   CREDIT_ABONO_PAYMENT_METHODS,
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_INACTIVITY_MINUTES,
+  STAFF_ROLES,
   addDaysToDateKey,
   allocateSurplusToClientAccounts,
   buildClientCreditStatement,
@@ -45,10 +46,12 @@ import {
   getOrderPaymentBreakdown,
   getScheduleDays,
   getScheduleWeekStart,
+  getUserAssignedRoles,
   isDigitalPaymentMethod,
   isShiftPastAssignedSchedule,
   isWithinPeriod,
   nextConsecutivo,
+  normalizeStaffRolesSelection,
   normalizeWhatsAppPhone,
   parseExpenseDescription,
   parseMultiWeekScheduleMatrix,
@@ -56,6 +59,7 @@ import {
   parseScheduleImportRows,
   roundQuantity,
   sanitizeLocationUrl,
+  staffHasRole,
   validateBulkImportRows
 } from './utils';
 import { buildActivityLogPayload, getDispatchCenter } from './utils/activityLog';
@@ -1848,6 +1852,65 @@ describe('medios digitales en abonos, aplicación de saldo a favor a CxC e infor
       'Estado_de_Cuenta_Andres_Nunez_42.png'
     );
     expect(buildSafePngFilename('', '')).toBe('Comprobante.png');
+  });
+});
+
+describe('gestión de múltiples perfiles por usuario (STAFF_ROLES, getUserAssignedRoles, staffHasRole)', () => {
+  it('normaliza listas de roles eliminando duplicados e inválidos y respetando el orden estándar', () => {
+    expect(STAFF_ROLES).toEqual(['Administrador', 'Despachador', 'Domiciliario']);
+    expect(
+      normalizeStaffRolesSelection(['Domiciliario', 'Invalido', 'Administrador', 'Domiciliario'])
+    ).toEqual(['Administrador', 'Domiciliario']);
+    expect(normalizeStaffRolesSelection([], 'Despachador')).toEqual(['Despachador']);
+    expect(normalizeStaffRolesSelection([])).toEqual([]);
+  });
+
+  it('mantiene compatibilidad con perfiles legados de un solo rol y soporta usuarios multi-perfil', () => {
+    const legacyUser = { uid: 'u1', rol: 'Despachador', activo: true };
+    expect(getUserAssignedRoles(legacyUser)).toEqual(['Despachador']);
+    expect(staffHasRole(legacyUser, 'Despachador')).toBe(true);
+    expect(staffHasRole(legacyUser, 'Domiciliario')).toBe(false);
+
+    const multiRoleUser = {
+      uid: 'u2',
+      rol: 'Administrador',
+      roles: ['Domiciliario', 'Administrador', 'Despachador'],
+      activo: true
+    };
+    expect(getUserAssignedRoles(multiRoleUser)).toEqual([
+      'Administrador',
+      'Despachador',
+      'Domiciliario'
+    ]);
+    expect(staffHasRole(multiRoleUser, 'Administrador')).toBe(true);
+    expect(staffHasRole(multiRoleUser, 'Despachador')).toBe(true);
+    expect(staffHasRole(multiRoleUser, 'Domiciliario')).toBe(true);
+
+    const invalidRolesFallback = {
+      uid: 'u3',
+      rol: 'Despachador',
+      roles: ['RolInvalido']
+    };
+    expect(getUserAssignedRoles(invalidRolesFallback)).toEqual(['Despachador']);
+  });
+
+  it('reconoce personal operativo multi-perfil al importar mallas de turnos', () => {
+    const multiStaff = [
+      {
+        uid: 'u-multi',
+        nombre: 'Camila R.',
+        rol: 'Administrador',
+        roles: ['Administrador', 'Domiciliario'],
+        activo: true
+      }
+    ];
+    const parsed = parseScheduleImportRows(
+      [{ UID: 'u-multi', Usuario: 'Camila R.', Miércoles: '18:00-23:59' }],
+      multiStaff
+    );
+    expect(parsed.matched).toHaveLength(1);
+    expect(parsed.matched[0].uid).toBe('u-multi');
+    expect(parsed.matched[0].dias.miercoles).toBe('18:00-23:59');
   });
 });
 

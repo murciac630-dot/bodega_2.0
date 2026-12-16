@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowUpDown,
   Camera,
   FileText,
@@ -35,7 +36,8 @@ import {
   normalizeSearchText,
   parseQuantityInput,
   roundQuantity,
-  sanitizeLocationUrl
+  sanitizeLocationUrl,
+  staffHasRole
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 import { compressPaymentProofImage } from '../utils/imageProof';
@@ -94,7 +96,10 @@ export default function DispatchPOSView({
   );
 
   const domiciliariosList = useMemo(
-    () => staff.filter((s) => s.rol === 'Domiciliario' && s.activo !== false && s.uid === s.id),
+    () =>
+      staff.filter(
+        (s) => staffHasRole(s, 'Domiciliario') && s.activo !== false && s.uid === s.id
+      ),
     [staff]
   );
 
@@ -172,6 +177,13 @@ export default function DispatchPOSView({
       setManualClientNombre('');
       setManualClientTelefono('');
       setManualClientDireccion('');
+      const pendingDebt = Math.max(0, Math.round(Number(client.saldoCxC) || 0));
+      if (pendingDebt > 0) {
+        showToast(
+          `⚠️ ${client.nombre} tiene un saldo pendiente de ${formatCOP(pendingDebt)}`,
+          'warning'
+        );
+      }
     }
   };
 
@@ -1013,6 +1025,32 @@ export default function DispatchPOSView({
                 </div>
               </div>
             )}
+            {selectedClient && (Number(selectedClient.saldoCxC) || 0) > 0 && (() => {
+              const debt = Math.max(0, Math.round(Number(selectedClient.saldoCxC) || 0));
+              const limit = Math.max(0, Math.round(Number(selectedClient.limiteCredito) || 0));
+              const available = Math.max(0, limit - debt);
+              return (
+                <div
+                  role="alert"
+                  className="mt-2 bg-amber-500/15 border-2 border-amber-400/60 rounded-xl p-3 text-xs space-y-1 shadow-md"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-extrabold text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                      Cliente con saldo pendiente
+                    </span>
+                    <span className="text-sm font-black text-rose-300 tabular-nums shrink-0">
+                      {formatCOP(debt)}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-amber-100/90 leading-snug">
+                    {limit > 0
+                      ? `Cupo de crédito: ${formatCOP(limit)} · Disponible: ${formatCOP(available)}${debt >= limit ? ' (Cupo agotado)' : ''}`
+                      : 'Este cliente registra cartera pendiente (CxC) por cobrar.'}
+                  </p>
+                </div>
+              );
+            })()}
             {selectedClient?.tarifaTipo === 'Especial' && (
               <div className="mt-1.5 inline-flex items-center gap-1.5 text-xs font-semibold bg-emerald-500/15 text-emerald-300 px-2.5 py-1 rounded-lg border border-emerald-500/30">
                 <Percent className="w-3.5 h-3.5" /> Tarifa Especial aplicada (-

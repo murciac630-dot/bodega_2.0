@@ -21,7 +21,8 @@ import {
   nextConsecutivo,
   parseQuantityInput,
   roundQuantity,
-  sanitizeLocationUrl
+  sanitizeLocationUrl,
+  staffHasRole
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 
@@ -153,7 +154,10 @@ export default function EditOrderModal({
   );
 
   const couriersList = useMemo(
-    () => staff.filter((s) => s.rol === 'Domiciliario' && s.activo !== false && s.uid === s.id),
+    () =>
+      staff.filter(
+        (s) => staffHasRole(s, 'Domiciliario') && s.activo !== false && s.uid === s.id
+      ),
     [staff]
   );
 

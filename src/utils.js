@@ -1614,7 +1614,7 @@ export const parseMultiWeekScheduleMatrix = (
   const activeStaff = staffList.filter(
     (member) =>
       member.activo !== false &&
-      (member.rol === 'Despachador' || member.rol === 'Domiciliario')
+      (staffHasRole(member, 'Despachador') || staffHasRole(member, 'Domiciliario'))
   );
   const byUid = new Map(activeStaff.map((m) => [m.uid, m]));
   const byName = new Map(activeStaff.map((m) => [normalizeTextKey(m.nombre), m]));
@@ -1815,7 +1815,7 @@ export const parseScheduleImportRows = (rawRows = [], staffList = []) => {
   const activeStaff = staffList.filter(
     (member) =>
       member.activo !== false &&
-      (member.rol === 'Despachador' || member.rol === 'Domiciliario')
+      (staffHasRole(member, 'Despachador') || staffHasRole(member, 'Domiciliario'))
   );
   const byUid = new Map(activeStaff.map((m) => [m.uid, m]));
   const byName = new Map(activeStaff.map((m) => [normalizeTextKey(m.nombre), m]));
@@ -2568,6 +2568,35 @@ export const buildSupplierSalesReport = ({
     allProductSales
   };
 };
+
+export const STAFF_ROLES = ['Administrador', 'Despachador', 'Domiciliario'];
+
+export const normalizeStaffRolesSelection = (selectedRoles = [], fallbackRole = null) => {
+  const input = Array.isArray(selectedRoles) ? selectedRoles : [];
+  const validSet = new Set(input.filter((role) => STAFF_ROLES.includes(role)));
+  if (validSet.size === 0 && fallbackRole && STAFF_ROLES.includes(fallbackRole)) {
+    validSet.add(fallbackRole);
+  }
+  return STAFF_ROLES.filter((role) => validSet.has(role));
+};
+
+export const getUserAssignedRoles = (profile) => {
+  if (!profile) return [];
+  if (Array.isArray(profile.roles) && profile.roles.length > 0) {
+    const normalized = normalizeStaffRolesSelection(profile.roles);
+    if (normalized.length > 0) return normalized;
+  }
+  if (STAFF_ROLES.includes(profile.rol)) {
+    return [profile.rol];
+  }
+  return [];
+};
+
+export const staffHasRole = (member, role) => {
+  if (!member || !role) return false;
+  return getUserAssignedRoles(member).includes(role);
+};
+
 
 
 

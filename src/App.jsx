@@ -5,7 +5,7 @@ import {
   signInWithEmailAndPassword,
   signOut
 } from 'firebase/auth';
-import { onSnapshot, query, where } from 'firebase/firestore';
+import { onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 import {
   ArrowLeftRight,
   Bell,
@@ -38,6 +38,7 @@ import {
   formatCOP,
   formatDateTime,
   formatFirestoreError,
+  getUserAssignedRoles,
   isWithinPeriod
 } from './utils';
 import { logSystemActivity } from './utils/activityLog';
@@ -80,6 +81,8 @@ export default function App() {
   const [ownProfile, setOwnProfile] = useState(null);
   const [profileReady, setProfileReady] = useState(false);
   const [profileError, setProfileError] = useState(null);
+  const [selectedSessionRole, setSelectedSessionRole] = useState(null);
+  const [roleSwitchBusy, setRoleSwitchBusy] = useState(false);
   const [sessionNotice, setSessionNotice] = useState('');
 
   const [config, setConfig] = useState({
@@ -186,15 +189,22 @@ export default function App() {
     };
   }, []);
 
-  const activeOperator = useMemo(() => {
-    if (!user || !profileReady || !ownProfile) return null;
-    const isValidProfile =
-      ownProfile.id === user.uid &&
-      ownProfile.uid === user.uid &&
-      ownProfile.activo !== false &&
-      VALID_ROLES.includes(ownProfile.rol);
-    return isValidProfile ? ownProfile : null;
+  const ownAssignedRoles = useMemo(() => {
+    if (!user || !profileReady || !ownProfile) return [];
+    if (ownProfile.id !== user.uid || ownProfile.uid !== user.uid || ownProfile.activo === false) {
+      return [];
+    }
+    return getUserAssignedRoles(ownProfile);
   }, [user, profileReady, ownProfile]);
+
+  const activeOperator = useMemo(() => {
+    if (!user || !profileReady || !ownProfile || ownAssignedRoles.length === 0) return null;
+    if (!selectedSessionRole || !ownAssignedRoles.includes(selectedSessionRole)) return null;
+    if (!VALID_ROLES.includes(selectedSessionRole) || ownProfile.rol !== selectedSessionRole) {
+      return null;
+    }
+    return { ...ownProfile, rol: selectedSessionRole, roles: ownAssignedRoles };
+  }, [user, profileReady, ownProfile, ownAssignedRoles, selectedSessionRole]);
 
   const isAdmin = activeOperator?.rol === 'Administrador';
   const isDespachador = activeOperator?.rol === 'Despachador';
@@ -224,6 +234,8 @@ export default function App() {
       setProfileReady(!currentUser);
       setOwnProfile(null);
       setProfileError(null);
+      setSelectedSessionRole(null);
+      setRoleSwitchBusy(false);
       setStaffList([]);
       knownCourierOrdersRef.current = null;
       knownStaffOrdersRef.current = null;
@@ -714,6 +726,34 @@ export default function App() {
     await sendPasswordResetEmail(auth, email.trim());
   }, []);
 
+  const handleSelectSessionRole = useCallback(
+    async (chosenRole) => {
+      if (!user || !ownProfile || !ownAssignedRoles.includes(chosenRole)) {
+        showToast('El perfil seleccionado no está autorizado para tu cuenta', 'warning');
+        return;
+      }
+      setRoleSwitchBusy(true);
+      try {
+        if (ownProfile.rol !== chosenRole) {
+          await updateDoc(getDocRef('staff', user.uid), { rol: chosenRole });
+        }
+        setSelectedSessionRole(chosenRole);
+      } catch (err) {
+        console.error('Error activando perfil de sesión:', err);
+        showToast(
+          formatFirestoreError(
+            err,
+            'No fue posible activar el perfil seleccionado. Verifica que las reglas de Firestore estén actualizadas.'
+          ),
+          'error'
+        );
+      } finally {
+        setRoleSwitchBusy(false);
+      }
+    },
+    [user, ownProfile, ownAssignedRoles, showToast]
+  );
+
   const handleLogout = useCallback(
     async (reasonOrEvent) => {
       const reasonNotice = typeof reasonOrEvent === 'string' ? reasonOrEvent : '';
@@ -731,6 +771,7 @@ export default function App() {
         }
         await shiftControls.stopGpsAndMarkInactive();
         await signOut(auth);
+        setSelectedSessionRole(null);
         setMobileMenuOpen(false);
         setSessionNotice(reasonNotice);
         showToast(reasonNotice || 'Sesión cerrada correctamente', 'warning');
@@ -888,9 +929,12 @@ export default function App() {
         <LoginScreen
           user={user}
           ownProfile={ownProfile}
+          assignedRoles={ownAssignedRoles}
           profileError={profileError}
           sessionNotice={sessionNotice}
+          roleSwitchBusy={roleSwitchBusy}
           onLogin={handleLogin}
+          onSelectRole={handleSelectSessionRole}
           onResetPassword={handleResetPassword}
           onLogout={handleLogout}
           showToast={showToast}

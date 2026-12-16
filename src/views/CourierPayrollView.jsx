@@ -24,7 +24,8 @@ import {
   formatShiftDateWithWeekday,
   getBogotaDateKey,
   isShiftPastAssignedSchedule,
-  nextConsecutivo
+  nextConsecutivo,
+  staffHasRole
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 
@@ -54,7 +55,7 @@ export default function CourierPayrollView({
   const [busy, setBusy] = useState(false);
 
   const couriers = useMemo(
-    () => staff.filter((member) => member.rol === 'Domiciliario' && member.uid === member.id),
+    () => staff.filter((member) => staffHasRole(member, 'Domiciliario') && member.uid === member.id),
     [staff]
   );
 

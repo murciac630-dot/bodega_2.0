@@ -1,22 +1,85 @@
 import React, { useState } from 'react';
-import { Check, Copy, Plus, Trash2 } from 'lucide-react';
+import { Check, Copy, Plus, ShieldCheck, Trash2 } from 'lucide-react';
 import { doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
-import { formatFirestoreError, nextConsecutivo } from '../utils';
+import {
+  STAFF_ROLES,
+  formatFirestoreError,
+  getUserAssignedRoles,
+  nextConsecutivo,
+  normalizeStaffRolesSelection
+} from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
+
+const ROLE_DESCRIPTIONS = {
+  Administrador: 'Control total, finanzas, usuarios y configuración',
+  Despachador: 'Despachos POS, entregas, clientes y cobro de créditos',
+  Domiciliario: 'Mis entregas, ruta GPS y horario semanal'
+};
 
 export default function UsersManagementView({ staff, activeOperator, config, showToast }) {
   const [modalOpen, setModalOpen] = useState(false);
-  const [form, setForm] = useState({ uid: '', nombre: '', rol: 'Domiciliario', activo: true });
+  const [form, setForm] = useState({
+    uid: '',
+    nombre: '',
+    rol: 'Domiciliario',
+    roles: ['Domiciliario'],
+    activo: true
+  });
   const [saving, setSaving] = useState(false);
   const [togglingId, setTogglingId] = useState(null);
   const [copiedId, setCopiedId] = useState(null);
   const [confirmDeleteUser, setConfirmDeleteUser] = useState(null);
 
   const openNew = () => {
-    setForm({ uid: '', nombre: '', rol: 'Domiciliario', activo: true });
+    setForm({
+      uid: '',
+      nombre: '',
+      rol: 'Domiciliario',
+      roles: ['Domiciliario'],
+      activo: true
+    });
     setModalOpen(true);
+  };
+
+  const openEdit = (member) => {
+    const assigned = getUserAssignedRoles(member);
+    setForm({
+      ...member,
+      roles: assigned.length > 0 ? assigned : ['Domiciliario'],
+      rol: assigned.includes(member.rol) ? member.rol : assigned[0] || 'Domiciliario'
+    });
+    setModalOpen(true);
+  };
+
+  const toggleFormRole = (role) => {
+    setForm((prev) => {
+      const currentRoles = normalizeStaffRolesSelection(prev.roles, prev.rol);
+      const exists = currentRoles.includes(role);
+      if (exists) {
+        if (prev.id === activeOperator.id && role === 'Administrador') {
+          showToast('No puedes quitarte tu propio perfil de Administrador.', 'warning');
+          return prev;
+        }
+        if (currentRoles.length <= 1) {
+          showToast('Cada usuario debe tener al menos 1 perfil asignado.', 'warning');
+          return prev;
+        }
+        const nextRoles = currentRoles.filter((r) => r !== role);
+        return {
+          ...prev,
+          roles: nextRoles,
+          rol: nextRoles.includes(prev.rol) ? prev.rol : nextRoles[0]
+        };
+      }
+      const nextRoles = normalizeStaffRolesSelection([...currentRoles, role]);
+      return {
+        ...prev,
+        roles: nextRoles,
+        rol: nextRoles.includes(prev.rol) ? prev.rol : nextRoles[0]
+      };
+    });
   };
 
   const handleCopyUid = async (uid) => {
@@ -49,9 +112,21 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
       );
     }
 
-    if (form.id === activeOperator.id && form.rol !== 'Administrador') {
-      return showToast('No puedes cambiar tu propio perfil de Administrador a otro rol.', 'warning');
+    const selectedRoles = normalizeStaffRolesSelection(form.roles, form.rol);
+    if (selectedRoles.length === 0) {
+      return showToast('Selecciona al menos un perfil para el usuario', 'warning');
     }
+
+    if (form.id === activeOperator.id && !selectedRoles.includes('Administrador')) {
+      return showToast('No puedes quitar tu propio perfil de Administrador.', 'warning');
+    }
+
+    const activeRol =
+      form.id === activeOperator.id
+        ? 'Administrador'
+        : selectedRoles.includes(form.rol)
+          ? form.rol
+          : selectedRoles[0];
 
     const cleanUid = String(form.id || form.uid || '').trim();
     if (!form.id && !/^[A-Za-z0-9_-]{20,}$/.test(cleanUid)) {
@@ -66,10 +141,13 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
     try {
       const payload = {
         nombre: cleanName,
-        rol: form.rol,
+        rol: activeRol,
+        roles: selectedRoles,
         uid: cleanUid,
         activo: form.activo !== false
       };
+
+      const rolesLabel = selectedRoles.join(', ');
 
       if (form.id) {
         await updateDoc(getDocRef('staff', form.id), payload);
@@ -77,7 +155,7 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
           operator: activeOperator,
           accion: 'USUARIO_EDITADO',
           categoria: 'USUARIOS',
-          descripcion: `Usuario editado: ${cleanName} (${form.rol})`,
+          descripcion: `Usuario editado: ${cleanName} (${rolesLabel})`,
           referenciaId: cleanUid,
           config
         });
@@ -95,7 +173,7 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
           operator: activeOperator,
           accion: 'USUARIO_CREADO',
           categoria: 'USUARIOS',
-          descripcion: `Usuario vinculado: ${cleanName} (${form.rol})`,
+          descripcion: `Usuario vinculado: ${cleanName} (${rolesLabel})`,
           referenciaId: cleanUid,
           config
         });
@@ -212,6 +290,7 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
         {staff.map((s) => {
           const isActive = s.activo !== false;
           const isToggling = togglingId === s.id;
+          const assignedRoles = getUserAssignedRoles(s);
           return (
             <div
               key={s.id}
@@ -222,9 +301,25 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <h4 className="font-bold text-white truncate">{s.nombre}</h4>
-                  <span className="inline-block mt-1 text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-purple-500/20 text-purple-300">
-                    {s.rol}
-                  </span>
+                  <div className="flex flex-wrap gap-1.5 mt-1.5">
+                    {assignedRoles.map((role) => (
+                      <span
+                        key={role}
+                        className={`inline-block text-[11px] font-bold px-2.5 py-0.5 rounded-full border ${
+                          assignedRoles.length > 1 && role === s.rol
+                            ? 'bg-orange-500/20 text-orange-200 border-orange-500/40'
+                            : 'bg-purple-500/20 text-purple-300 border-purple-500/30'
+                        }`}
+                        title={
+                          assignedRoles.length > 1 && role === s.rol
+                            ? 'Último perfil usado en sesión'
+                            : 'Perfil habilitado'
+                        }
+                      >
+                        {role}
+                      </span>
+                    ))}
+                  </div>
                 </div>
                 <button
                   type="button"
@@ -252,10 +347,7 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
                 <div className="flex gap-2">
                   <button
                     type="button"
-                    onClick={() => {
-                      setForm(s);
-                      setModalOpen(true);
-                    }}
+                    onClick={() => openEdit(s)}
                     className="px-2.5 py-1.5 rounded-lg bg-[#161a38] text-slate-300 hover:text-white text-xs font-semibold"
                   >
                     Editar
@@ -323,17 +415,46 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
               </p>
             </div>
           )}
-          <div>
-            <label className="text-xs text-slate-400 block mb-1">Rol</label>
-            <select
-              value={form.rol}
-              onChange={(e) => setForm({ ...form, rol: e.target.value })}
-              className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-            >
-              <option>Domiciliario</option>
-              <option>Despachador</option>
-              <option>Administrador</option>
-            </select>
+          <div className="space-y-2">
+            <label className="text-xs text-slate-400 font-semibold flex items-center gap-1.5">
+              <ShieldCheck className="w-3.5 h-3.5 text-orange-400" />
+              Perfiles habilitados (selecciona 1 o más)
+            </label>
+            <div className="space-y-2">
+              {STAFF_ROLES.map((role) => {
+                const selectedRoles = normalizeStaffRolesSelection(form.roles, form.rol);
+                const checked = selectedRoles.includes(role);
+                const lockedSelfAdmin = form.id === activeOperator.id && role === 'Administrador';
+                return (
+                  <label
+                    key={role}
+                    className={`flex items-start gap-3 p-3 rounded-xl border transition cursor-pointer select-none ${
+                      checked
+                        ? 'bg-purple-600/20 border-purple-400/60 text-white'
+                        : 'bg-[#161a38] border-purple-500/20 text-slate-300 hover:border-purple-400/40'
+                    } ${lockedSelfAdmin ? 'opacity-85 cursor-not-allowed' : ''}`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={lockedSelfAdmin}
+                      onChange={() => toggleFormRole(role)}
+                      className="mt-0.5 accent-purple-500 w-4 h-4 rounded shrink-0"
+                    />
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold leading-tight">{role}</p>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        {ROLE_DESCRIPTIONS[role]}
+                      </p>
+                    </div>
+                  </label>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Al iniciar sesión, el usuario verá en lista únicamente los perfiles marcados y podrá
+              escoger 1 para trabajar.
+            </p>
           </div>
           <button
             type="submit"

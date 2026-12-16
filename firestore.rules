@@ -75,18 +75,40 @@ service cloud.firestore {
         return d.keys().size() <= 12
           && d.get('uid', '') == targetId
           && d.get('rol', '') in ['Administrador', 'Despachador', 'Domiciliario']
+          && (!('roles' in d)
+            || (d.roles is list
+              && d.roles.size() >= 1
+              && d.roles.size() <= 3
+              && d.roles.hasOnly(['Administrador', 'Despachador', 'Domiciliario'])
+              && d.get('rol', '') in d.roles))
           && validStringLength(d.get('nombre', ''), 1, 120)
           && d.get('activo', null) is bool;
+      }
+
+      function ownerCanSwitchAssignedRole(targetId) {
+        let d = request.resource.data;
+        let changed = d.diff(resource.data).affectedKeys();
+        let allowedRoles = resource.data.get('roles', [resource.data.get('rol', '')]);
+        return isOwner(targetId)
+          && resource.data.get('activo', true) != false
+          && resource.data.get('uid', '') == targetId
+          && changed.hasOnly(['rol'])
+          && d.get('rol', '') in ['Administrador', 'Despachador', 'Domiciliario']
+          && allowedRoles is list
+          && d.get('rol', '') in allowedRoles;
       }
 
       allow get: if isOwner(staffId) || callerRole() in ['Administrador', 'Despachador'];
       allow list: if callerRole() in ['Administrador', 'Despachador'];
       allow create: if callerRole() == 'Administrador' && isValidStaffPayload(staffId);
-      allow update: if callerRole() == 'Administrador'
-        && isValidStaffPayload(staffId)
-        && request.resource.data.uid == resource.data.uid
-        && !(staffId == request.auth.uid
-          && (request.resource.data.rol != 'Administrador' || request.resource.data.activo != true));
+      allow update: if (callerRole() == 'Administrador'
+          && isValidStaffPayload(staffId)
+          && request.resource.data.uid == resource.data.uid
+          && !(staffId == request.auth.uid
+            && (request.resource.data.rol != 'Administrador'
+              || !('Administrador' in request.resource.data.get('roles', [request.resource.data.get('rol', '')]))
+              || request.resource.data.activo != true)))
+        || ownerCanSwitchAssignedRole(staffId);
       allow delete: if callerRole() == 'Administrador'
         && staffId != request.auth.uid
         && resource.data.get('activo', true) == false;

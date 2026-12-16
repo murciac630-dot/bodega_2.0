@@ -20,7 +20,8 @@ import {
   getBogotaWeekdayKey,
   getScheduleWeekStart,
   isRestOrEmptyScheduleValue,
-  parseMultiWeekScheduleMatrix
+  parseMultiWeekScheduleMatrix,
+  staffHasRole
 } from '../utils';
 import {
   downloadMultiWeekScheduleSpreadsheet,
@@ -76,7 +77,8 @@ export default function SchedulesView({
       staff
         .filter(
           (m) =>
-            m.activo !== false && (m.rol === 'Despachador' || m.rol === 'Domiciliario')
+            m.activo !== false &&
+            (staffHasRole(m, 'Despachador') || staffHasRole(m, 'Domiciliario'))
         )
         .sort(
           (a, b) =>

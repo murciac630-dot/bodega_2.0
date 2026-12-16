@@ -61,7 +61,8 @@ import {
   isWithinPeriod,
   nextConsecutivo,
   roundQuantity,
-  sanitizeLocationUrl
+  sanitizeLocationUrl,
+  staffHasRole
 } from '../utils';
 import { captureCurrentPosition, logSystemActivity } from '../utils/activityLog';
 import { compressPaymentProofImage } from '../utils/imageProof';
@@ -182,7 +183,7 @@ export default function DeliveriesView({
     });
 
   const couriersList = useMemo(
-    () => staff.filter((m) => m.rol === 'Domiciliario' && m.uid === m.id),
+    () => staff.filter((m) => staffHasRole(m, 'Domiciliario') && m.uid === m.id),
     [staff]
   );
 
