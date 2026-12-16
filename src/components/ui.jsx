@@ -1,4 +1,5 @@
 import React, { useEffect, useId } from 'react';
+import { createPortal } from 'react-dom';
 import { AlertTriangle, CheckCircle2, X, XCircle } from 'lucide-react';
 
 export function FercoLogo({ size = 'md', showText = true, centered = false }) {
@@ -86,10 +87,14 @@ export function Toast({ toast, onClose }) {
         ? 'bg-amber-600/95 border-amber-400/40'
         : 'bg-purple-600/95 border-purple-400/40';
 
-  return (
-    <div className="fixed top-4 right-4 z-50 max-w-sm" role="status" aria-live="polite">
+  const content = (
+    <div
+      className="fixed top-4 left-4 right-4 sm:left-auto sm:right-4 z-[9999] sm:max-w-sm pointer-events-none"
+      role="status"
+      aria-live="polite"
+    >
       <div
-        className={`${bg} backdrop-blur-md border text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-sm font-medium`}
+        className={`${bg} pointer-events-auto backdrop-blur-md border text-white px-4 py-3 rounded-xl shadow-2xl flex items-center gap-3 text-sm font-medium`}
       >
         {toast.type === 'error' ? (
           <XCircle className="w-5 h-5 shrink-0" />
@@ -103,13 +108,18 @@ export function Toast({ toast, onClose }) {
           type="button"
           onClick={onClose}
           aria-label="Cerrar notificación"
-          className="opacity-80 hover:opacity-100"
+          className="opacity-80 hover:opacity-100 shrink-0"
         >
           <X className="w-4 h-4" />
         </button>
       </div>
     </div>
   );
+
+  if (typeof document !== 'undefined' && document.body) {
+    return createPortal(content, document.body);
+  }
+  return content;
 }
 
 export function Modal({ isOpen, onClose, title, children, maxWidth = 'max-w-lg' }) {
