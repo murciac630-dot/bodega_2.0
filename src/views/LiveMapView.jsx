@@ -156,7 +156,8 @@ export default function LiveMapView({
       const ageSec = Number.isFinite(updatedMs)
         ? Math.max(0, (nowMs - updatedMs) / 1000)
         : 99999;
-      const isShiftOpen = Boolean(activeShift) || Boolean(loc.active);
+      const isShiftOpen =
+        Boolean(activeShift) || (Boolean(loc.active) && ageSec <= 1800);
       const isLive = hasCoords && Boolean(loc.active) && ageSec <= 120;
       const isStale = hasCoords && Boolean(loc.active) && ageSec > 120;
       const scheduleStatus = activeShift
@@ -604,8 +605,13 @@ export default function LiveMapView({
                   </div>
                   <p className="text-xs text-slate-400 mt-1 flex items-center gap-1">
                     <Navigation className="w-3.5 h-3.5 text-purple-300" />
-                    {SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'Sin turno'} ·{' '}
-                    {formatElapsed(courier.updatedAtIso, nowMs)}
+                    {SHIFT_TYPES[courier.tipoTurno]?.shortLabel ||
+                      (courier.assignedOrders.length > 0
+                        ? 'Domi extra / En entrega'
+                        : courier.isLive
+                          ? 'Domi extra (sin turno)'
+                          : 'Sin turno')}{' '}
+                    · {formatElapsed(courier.updatedAtIso, nowMs)}
                   </p>
                   <p className="text-[11px] text-slate-400 mt-0.5">
                     Pedidos activos:{' '}

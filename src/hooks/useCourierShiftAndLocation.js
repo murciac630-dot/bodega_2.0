@@ -5,14 +5,15 @@ import { SHIFT_TYPES, formatFirestoreError, getBogotaDateKey } from '../utils';
 import { captureCurrentPosition, logSystemActivity } from '../utils/activityLog';
 
 const MIN_WRITE_INTERVAL_MS = 1000;
-const POLL_HEARTBEAT_MS = 2000;
+const POLL_HEARTBEAT_MS = 5000;
 const CACHED_GPS_MAX_AGE_MS = 90000;
 
 export function useCourierShiftAndLocation({
   user,
   activeOperator,
   isDomiciliario,
-  shifts,
+  shifts = [],
+  orders = [],
   config,
   showToast
 }) {
@@ -20,6 +21,7 @@ export function useCourierShiftAndLocation({
   const [lastFixAt, setLastFixAt] = useState(null);
   const [accuracy, setAccuracy] = useState(null);
   const [shiftBusy, setShiftBusy] = useState(false);
+  const [pausedAfterShiftEnd, setPausedAfterShiftEnd] = useState(false);
 
   const watchIdRef = useRef(null);
   const wakeLockRef = useRef(null);
@@ -30,6 +32,7 @@ export function useCourierShiftAndLocation({
   const lastFixMsRef = useRef(0);
   const lastWriteRef = useRef({ at: 0, lat: null, lng: null });
   const lastKnownCoordsRef = useRef(null);
+  const wasTrackingRef = useRef(false);
 
   const getCachedCoords = useCallback(() => {
     const cached = lastKnownCoordsRef.current;
@@ -45,6 +48,25 @@ export function useCourierShiftAndLocation({
     );
   }, [shifts, isDomiciliario, activeOperator]);
 
+  const hasActiveOrder = useMemo(() => {
+    if (!isDomiciliario || !activeOperator) return false;
+    return orders.some(
+      (o) =>
+        o.domiciliarioId === activeOperator.id &&
+        (o.estado === 'Pendiente' || o.estado === 'En Ruta')
+    );
+  }, [orders, isDomiciliario, activeOperator]);
+
+  useEffect(() => {
+    if (!user?.uid || !isDomiciliario || activeShift || hasActiveOrder) {
+      setPausedAfterShiftEnd(false);
+    }
+  }, [user?.uid, isDomiciliario, activeShift, hasActiveOrder]);
+
+  const shouldTrackGps = Boolean(
+    isDomiciliario && user?.uid && (!pausedAfterShiftEnd || activeShift || hasActiveOrder)
+  );
+
   const markLocationInactive = useCallback(async () => {
     if (!user?.uid || !isDomiciliario) return;
     try {
@@ -54,6 +76,7 @@ export function useCourierShiftAndLocation({
           uid: user.uid,
           nombre: activeOperator?.nombre || '',
           active: false,
+          shiftId: null,
           updatedAt: new Date().toISOString()
         },
         { merge: true }
@@ -62,6 +85,64 @@ export function useCourierShiftAndLocation({
       // Ignore cleanup errors during signOut/unmount
     }
   }, [user?.uid, isDomiciliario, activeOperator?.nombre]);
+
+  const publishLocationCoords = useCallback(
+    async (rawCoords, { shiftOverride = null, active = true } = {}) => {
+      if (!user?.uid || !isDomiciliario || !rawCoords) return;
+      const lat = Number(rawCoords.latitude ?? rawCoords.lat);
+      const lng = Number(rawCoords.longitude ?? rawCoords.lng);
+      if (
+        !Number.isFinite(lat) ||
+        !Number.isFinite(lng) ||
+        lat < -90 ||
+        lat > 90 ||
+        lng < -180 ||
+        lng > 180
+      ) {
+        return;
+      }
+
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+      const roundedAccuracy = Number.isFinite(Number(rawCoords.accuracy))
+        ? Math.round(Number(rawCoords.accuracy))
+        : 0;
+      const speedVal = Number(rawCoords.speed);
+      const headingVal = Number(rawCoords.heading);
+      const shiftMeta = shiftOverride || activeShift || null;
+
+      lastFixMsRef.current = now;
+      lastKnownCoordsRef.current = { lat, lng, accuracy: roundedAccuracy, at: now };
+      lastWriteRef.current = { at: now, lat, lng };
+      setLastFixAt(nowIso);
+      setAccuracy(roundedAccuracy);
+
+      try {
+        await setDoc(
+          getDocRef('courierLocations', user.uid),
+          {
+            uid: user.uid,
+            nombre: activeOperator?.nombre || '',
+            lat,
+            lng,
+            accuracy: roundedAccuracy,
+            speed: Number.isFinite(speedVal) ? speedVal : null,
+            heading: Number.isFinite(headingVal) ? headingVal : null,
+            active: Boolean(active),
+            shiftId: shiftMeta?.id || null,
+            tipoTurno: shiftMeta?.tipoTurno || null,
+            updatedAt: nowIso
+          },
+          { merge: true }
+        );
+        if (active) setGpsStatus('active');
+      } catch (err) {
+        console.error('Error publicando ubicación GPS:', err);
+        setGpsStatus('error');
+      }
+    },
+    [user?.uid, isDomiciliario, activeOperator?.nombre, activeShift]
+  );
 
   const stopGpsWatch = useCallback(() => {
     if (watchIdRef.current !== null && typeof navigator !== 'undefined' && navigator.geolocation) {
@@ -84,11 +165,17 @@ export function useCourierShiftAndLocation({
   }, []);
 
   useEffect(() => {
-    if (!isDomiciliario || !user?.uid || !activeShift) {
+    if (!shouldTrackGps) {
       stopGpsWatch();
       setGpsStatus('idle');
+      if (wasTrackingRef.current) {
+        wasTrackingRef.current = false;
+        markLocationInactive();
+      }
       return undefined;
     }
+
+    wasTrackingRef.current = true;
 
     if (typeof navigator === 'undefined' || !('geolocation' in navigator)) {
       setGpsStatus('unsupported');
@@ -125,17 +212,6 @@ export function useCourierShiftAndLocation({
         })
         .catch(() => {});
     };
-
-    const handleVisibilityChange = () => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        requestWakeLock();
-      }
-    };
-
-    requestWakeLock();
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
 
     const pushLocation = async (coords) => {
       if (cancelled || !coords) return;
@@ -189,8 +265,8 @@ export function useCourierShiftAndLocation({
             speed: Number.isFinite(coords.speed) ? coords.speed : null,
             heading: Number.isFinite(coords.heading) ? coords.heading : null,
             active: true,
-            shiftId: activeShift.id,
-            tipoTurno: activeShift.tipoTurno,
+            shiftId: activeShift?.id || null,
+            tipoTurno: activeShift?.tipoTurno || null,
             updatedAt: nowIso
           },
           { merge: true }
@@ -212,35 +288,83 @@ export function useCourierShiftAndLocation({
       }
     };
 
+    const requestImmediateFix = () => {
+      if (cancelled || !navigator.geolocation) return;
+      navigator.geolocation.getCurrentPosition(
+        (position) => pushLocation(position.coords),
+        (err) => {
+          if (cancelled) return;
+          if (err?.code === 1) {
+            setGpsStatus('denied');
+            return;
+          }
+          // Fallback a ubicación por red/Wi-Fi si alta precisión tarda o falla en interiores
+          navigator.geolocation.getCurrentPosition(
+            (position) => pushLocation(position.coords),
+            (fallbackErr) => {
+              if (cancelled) return;
+              if (fallbackErr?.code === 1) setGpsStatus('denied');
+              else if (Date.now() - lastFixMsRef.current > 30000) setGpsStatus('error');
+            },
+            {
+              enableHighAccuracy: false,
+              maximumAge: 30000,
+              timeout: 10000
+            }
+          );
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 10000,
+          timeout: 10000
+        }
+      );
+    };
+
+    const handleVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        requestWakeLock();
+        requestImmediateFix();
+      }
+    };
+
+    const handleOnline = () => {
+      requestImmediateFix();
+    };
+
+    requestWakeLock();
+    requestImmediateFix();
+
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleOnline);
+    }
+
     watchIdRef.current = navigator.geolocation.watchPosition(
       (position) => {
         pushLocation(position.coords);
       },
       (err) => {
+        if (cancelled) return;
         if (err.code === 1) {
           setGpsStatus('denied');
         } else {
-          setGpsStatus('error');
+          // Intentar lectura de respaldo por red antes de marcar error
+          requestImmediateFix();
         }
       },
       {
         enableHighAccuracy: true,
-        maximumAge: 0,
-        timeout: 8000
+        maximumAge: 5000,
+        timeout: 15000
       }
     );
 
     heartbeatIdRef.current = setInterval(() => {
       if (cancelled || Date.now() - lastFixMsRef.current < POLL_HEARTBEAT_MS) return;
-      navigator.geolocation.getCurrentPosition(
-        (position) => pushLocation(position.coords),
-        () => {},
-        {
-          enableHighAccuracy: true,
-          maximumAge: 0,
-          timeout: 5000
-        }
-      );
+      requestImmediateFix();
     }, POLL_HEARTBEAT_MS);
 
     return () => {
@@ -248,9 +372,20 @@ export function useCourierShiftAndLocation({
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', handleVisibilityChange);
       }
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleOnline);
+      }
       stopGpsWatch();
     };
-  }, [isDomiciliario, user?.uid, activeOperator?.nombre, activeShift, stopGpsWatch]);
+  }, [
+    shouldTrackGps,
+    user?.uid,
+    activeOperator?.nombre,
+    activeShift?.id,
+    activeShift?.tipoTurno,
+    stopGpsWatch,
+    markLocationInactive
+  ]);
 
   const startShift = useCallback(
     async (tipoTurno) => {
@@ -294,6 +429,13 @@ export function useCourierShiftAndLocation({
           fechaClave: getBogotaDateKey()
         });
 
+        if (coords) {
+          publishLocationCoords(coords, {
+            shiftOverride: { id: shiftRef.id, tipoTurno },
+            active: true
+          });
+        }
+
         logSystemActivity({
           operator: activeOperator,
           accion: 'INICIO_TURNO',
@@ -318,7 +460,16 @@ export function useCourierShiftAndLocation({
         setShiftBusy(false);
       }
     },
-    [isDomiciliario, activeOperator, user?.uid, activeShift, config, getCachedCoords, showToast]
+    [
+      isDomiciliario,
+      activeOperator,
+      user?.uid,
+      activeShift,
+      config,
+      getCachedCoords,
+      publishLocationCoords,
+      showToast
+    ]
   );
 
   const endShift = useCallback(async () => {
@@ -350,8 +501,11 @@ export function useCourierShiftAndLocation({
         fecha: nowIso
       });
 
-      stopGpsWatch();
-      await markLocationInactive();
+      if (!hasActiveOrder) {
+        setPausedAfterShiftEnd(true);
+        stopGpsWatch();
+        await markLocationInactive();
+      }
       showToast('Turno finalizado correctamente');
     } catch (err) {
       console.error(err);
@@ -359,15 +513,27 @@ export function useCourierShiftAndLocation({
     } finally {
       setShiftBusy(false);
     }
-  }, [activeShift, activeOperator, config, getCachedCoords, stopGpsWatch, markLocationInactive, showToast]);
+  }, [
+    activeShift,
+    activeOperator,
+    config,
+    hasActiveOrder,
+    getCachedCoords,
+    stopGpsWatch,
+    markLocationInactive,
+    showToast
+  ]);
 
   return {
     activeShift,
+    hasActiveOrder,
+    isTrackingGps: shouldTrackGps,
     gpsStatus,
     lastFixAt,
     accuracy,
     shiftBusy,
     getCachedCoords,
+    publishLocationCoords,
     startShift,
     endShift,
     stopGpsAndMarkInactive: async () => {

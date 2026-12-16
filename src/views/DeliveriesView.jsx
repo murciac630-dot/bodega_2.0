@@ -487,6 +487,10 @@ export default function DeliveriesView({
 
       setLocalArrivedOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
 
+      if (isDom && coords) {
+        shiftControls?.publishLocationCoords?.(coords);
+      }
+
       logSystemActivity({
         operator: activeOperator,
         accion: 'LLEGADA_CLIENTE',
@@ -563,6 +567,9 @@ export default function DeliveriesView({
 
       if (coords) {
         setRouteOriginCoords(coords);
+        if (isDom) {
+          shiftControls?.publishLocationCoords?.(coords);
+        }
       }
 
       logSystemActivity({
@@ -849,6 +856,9 @@ export default function DeliveriesView({
           fallbackCoords: shiftControls?.getCachedCoords?.() || routeOriginCoords || null,
           timeoutMs: 2500
         });
+        if (gpsCapture?.coords) {
+          shiftControls?.publishLocationCoords?.(gpsCapture.coords);
+        }
       }
       const nowIso = new Date().toISOString();
       const orderRef = getDocRef('orders', order.id);
@@ -2689,7 +2699,7 @@ export default function DeliveriesView({
                 <span className="text-xs font-bold uppercase tracking-wider text-purple-300 flex items-center gap-1.5">
                   <Clock className="w-4 h-4 text-orange-400" /> Control de Turno y GPS
                 </span>
-                {activeShift && renderGpsStatusBadge()}
+                {(activeShift || shiftControls?.isTrackingGps) && renderGpsStatusBadge()}
               </div>
               {activeShift ? (
                 <p className="text-xs text-slate-300">
@@ -2699,7 +2709,9 @@ export default function DeliveriesView({
                 </p>
               ) : (
                 <p className="text-xs text-slate-400">
-                  Inicia tu turno para activar el seguimiento GPS en tiempo real cada segundo y registrar tu jornada.
+                  {shiftControls?.isTrackingGps
+                    ? 'GPS en vivo activo (domi extra / conectado). Inicia tu turno solo si deseas registrar jornada con base.'
+                    : 'Inicia tu turno para registrar tu jornada y activar el seguimiento GPS en tiempo real.'}
                 </p>
               )}
             </div>

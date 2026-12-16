@@ -706,6 +706,7 @@ export default function App() {
     activeOperator,
     isDomiciliario,
     shifts,
+    orders,
     config,
     showToast
   });
