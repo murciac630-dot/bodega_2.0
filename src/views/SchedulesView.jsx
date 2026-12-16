@@ -4,11 +4,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  Filter,
   RotateCcw,
   Save,
-  Upload
+  Trash2,
+  Upload,
+  UserPlus,
+  X
 } from 'lucide-react';
-import { writeBatch } from 'firebase/firestore';
+import { deleteDoc, writeBatch } from 'firebase/firestore';
+import { ConfirmModal } from '../components/ui';
 import { db, getDocRef } from '../firebase';
 import {
   WEEK_DAYS,
@@ -29,10 +34,48 @@ import {
 } from '../utils/spreadsheet';
 import { logSystemActivity } from '../utils/activityLog';
 
-const buildWeekRowsFromSaved = (operativeStaff, savedWeekSchedules = []) => {
+const buildEmptyRowForMember = (member) => {
+  const dias = {};
+  for (const day of WEEK_DAYS) {
+    dias[day.key] = '';
+  }
+  return {
+    uid: member.uid,
+    nombre: member.nombre,
+    rol: member.rol,
+    dias,
+    notas: ''
+  };
+};
+
+const buildWeekRowsFromSaved = (operativeStaff, savedWeekSchedules = [], excludedSet = null) => {
   const byUid = new Map(savedWeekSchedules.map((s) => [s.uid, s]));
+  const hasSavedDocs = savedWeekSchedules.length > 0;
   const rows = {};
+
+  if (hasSavedDocs) {
+    const staffByUid = new Map(operativeStaff.map((m) => [m.uid, m]));
+    for (const saved of savedWeekSchedules) {
+      if (!saved?.uid) continue;
+      if (excludedSet?.has(saved.uid)) continue;
+      const member = staffByUid.get(saved.uid);
+      const dias = {};
+      for (const day of WEEK_DAYS) {
+        dias[day.key] = saved?.dias?.[day.key] ?? '';
+      }
+      rows[saved.uid] = {
+        uid: saved.uid,
+        nombre: member?.nombre || saved.nombre || 'Colaborador',
+        rol: member?.rol || saved.rol || '',
+        dias,
+        notas: saved?.notas ?? ''
+      };
+    }
+    return rows;
+  }
+
   for (const member of operativeStaff) {
+    if (excludedSet?.has(member.uid)) continue;
     const saved = byUid.get(member.uid);
     const dias = {};
     for (const day of WEEK_DAYS) {
@@ -70,6 +113,14 @@ export default function SchedulesView({
   const [templateWeeksCount, setTemplateWeeksCount] = useState(2);
   // pendingWeeksMap stores unsaved edits or imported multi-week drafts keyed by weekStart
   const [pendingWeeksMap, setPendingWeeksMap] = useState({});
+  // Tracks collaborators explicitly removed from an unsaved/emptied week during this session
+  const [excludedUidsByWeek, setExcludedUidsByWeek] = useState({});
+  const [filterCollaboratorUid, setFilterCollaboratorUid] = useState('ALL');
+  const [filterDayKey, setFilterDayKey] = useState('ALL');
+  const [onlyAssignedForDay, setOnlyAssignedForDay] = useState(false);
+  const [addMemberUid, setAddMemberUid] = useState('');
+  const [confirmRemoveMember, setConfirmRemoveMember] = useState(null);
+  const [removingMember, setRemovingMember] = useState(false);
   const [saving, setSaving] = useState(false);
 
   const operativeStaff = useMemo(
@@ -124,13 +175,62 @@ export default function SchedulesView({
     [schedulesByWeek, weekStart]
   );
 
+  const currentExcludedSet = useMemo(
+    () => new Set(excludedUidsByWeek[weekStart] || []),
+    [excludedUidsByWeek, weekStart]
+  );
+
   const currentDraft = pendingWeeksMap[weekStart] || null;
 
   const activeRows = useMemo(() => {
     if (!isAdmin) return {};
     if (currentDraft) return currentDraft.rows;
-    return buildWeekRowsFromSaved(operativeStaff, savedWeekSchedules);
-  }, [isAdmin, currentDraft, operativeStaff, savedWeekSchedules]);
+    return buildWeekRowsFromSaved(operativeStaff, savedWeekSchedules, currentExcludedSet);
+  }, [isAdmin, currentDraft, operativeStaff, savedWeekSchedules, currentExcludedSet]);
+
+  const activeMembersInWeek = useMemo(() => {
+    const entries = Object.values(activeRows || {});
+    return entries.sort(
+      (a, b) =>
+        (a.rol || '').localeCompare(b.rol || '') ||
+        (a.nombre || '').localeCompare(b.nombre || '')
+    );
+  }, [activeRows]);
+
+  const missingOperativeMembers = useMemo(() => {
+    const presentUids = new Set(Object.keys(activeRows || {}));
+    return operativeStaff.filter((member) => !presentUids.has(member.uid));
+  }, [operativeStaff, activeRows]);
+
+  const visibleDays = useMemo(() => {
+    if (filterDayKey === 'ALL') return WEEK_DAYS.map((d, idx) => ({ ...d, dayIndex: idx }));
+    const idx = WEEK_DAYS.findIndex((d) => d.key === filterDayKey);
+    if (idx === -1) return WEEK_DAYS.map((d, i) => ({ ...d, dayIndex: i }));
+    return [{ ...WEEK_DAYS[idx], dayIndex: idx }];
+  }, [filterDayKey]);
+
+  const effectiveFilterCollaboratorUid = useMemo(() => {
+    if (filterCollaboratorUid === 'ALL') return 'ALL';
+    return activeMembersInWeek.some((m) => m.uid === filterCollaboratorUid)
+      ? filterCollaboratorUid
+      : 'ALL';
+  }, [filterCollaboratorUid, activeMembersInWeek]);
+
+  const filteredMembersInWeek = useMemo(() => {
+    return activeMembersInWeek.filter((row) => {
+      if (effectiveFilterCollaboratorUid !== 'ALL' && row.uid !== effectiveFilterCollaboratorUid) {
+        return false;
+      }
+      if (filterDayKey !== 'ALL' && onlyAssignedForDay) {
+        const dayVal = row.dias?.[filterDayKey] ?? '';
+        if (isRestOrEmptyScheduleValue(dayVal)) return false;
+      }
+      return true;
+    });
+  }, [activeMembersInWeek, effectiveFilterCollaboratorUid, filterDayKey, onlyAssignedForDay]);
+
+  const hasActiveFilters =
+    effectiveFilterCollaboratorUid !== 'ALL' || filterDayKey !== 'ALL' || onlyAssignedForDay;
 
   const mySchedule = useMemo(
     () => savedWeekSchedules.find((s) => s.uid === activeOperator.id) || null,
@@ -159,13 +259,18 @@ export default function SchedulesView({
 
   const updateCurrentWeekDraft = (updater) => {
     setPendingWeeksMap((prev) => {
+      const baseRows = buildWeekRowsFromSaved(
+        operativeStaff,
+        savedWeekSchedules,
+        currentExcludedSet
+      );
       const base = prev[weekStart] || {
         weekStart,
         weekEnd: addDaysToDateKey(weekStart, 6),
         incluyeLunesFestivo:
           savedWeekSchedules.some((s) => s.incluyeLunesFestivo) ||
-          computeHasHolidayShift(buildWeekRowsFromSaved(operativeStaff, savedWeekSchedules)),
-        rows: buildWeekRowsFromSaved(operativeStaff, savedWeekSchedules)
+          computeHasHolidayShift(baseRows),
+        rows: baseRows
       };
       const updated = updater(base);
       return { ...prev, [weekStart]: updated };
@@ -217,6 +322,90 @@ export default function SchedulesView({
     });
   };
 
+  const handleAddMemberToWeek = () => {
+    if (!addMemberUid) return;
+    const member = operativeStaff.find((m) => m.uid === addMemberUid);
+    if (!member) return;
+
+    setExcludedUidsByWeek((prev) => {
+      const list = (prev[weekStart] || []).filter((id) => id !== member.uid);
+      return { ...prev, [weekStart]: list };
+    });
+
+    updateCurrentWeekDraft((draft) => {
+      if (draft.rows[member.uid]) return draft;
+      return {
+        ...draft,
+        rows: {
+          ...draft.rows,
+          [member.uid]: buildEmptyRowForMember(member)
+        }
+      };
+    });
+
+    setAddMemberUid('');
+    showToast(`${member.nombre} agregado a la malla de esta semana. Recuerda guardar los cambios.`);
+  };
+
+  const handleConfirmRemoveCollaborator = async () => {
+    if (!confirmRemoveMember) return;
+    const target = confirmRemoveMember;
+    const savedDoc = savedWeekSchedules.find((s) => s.uid === target.uid);
+
+    setRemovingMember(true);
+    try {
+      if (savedDoc) {
+        await deleteDoc(getDocRef('schedules', savedDoc.id || `${weekStart}_${target.uid}`));
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'MALLA_COLABORADOR_ELIMINADO',
+          categoria: 'HORARIOS',
+          descripcion: `Colaborador ${target.nombre} eliminado de la malla de turnos (semana ${weekStart})`,
+          referenciaId: `${weekStart}_${target.uid}`,
+          config
+        });
+      }
+
+      setExcludedUidsByWeek((prev) => {
+        const set = new Set(prev[weekStart] || []);
+        set.add(target.uid);
+        return { ...prev, [weekStart]: Array.from(set) };
+      });
+
+      setPendingWeeksMap((prev) => {
+        if (!prev[weekStart]) return prev;
+        const nextRows = { ...(prev[weekStart].rows || {}) };
+        delete nextRows[target.uid];
+        return {
+          ...prev,
+          [weekStart]: {
+            ...prev[weekStart],
+            rows: nextRows
+          }
+        };
+      });
+
+      if (filterCollaboratorUid === target.uid) {
+        setFilterCollaboratorUid('ALL');
+      }
+
+      setConfirmRemoveMember(null);
+      showToast(
+        savedDoc
+          ? `${target.nombre} fue eliminado de la malla de esta semana`
+          : `${target.nombre} fue quitado de esta semana`
+      );
+    } catch (err) {
+      console.error(err);
+      showToast(
+        formatFirestoreError(err, 'No fue posible eliminar al colaborador de la malla'),
+        'error'
+      );
+    } finally {
+      setRemovingMember(false);
+    }
+  };
+
   const handleDownloadTemplate = async (format) => {
     const count = Math.max(1, Math.min(8, Number(templateWeeksCount) || 1));
     const weekBlocks = [];
@@ -225,9 +414,15 @@ export default function SchedulesView({
       const blockWeekStart = addDaysToDateKey(weekStart, i * 7);
       const pendingBlock = pendingWeeksMap[blockWeekStart];
       const savedBlock = schedulesByWeek.get(blockWeekStart) || [];
+      const excludedBlock = new Set(excludedUidsByWeek[blockWeekStart] || []);
       const blockRowsMap = pendingBlock
         ? pendingBlock.rows
-        : buildWeekRowsFromSaved(operativeStaff, savedBlock);
+        : buildWeekRowsFromSaved(operativeStaff, savedBlock, excludedBlock);
+      const blockMembers = Object.values(blockRowsMap).sort(
+        (a, b) =>
+          (a.rol || '').localeCompare(b.rol || '') ||
+          (a.nombre || '').localeCompare(b.nombre || '')
+      );
 
       const headers = [
         'UID',
@@ -239,20 +434,17 @@ export default function SchedulesView({
         'Notas'
       ];
 
-      const rows = operativeStaff.map((member) => {
-        const row = blockRowsMap[member.uid];
-        return [
-          member.uid,
-          member.nombre,
-          member.rol,
-          ...WEEK_DAYS.map((d) => {
-            const existing = String(row?.dias?.[d.key] ?? '').trim();
-            if (existing) return existing;
-            return d.extendedOnly ? 'DAY OFF' : '—';
-          }),
-          row?.notas || ''
-        ];
-      });
+      const rows = blockMembers.map((row) => [
+        row.uid,
+        row.nombre,
+        row.rol,
+        ...WEEK_DAYS.map((d) => {
+          const existing = String(row?.dias?.[d.key] ?? '').trim();
+          if (existing) return existing;
+          return d.extendedOnly ? 'DAY OFF' : '—';
+        }),
+        row?.notas || ''
+      ]);
 
       weekBlocks.push({
         bannerTitle: formatScheduleWeekBanner(i + 1, blockWeekStart),
@@ -395,6 +587,12 @@ export default function SchedulesView({
         }
       }
 
+      if (operations.length === 0) {
+        showToast('No hay colaboradores en esta semana para guardar', 'warning');
+        setSaving(false);
+        return;
+      }
+
       // Commit in chunks under Firestore's 500-operation batch limit
       const CHUNK_SIZE = 400;
       for (let i = 0; i < operations.length; i += CHUNK_SIZE) {
@@ -435,7 +633,14 @@ export default function SchedulesView({
 
   const handleDiscardDrafts = () => {
     setPendingWeeksMap({});
+    setExcludedUidsByWeek({});
     showToast('Cambios sin guardar descartados', 'info');
+  };
+
+  const clearTableFilters = () => {
+    setFilterCollaboratorUid('ALL');
+    setFilterDayKey('ALL');
+    setOnlyAssignedForDay(false);
   };
 
   const currentWeekIdx = availableWeeks.indexOf(weekStart);
@@ -592,7 +797,7 @@ export default function SchedulesView({
               )}
               <button
                 type="button"
-                disabled={saving || operativeStaff.length === 0}
+                disabled={saving || activeMembersInWeek.length === 0}
                 onClick={handleSaveSchedules}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-40 text-white text-xs font-bold transition-colors"
               >
@@ -606,6 +811,92 @@ export default function SchedulesView({
                       : 'Guardar Malla'}
               </button>
             </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5 bg-[#0f1229] px-4 py-3 rounded-2xl border border-purple-500/20 text-xs">
+            <span className="inline-flex items-center gap-1.5 font-bold text-purple-200">
+              <Filter className="w-3.5 h-3.5 text-orange-400" /> Filtros:
+            </span>
+
+            <select
+              value={effectiveFilterCollaboratorUid}
+              onChange={(e) => setFilterCollaboratorUid(e.target.value)}
+              aria-label="Filtrar tabla por colaborador"
+              className="bg-[#161a38] border border-purple-500/30 rounded-xl px-3 py-1.5 text-xs font-semibold text-white outline-none focus:border-orange-400 min-w-[190px]"
+            >
+              <option value="ALL">Todos los colaboradores ({activeMembersInWeek.length})</option>
+              {activeMembersInWeek.map((member) => (
+                <option key={member.uid} value={member.uid}>
+                  {member.nombre} ({member.rol})
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={filterDayKey}
+              onChange={(e) => {
+                const nextDay = e.target.value;
+                setFilterDayKey(nextDay);
+                if (nextDay === 'ALL') setOnlyAssignedForDay(false);
+              }}
+              aria-label="Filtrar tabla por día"
+              className="bg-[#161a38] border border-purple-500/30 rounded-xl px-3 py-1.5 text-xs font-semibold text-white outline-none focus:border-orange-400 min-w-[180px]"
+            >
+              <option value="ALL">Todos los días (Mié - Mar)</option>
+              {WEEK_DAYS.map((d, idx) => (
+                <option key={d.key} value={d.key}>
+                  {d.label} ({formatScheduleHeaderDate(addDaysToDateKey(weekStart, idx))})
+                </option>
+              ))}
+            </select>
+
+            {filterDayKey !== 'ALL' && (
+              <label className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-[#161a38] border border-purple-500/25 text-slate-200 font-semibold cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyAssignedForDay}
+                  onChange={(e) => setOnlyAssignedForDay(e.target.checked)}
+                  className="accent-orange-500"
+                />
+                <span>Solo con turno ese día</span>
+              </label>
+            )}
+
+            {hasActiveFilters && (
+              <button
+                type="button"
+                onClick={clearTableFilters}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold transition-colors"
+              >
+                <X className="w-3.5 h-3.5" /> Limpiar filtros
+              </button>
+            )}
+
+            {missingOperativeMembers.length > 0 && (
+              <div className="sm:ml-auto flex items-center gap-1.5">
+                <select
+                  value={addMemberUid}
+                  onChange={(e) => setAddMemberUid(e.target.value)}
+                  aria-label="Seleccionar colaborador para agregar a esta semana"
+                  className="bg-[#161a38] border border-emerald-500/35 rounded-xl px-2.5 py-1.5 text-xs font-semibold text-white outline-none focus:border-emerald-400"
+                >
+                  <option value="">+ Agregar colaborador...</option>
+                  {missingOperativeMembers.map((member) => (
+                    <option key={member.uid} value={member.uid}>
+                      {member.nombre} ({member.rol})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!addMemberUid}
+                  onClick={handleAddMemberToWeek}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-emerald-600/25 hover:bg-emerald-600/40 disabled:opacity-40 border border-emerald-500/40 text-emerald-200 font-bold transition-colors"
+                >
+                  <UserPlus className="w-3.5 h-3.5" /> Agregar
+                </button>
+              </div>
+            )}
           </div>
 
           {pendingWeekKeys.length > 1 && (
@@ -631,40 +922,49 @@ export default function SchedulesView({
           </p>
 
           <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 overflow-x-auto">
-            <div className="px-4 py-2.5 bg-[#141836] border-b border-purple-500/20 flex items-center justify-between gap-2">
+            <div className="px-4 py-2.5 bg-[#141836] border-b border-purple-500/20 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-extrabold tracking-wide text-purple-200 uppercase">
                 {formatScheduleWeekBanner(Math.max(1, currentWeekIdx + 1), weekStart)}
               </span>
-              {currentDraft && (
-                <span className="text-[11px] font-bold text-orange-300">
-                  Borrador sin guardar
+              <div className="flex items-center gap-3">
+                <span className="text-[11px] text-slate-400">
+                  Mostrando <strong className="text-white">{filteredMembersInWeek.length}</strong> de{' '}
+                  <strong className="text-white">{activeMembersInWeek.length}</strong> colaboradores
                 </span>
-              )}
+                {currentDraft && (
+                  <span className="text-[11px] font-bold text-orange-300">
+                    Borrador sin guardar
+                  </span>
+                )}
+              </div>
             </div>
             <table className="w-full text-left text-xs">
               <thead className="bg-[#161a38] text-slate-300 uppercase border-b border-purple-500/20">
                 <tr>
-                  <th className="p-3 min-w-[155px]">Colaborador</th>
-                  {WEEK_DAYS.map((d, idx) => (
+                  <th className="p-3 min-w-[160px]">Colaborador</th>
+                  {visibleDays.map((d) => (
                     <th key={d.key} className="p-3 min-w-[115px] text-center">
                       <span className="block">{d.label}</span>
                       <span className="text-[10px] text-slate-400 font-mono font-normal">
-                        {formatScheduleHeaderDate(addDaysToDateKey(weekStart, idx))}
+                        {formatScheduleHeaderDate(addDaysToDateKey(weekStart, d.dayIndex))}
                       </span>
                     </th>
                   ))}
                   <th className="p-3 min-w-[175px]">Notas</th>
+                  <th className="p-3 w-[68px] text-center">Acción</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-purple-500/10">
-                {operativeStaff.length === 0 ? (
+                {filteredMembersInWeek.length === 0 ? (
                   <tr>
-                    <td colSpan={WEEK_DAYS.length + 2} className="p-8 text-center text-slate-500">
-                      No hay despachadores ni domiciliarios activos.
+                    <td colSpan={visibleDays.length + 3} className="p-8 text-center text-slate-500">
+                      {activeMembersInWeek.length === 0
+                        ? 'No hay colaboradores asignados en esta semana. Puedes agregarlos desde el selector superior.'
+                        : 'Ningún colaborador coincide con los filtros seleccionados.'}
                     </td>
                   </tr>
                 ) : (
-                  operativeStaff.map((member) => {
+                  filteredMembersInWeek.map((member) => {
                     const row = activeRows[member.uid] || { dias: {}, notas: '' };
                     return (
                       <tr key={member.uid} className="hover:bg-[#161a38]/40">
@@ -672,7 +972,7 @@ export default function SchedulesView({
                           <p className="font-bold text-white">{member.nombre}</p>
                           <p className="text-[10px] text-orange-300 uppercase">{member.rol}</p>
                         </td>
-                        {WEEK_DAYS.map((d) => {
+                        {visibleDays.map((d) => {
                           const val = row.dias?.[d.key] ?? '';
                           const isRest = isRestOrEmptyScheduleValue(val);
                           return (
@@ -704,6 +1004,18 @@ export default function SchedulesView({
                             placeholder="Observación"
                             className="w-full px-2 py-1.5 bg-[#161a38] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-600"
                           />
+                        </td>
+                        <td className="p-2 text-center">
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveMember(member)}
+                            disabled={removingMember || saving}
+                            title={`Borrar a ${member.nombre} de esta semana`}
+                            aria-label={`Borrar a ${member.nombre} de la malla de esta semana`}
+                            className="inline-flex items-center justify-center p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/25 border border-rose-500/25 text-rose-300 hover:text-rose-200 disabled:opacity-40 transition-colors"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
                         </td>
                       </tr>
                     );
@@ -785,6 +1097,21 @@ export default function SchedulesView({
           )}
         </div>
       )}
+
+      <ConfirmModal
+        isOpen={Boolean(confirmRemoveMember)}
+        onClose={() => setConfirmRemoveMember(null)}
+        onConfirm={handleConfirmRemoveCollaborator}
+        title="Borrar colaborador de la malla"
+        message={
+          confirmRemoveMember
+            ? `¿Borrar a "${confirmRemoveMember.nombre}" (${confirmRemoveMember.rol}) de la malla de turnos de la semana ${formatScheduleWeekOptionLabel(weekStart)}? Si ya tenía horario publicado para esta semana, se eliminará de su vista y podrás volver a agregarlo cuando lo necesites.`
+            : ''
+        }
+        confirmLabel="Sí, borrar de la malla"
+        busy={removingMember}
+        danger
+      />
     </div>
   );
 }

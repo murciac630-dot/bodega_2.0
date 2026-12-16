@@ -626,7 +626,8 @@ service cloud.firestore {
           );
       }
 
-      allow read: if callerRole() == 'Administrador';
+      allow read: if callerRole() == 'Administrador'
+        || (callerRole() == 'Despachador' && resource.data.tipo == 'GASTO_OPERATIVO');
       allow create: if canCreateMovement();
       // Only Administrador can edit or delete cash movements; consecutivo and tipo remain immutable.
       allow update: if callerRole() == 'Administrador'

@@ -566,6 +566,24 @@ export default function App() {
           onErr('horario semanal')
         )
       );
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('movements'), where('tipo', '==', 'GASTO_OPERATIVO')),
+          (snap) => {
+            const list = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort(compareByDateDesc);
+            setMovements(list);
+          },
+          (err) => {
+            if (err?.code === 'permission-denied') {
+              setMovements([]);
+              return;
+            }
+            onErr('gastos operativos')(err);
+          }
+        )
+      );
     }
 
     if (isAdmin || isDespachador) {
@@ -659,7 +677,7 @@ export default function App() {
       );
     } else {
       setSuppliers([]);
-      setMovements([]);
+      if (!isDespachador) setMovements([]);
       setCourierLocations([]);
       setSettlements([]);
       if (!isDomiciliario) setShifts([]);
@@ -886,7 +904,12 @@ export default function App() {
       },
       { id: 'livemap', label: 'Mapa en Vivo', icon: MapPin, roles: ['Administrador'] },
       { id: 'payroll', label: 'Liquidación Domis', icon: Coins, roles: ['Administrador'] },
-      { id: 'finance', label: 'Caja y Gastos', icon: Wallet, roles: ['Administrador'] },
+      {
+        id: 'finance',
+        label: isAdmin ? 'Caja y Gastos' : 'Gastos',
+        icon: Wallet,
+        roles: ['Administrador', 'Despachador']
+      },
       {
         id: 'credits',
         label: isAdmin ? 'Créditos y Cruces' : 'Cobro Créditos',
@@ -1265,7 +1288,7 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'finance' && isAdmin && (
+        {activeTab === 'finance' && (isAdmin || isDespachador) && (
           <FinanceView
             kpis={kpis}
             config={config}

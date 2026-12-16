@@ -33,24 +33,36 @@ export default function FinanceView({
   const [saving, setSaving] = useState(false);
 
   const [listMode, setListMode] = useState('expenses');
+  const [sessionExpenses, setSessionExpenses] = useState([]);
   const [editTarget, setEditTarget] = useState(null);
   const [deleteTarget, setDeleteTarget] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
-  const expenses = useMemo(
-    () =>
-      movements.filter(
-        (m) => m.tipo === 'GASTO_OPERATIVO' && isWithinPeriod(m.fecha, periodFilter)
-      ),
-    [movements, periodFilter]
-  );
+  const effectiveListMode = isAdmin ? listMode : 'expenses';
+
+  const expenses = useMemo(() => {
+    const byId = new Map();
+    for (const m of movements) {
+      if (m.tipo === 'GASTO_OPERATIVO' && isWithinPeriod(m.fecha, periodFilter)) {
+        byId.set(m.id, m);
+      }
+    }
+    for (const m of sessionExpenses) {
+      if (!byId.has(m.id) && isWithinPeriod(m.fecha, periodFilter)) {
+        byId.set(m.id, m);
+      }
+    }
+    return Array.from(byId.values()).sort((a, b) =>
+      String(b.fecha || '').localeCompare(String(a.fecha || ''))
+    );
+  }, [movements, sessionExpenses, periodFilter]);
 
   const periodMovements = useMemo(
-    () => movements.filter((m) => isWithinPeriod(m.fecha, periodFilter)),
-    [movements, periodFilter]
+    () => (isAdmin ? movements.filter((m) => isWithinPeriod(m.fecha, periodFilter)) : expenses),
+    [isAdmin, movements, expenses, periodFilter]
   );
 
-  const displayedItems = listMode === 'expenses' ? expenses : periodMovements;
+  const displayedItems = effectiveListMode === 'expenses' ? expenses : periodMovements;
 
   const handleAddExpense = async (event) => {
     event.preventDefault();
@@ -62,7 +74,7 @@ export default function FinanceView({
     try {
       const nowIso = new Date().toISOString();
       const cleanConcepto = concepto.trim();
-      const movRef = await addDoc(getColRef('movements'), {
+      const payload = {
         consecutivo: nextConsecutivo('MOV'),
         tipo: 'GASTO_OPERATIVO',
         descripcion: `[${categoria}] ${cleanConcepto}`,
@@ -74,7 +86,9 @@ export default function FinanceView({
         usuario: activeOperator.nombre,
         rol: activeOperator.rol,
         fecha: nowIso
-      });
+      };
+      const movRef = await addDoc(getColRef('movements'), payload);
+      setSessionExpenses((prev) => [{ id: movRef.id, ...payload }, ...prev]);
       logSystemActivity({
         operator: activeOperator,
         accion: 'GASTO_REGISTRADO',
@@ -86,7 +100,11 @@ export default function FinanceView({
       });
       setConcepto('');
       setMonto('');
-      showToast('Gasto operativo descontado de la bolsa operativa');
+      showToast(
+        isAdmin
+          ? 'Gasto operativo descontado de la bolsa operativa'
+          : 'Gasto operativo registrado correctamente'
+      );
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error registrando gasto'), 'error');
@@ -128,9 +146,13 @@ export default function FinanceView({
     <div className="space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h2 className="text-2xl font-extrabold text-white">Caja, Bolsas Financieras y Gastos</h2>
+          <h2 className="text-2xl font-extrabold text-white">
+            {isAdmin ? 'Caja, Bolsas Financieras y Gastos' : 'Registro de Gastos Operativos'}
+          </h2>
           <p className="text-sm text-slate-400">
-            Los gastos descuentan de la Bolsa Operativa ({config.porcentajeOperativo}% del margen)
+            {isAdmin
+              ? `Los gastos descuentan de la Bolsa Operativa (${config.porcentajeOperativo}% del margen)`
+              : 'Registra gastos operativos del turno; quedarán reflejados automáticamente en la caja del administrador.'}
           </p>
         </div>
         <div className="bg-[#0f1229] border border-purple-500/25 rounded-xl p-1 flex text-xs font-semibold w-fit">
@@ -156,29 +178,31 @@ export default function FinanceView({
         </div>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        <KpiCard
-          title="Fondo Reposición"
-          value={formatCOP(kpis.fondoReposicion)}
-          subtitle="Para compras a proveedores"
-          icon={Package}
-          accent="indigo"
-        />
-        <KpiCard
-          title="Bolsa Costos Operativos"
-          value={formatCOP(kpis.bolsaOperativa)}
-          subtitle="Disponible tras gastos"
-          icon={Wallet}
-          accent="orange"
-        />
-        <KpiCard
-          title="Bolsa Utilidades Netas"
-          value={formatCOP(kpis.bolsaUtilidades)}
-          subtitle="Ganancia neta protegida"
-          icon={TrendingUp}
-          accent="emerald"
-        />
-      </div>
+      {isAdmin && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <KpiCard
+            title="Fondo Reposición"
+            value={formatCOP(kpis.fondoReposicion)}
+            subtitle="Para compras a proveedores"
+            icon={Package}
+            accent="indigo"
+          />
+          <KpiCard
+            title="Bolsa Costos Operativos"
+            value={formatCOP(kpis.bolsaOperativa)}
+            subtitle="Disponible tras gastos"
+            icon={Wallet}
+            accent="orange"
+          />
+          <KpiCard
+            title="Bolsa Utilidades Netas"
+            value={formatCOP(kpis.bolsaUtilidades)}
+            subtitle="Ganancia neta protegida"
+            icon={TrendingUp}
+            accent="emerald"
+          />
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         <form
@@ -248,40 +272,42 @@ export default function FinanceView({
         <div className="lg:col-span-7 bg-[#0f1229] p-5 rounded-2xl border border-purple-500/20">
           <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
             <h3 className="font-bold text-white">
-              {listMode === 'expenses'
+              {effectiveListMode === 'expenses'
                 ? `Gastos Operativos del Periodo (${expenses.length})`
                 : `Movimientos de Caja del Periodo (${periodMovements.length})`}
             </h3>
-            <div className="flex bg-[#161a38] p-1 rounded-xl border border-purple-500/25 text-[11px] font-bold">
-              <button
-                type="button"
-                onClick={() => setListMode('expenses')}
-                className={`px-2.5 py-1 rounded-lg transition ${
-                  listMode === 'expenses'
-                    ? 'bg-purple-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Gastos ({expenses.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setListMode('all')}
-                className={`px-2.5 py-1 rounded-lg transition ${
-                  listMode === 'all'
-                    ? 'bg-purple-600 text-white'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                Todos ({periodMovements.length})
-              </button>
-            </div>
+            {isAdmin && (
+              <div className="flex bg-[#161a38] p-1 rounded-xl border border-purple-500/25 text-[11px] font-bold">
+                <button
+                  type="button"
+                  onClick={() => setListMode('expenses')}
+                  className={`px-2.5 py-1 rounded-lg transition ${
+                    effectiveListMode === 'expenses'
+                      ? 'bg-purple-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Gastos ({expenses.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setListMode('all')}
+                  className={`px-2.5 py-1 rounded-lg transition ${
+                    effectiveListMode === 'all'
+                      ? 'bg-purple-600 text-white'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  Todos ({periodMovements.length})
+                </button>
+              </div>
+            )}
           </div>
 
           <div className="space-y-2.5 max-h-96 overflow-y-auto pr-1">
             {displayedItems.length === 0 ? (
               <p className="text-center text-slate-500 text-sm py-8">
-                {listMode === 'expenses'
+                {effectiveListMode === 'expenses'
                   ? 'No hay gastos operativos registrados en este periodo.'
                   : 'No hay movimientos de caja registrados en este periodo.'}
               </p>
@@ -296,7 +322,7 @@ export default function FinanceView({
                   >
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
-                        {listMode === 'all' && (
+                        {effectiveListMode === 'all' && (
                           <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-200 font-bold text-[10px]">
                             {m.tipo}
                           </span>
