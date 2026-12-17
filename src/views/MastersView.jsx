@@ -1,9 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   Delete,
   Edit3,
   ExternalLink,
   FileSpreadsheet,
+  GitMerge,
   Plus,
   Search,
   UserCheck,
@@ -11,11 +13,13 @@ import {
 } from 'lucide-react';
 import { addDoc, doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
 import BulkImportModal from '../components/BulkImportModal';
+import MergeClientsModal from '../components/MergeClientsModal';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   compareClientsByNameDesc,
   compareProductsBySkuAsc,
+  findDuplicateClientGroups,
   formatCOP,
   formatFirestoreError,
   nextConsecutivo,
@@ -43,8 +47,26 @@ export default function MastersView({
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState(null);
   const [confirmDeleteRecord, setConfirmDeleteRecord] = useState(null);
+  const [mergeModalOpen, setMergeModalOpen] = useState(false);
+  const [mergeInitialIds, setMergeInitialIds] = useState([]);
 
   const queryText = searchTerm.trim().toLowerCase();
+
+  const duplicateClientGroups = useMemo(() => findDuplicateClientGroups(clients), [clients]);
+  const duplicateGroupByClientId = useMemo(() => {
+    const map = new Map();
+    duplicateClientGroups.forEach((group) => {
+      group.clients.forEach((c) => {
+        map.set(c.id, group);
+      });
+    });
+    return map;
+  }, [duplicateClientGroups]);
+
+  const openMergeModal = (clientIds = []) => {
+    setMergeInitialIds(Array.isArray(clientIds) ? clientIds : []);
+    setMergeModalOpen(true);
+  };
 
   const filteredProducts = useMemo(
     () =>
@@ -483,6 +505,25 @@ export default function MastersView({
           </div>
           {(isAdmin || tab === 'products' || tab === 'clients') && (
             <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full sm:w-auto">
+              {isAdmin && tab === 'clients' && (
+                <button
+                  type="button"
+                  onClick={() => openMergeModal()}
+                  className={`w-full sm:w-auto flex items-center justify-center gap-1.5 px-3.5 py-2.5 border text-xs font-bold rounded-xl transition-colors ${
+                    duplicateClientGroups.length > 0
+                      ? 'bg-amber-500/20 hover:bg-amber-500/30 border-amber-400/50 text-amber-200'
+                      : 'bg-purple-500/15 hover:bg-purple-500/25 border-purple-500/35 text-purple-200'
+                  }`}
+                >
+                  <GitMerge className="w-4 h-4" />
+                  Unificar Clientes
+                  {duplicateClientGroups.length > 0 && (
+                    <span className="ml-0.5 px-1.5 py-0.5 rounded-full bg-amber-400 text-[#0f1229] text-[10px] font-black leading-none">
+                      {duplicateClientGroups.length}
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setImportOpen(true)}
@@ -505,6 +546,32 @@ export default function MastersView({
       {!isAdmin && tab === 'products' && (
         <div className="bg-purple-500/10 border border-purple-500/25 rounded-xl px-4 py-2.5 text-xs text-purple-200">
           Como Despachador puedes consultar existencias y crear nuevos productos. Solo el Administrador puede modificar costos, precios o archivar productos.
+        </div>
+      )}
+
+      {isAdmin && tab === 'clients' && duplicateClientGroups.length > 0 && (
+        <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-start gap-2.5 text-xs text-amber-100">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-amber-200">
+                Se detectaron {duplicateClientGroups.length}{' '}
+                {duplicateClientGroups.length === 1
+                  ? 'grupo de clientes duplicados'
+                  : 'grupos de clientes duplicados'}
+              </p>
+              <p className="text-[11px] text-amber-100/80">
+                Unifica los registros repetidos conservando todos sus pedidos, cartera CxC y saldos a favor.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => openMergeModal(duplicateClientGroups[0].clients.map((c) => c.id))}
+            className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-[#0f1229] text-xs font-extrabold transition"
+          >
+            <GitMerge className="w-3.5 h-3.5" /> Revisar y Unificar
+          </button>
         </div>
       )}
 
@@ -618,68 +685,93 @@ export default function MastersView({
                   </td>
                 </tr>
               ) : (
-                filteredClients.map((c) => (
-                  <tr key={c.id} className="hover:bg-[#161a38]/60">
-                    <td className="p-3.5">
-                      <p className="font-bold text-white">{c.nombre}</p>
-                      <p className="text-xs text-slate-400">
-                        {c.telefono} {c.direccion ? `· ${c.direccion}` : ''}
-                      </p>
-                      {sanitizeLocationUrl(c.ubicacionUrl) && (
-                        <a
-                          href={sanitizeLocationUrl(c.ubicacionUrl)}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 mt-1 text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
-                        >
-                          <ExternalLink className="w-3 h-3" /> Ver ubicación
-                        </a>
-                      )}
-                    </td>
-                    <td className="p-3.5">
-                      {c.tarifaTipo === 'Especial' ? (
-                        <span className="bg-emerald-500/20 text-emerald-300 text-xs font-bold px-2.5 py-0.5 rounded-full">
-                          Especial (-{c.descuentoFijo}%)
-                        </span>
-                      ) : (
-                        <span className="text-xs text-slate-400">Estándar</span>
-                      )}
-                    </td>
-                    <td className="p-3.5 font-bold text-purple-300">
-                      {formatCOP(c.saldoCxC)}
-                      {Number(c.saldoAFavor) > 0 && (
-                        <span className="block text-[11px] text-emerald-400 font-semibold">
-                          A favor: {formatCOP(c.saldoAFavor)}
-                        </span>
-                      )}
-                    </td>
-                    <td className="p-3.5 text-right whitespace-nowrap">
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setForm(c);
-                            setModalOpen(true);
-                          }}
-                          className="p-1.5 text-slate-400 hover:text-orange-400"
-                          title="Editar cliente"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                      )}
-                      {isAdmin && (
-                        <button
-                          type="button"
-                          onClick={() => requestDelete(c)}
-                          className="p-1.5 text-rose-400 hover:text-rose-300"
-                          title="Eliminar cliente"
-                        >
-                          <Delete className="w-4 h-4" />
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))
+                filteredClients.map((c) => {
+                  const dupGroup = duplicateGroupByClientId.get(c.id);
+                  return (
+                    <tr key={c.id} className="hover:bg-[#161a38]/60">
+                      <td className="p-3.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="font-bold text-white">{c.nombre}</p>
+                          {isAdmin && dupGroup && (
+                            <button
+                              type="button"
+                              onClick={() => openMergeModal(dupGroup.clients.map((item) => item.id))}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 text-[10px] font-bold text-amber-200 transition"
+                              title={`Posible duplicado (${dupGroup.clients.length} registros · ${dupGroup.reason}). Haz clic para unificar.`}
+                            >
+                              <GitMerge className="w-2.5 h-2.5" /> Duplicado ({dupGroup.clients.length})
+                            </button>
+                          )}
+                        </div>
+                        <p className="text-xs text-slate-400">
+                          {c.telefono} {c.direccion ? `· ${c.direccion}` : ''}
+                        </p>
+                        {sanitizeLocationUrl(c.ubicacionUrl) && (
+                          <a
+                            href={sanitizeLocationUrl(c.ubicacionUrl)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 mt-1 text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 underline underline-offset-2"
+                          >
+                            <ExternalLink className="w-3 h-3" /> Ver ubicación
+                          </a>
+                        )}
+                      </td>
+                      <td className="p-3.5">
+                        {c.tarifaTipo === 'Especial' ? (
+                          <span className="bg-emerald-500/20 text-emerald-300 text-xs font-bold px-2.5 py-0.5 rounded-full">
+                            Especial (-{c.descuentoFijo}%)
+                          </span>
+                        ) : (
+                          <span className="text-xs text-slate-400">Estándar</span>
+                        )}
+                      </td>
+                      <td className="p-3.5 font-bold text-purple-300">
+                        {formatCOP(c.saldoCxC)}
+                        {Number(c.saldoAFavor) > 0 && (
+                          <span className="block text-[11px] text-emerald-400 font-semibold">
+                            A favor: {formatCOP(c.saldoAFavor)}
+                          </span>
+                        )}
+                      </td>
+                      <td className="p-3.5 text-right whitespace-nowrap">
+                        {isAdmin && dupGroup && (
+                          <button
+                            type="button"
+                            onClick={() => openMergeModal(dupGroup.clients.map((item) => item.id))}
+                            className="p-1.5 text-amber-300 hover:text-amber-200"
+                            title="Unificar este cliente con sus duplicados"
+                          >
+                            <GitMerge className="w-4 h-4" />
+                          </button>
+                        )}
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setForm(c);
+                              setModalOpen(true);
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-orange-400"
+                            title="Editar cliente"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                        )}
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => requestDelete(c)}
+                            className="p-1.5 text-rose-400 hover:text-rose-300"
+                            title="Eliminar cliente"
+                          >
+                            <Delete className="w-4 h-4" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               ))}
 
             {tab === 'suppliers' &&
@@ -936,6 +1028,18 @@ export default function MastersView({
         existingClients={clients}
         existingSuppliers={suppliers}
         isAdmin={isAdmin}
+        activeOperator={activeOperator}
+        config={config}
+        showToast={showToast}
+      />
+      <MergeClientsModal
+        isOpen={mergeModalOpen}
+        onClose={() => setMergeModalOpen(false)}
+        clients={clients}
+        orders={orders}
+        movements={movements}
+        duplicateGroups={duplicateClientGroups}
+        initialSelectedIds={mergeInitialIds}
         activeOperator={activeOperator}
         config={config}
         showToast={showToast}

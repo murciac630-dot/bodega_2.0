@@ -16,6 +16,7 @@ import {
   buildEditedMovementPayload,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
+  buildMergedClientProposal,
   buildSupplierSalesReport,
   buildWhatsAppAccountStatementText,
   buildWhatsAppReceiptText,
@@ -25,6 +26,7 @@ import {
   calculateDispatcherSettlement,
   calculateDistanceMeters,
   calculatePosTotals,
+  collectClientMergeReferences,
   compareByDateDesc,
   compareClientsByNameDesc,
   compareOrdersForDeliveryRoute,
@@ -35,6 +37,7 @@ import {
   escapeHtml,
   evaluateDispatcherShift,
   filterClientSuggestions,
+  findDuplicateClientGroups,
   findScheduledShiftForDate,
   formatCOP,
   formatDateTime,
@@ -68,6 +71,7 @@ import {
   parseQuantityInput,
   parseScheduleImportRows,
   parseScheduleTimeRange,
+  pickRecommendedPrimaryClient,
   resolveInitialDispatchStatus,
   roundQuantity,
   sanitizeLocationUrl,
@@ -2418,6 +2422,96 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
         soportePagoIds: ['ord1', 'ord1__p2', 'ord1__p2', 'ord1__p3']
       })
     ).toEqual(['ord1', 'ord1__p2', 'ord1__p3']);
+  });
+
+  it('detecta grupos de clientes duplicados por nombre o teléfono y prepara la unificación sin perder saldos ni historial', () => {
+    const clients = [
+      {
+        id: 'c1',
+        nombre: 'Mateo Castilla',
+        telefono: '+57 316 2270432',
+        direccion: 'Violeta del castillo',
+        ubicacionUrl: 'https://maps.app.goo.gl/abc',
+        tarifaTipo: 'Estándar',
+        descuentoFijo: 0,
+        limiteCredito: 300000,
+        saldoCxC: 40000,
+        saldoAFavor: 5000
+      },
+      {
+        id: 'c2',
+        nombre: 'Mateo Castilla',
+        telefono: '3162270432',
+        direccion: 'Violetas del',
+        ubicacionUrl: '',
+        tarifaTipo: 'Especial',
+        descuentoFijo: 10,
+        limiteCredito: 500000,
+        saldoCxC: 25000,
+        saldoAFavor: 10000
+      },
+      {
+        id: 'c3',
+        nombre: 'mateo castílla',
+        telefono: '+57 316-227-0432',
+        direccion: 'Violetas del',
+        ubicacionUrl: '',
+        tarifaTipo: 'Estándar',
+        descuentoFijo: 0,
+        limiteCredito: 200000,
+        saldoCxC: 0,
+        saldoAFavor: 0
+      },
+      {
+        id: 'c4',
+        nombre: 'Ana Único',
+        telefono: '3001112233',
+        direccion: 'Calle 10'
+      }
+    ];
+
+    const groups = findDuplicateClientGroups(clients);
+    expect(groups).toHaveLength(1);
+    expect(groups[0].clients[0].id).toBe('c1');
+    expect(groups[0].clients.map((c) => c.id).sort()).toEqual(['c1', 'c2', 'c3']);
+    expect(groups[0].reason).toBe('Nombre y teléfono');
+
+    const orders = [
+      { id: 'o1', clienteId: 'c1' },
+      { id: 'o2', clienteId: 'c2' },
+      { id: 'o3', clienteId: 'c3' },
+      { id: 'o4', clienteId: 'c4' }
+    ];
+    const movements = [
+      { id: 'm1', tipo: 'ABONO_CLIENTE', referenciaId: 'c2' },
+      { id: 'm2', tipo: 'SALDO_A_FAVOR', referenciaId: 'o2', clienteId: 'c2' },
+      { id: 'm3', tipo: 'CRUCE_PROVEEDOR', clienteId: 'c3' },
+      { id: 'm4', tipo: 'ELIMINACION_MAESTRO', referenciaId: 'c3' }
+    ];
+
+    const primary = pickRecommendedPrimaryClient(groups[0].clients, orders, movements);
+    expect(primary.id).toBe('c1');
+
+    const proposal = buildMergedClientProposal(primary, [clients[1], clients[2]]);
+    expect(proposal).toEqual({
+      nombre: 'Mateo Castilla',
+      telefono: '+57 316 2270432',
+      direccion: 'Violeta del castillo',
+      ubicacionUrl: 'https://maps.app.goo.gl/abc',
+      tarifaTipo: 'Especial',
+      descuentoFijo: 10,
+      limiteCredito: 500000,
+      saldoCxC: 65000,
+      saldoAFavor: 15000
+    });
+
+    const refs = collectClientMergeReferences('c1', ['c2', 'c3'], orders, movements);
+    expect(refs.ordersToUpdate.map((o) => o.id)).toEqual(['o2', 'o3']);
+    expect(refs.movementsToUpdate.map((item) => ({ id: item.movement.id, patch: item.patch }))).toEqual([
+      { id: 'm1', patch: { referenciaId: 'c1' } },
+      { id: 'm2', patch: { clienteId: 'c1' } },
+      { id: 'm3', patch: { clienteId: 'c1' } }
+    ]);
   });
 });
 

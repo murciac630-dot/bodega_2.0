@@ -3043,6 +3043,239 @@ export const staffHasRole = (member, role) => {
   return getUserAssignedRoles(member).includes(role);
 };
 
+export const normalizeClientMatchName = (name) =>
+  String(name || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+export const normalizeClientMatchPhone = (phone) => {
+  const digits = String(phone || '').replace(/\D+/g, '');
+  if (digits.length < 7) return '';
+  // Normalize Colombian numbers like +57 316 2270432 and 3162270432 to the same 10-digit key.
+  if (digits.length === 12 && digits.startsWith('57')) {
+    return digits.slice(2);
+  }
+  return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+export const findDuplicateClientGroups = (clients = []) => {
+  const validClients = (Array.isArray(clients) ? clients : []).filter((c) => c && c.id);
+  if (validClients.length < 2) return [];
+
+  const parent = new Map();
+  const find = (id) => {
+    let cur = id;
+    while (parent.get(cur) !== cur) {
+      cur = parent.get(cur);
+    }
+    let node = id;
+    while (parent.get(node) !== cur) {
+      const next = parent.get(node);
+      parent.set(node, cur);
+      node = next;
+    }
+    return cur;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent.set(rb, ra);
+  };
+
+  validClients.forEach((c) => parent.set(c.id, c.id));
+
+  const byName = new Map();
+  const byPhone = new Map();
+
+  for (const c of validClients) {
+    const normName = normalizeClientMatchName(c.nombre);
+    if (normName.length >= 2) {
+      if (byName.has(normName)) {
+        union(byName.get(normName), c.id);
+      } else {
+        byName.set(normName, c.id);
+      }
+    }
+    const normPhone = normalizeClientMatchPhone(c.telefono);
+    if (normPhone) {
+      if (byPhone.has(normPhone)) {
+        union(byPhone.get(normPhone), c.id);
+      } else {
+        byPhone.set(normPhone, c.id);
+      }
+    }
+  }
+
+  const buckets = new Map();
+  for (const c of validClients) {
+    const root = find(c.id);
+    if (!buckets.has(root)) buckets.set(root, []);
+    buckets.get(root).push(c);
+  }
+
+  const groups = [];
+  for (const [rootId, members] of buckets.entries()) {
+    if (members.length < 2) continue;
+    const nameCounts = new Map();
+    const phoneCounts = new Map();
+    members.forEach((m) => {
+      const n = normalizeClientMatchName(m.nombre);
+      if (n.length >= 2) nameCounts.set(n, (nameCounts.get(n) || 0) + 1);
+      const p = normalizeClientMatchPhone(m.telefono);
+      if (p) phoneCounts.set(p, (phoneCounts.get(p) || 0) + 1);
+    });
+    const matchedByName = [...nameCounts.values()].some((count) => count >= 2);
+    const matchedByPhone = [...phoneCounts.values()].some((count) => count >= 2);
+    const reason =
+      matchedByName && matchedByPhone
+        ? 'Nombre y teléfono'
+        : matchedByPhone
+          ? 'Mismo teléfono'
+          : 'Mismo nombre';
+
+    const sortedMembers = [...members].sort(
+      (a, b) =>
+        (sanitizeLocationUrl(b.ubicacionUrl) ? 1 : 0) -
+          (sanitizeLocationUrl(a.ubicacionUrl) ? 1 : 0) ||
+        String(b.direccion || '').trim().length - String(a.direccion || '').trim().length ||
+        String(b.telefono || '').trim().length - String(a.telefono || '').trim().length
+    );
+
+    groups.push({
+      key: rootId,
+      label: sortedMembers[0]?.nombre || 'Cliente duplicado',
+      reason,
+      clients: sortedMembers
+    });
+  }
+
+  return groups.sort(
+    (a, b) =>
+      b.clients.length - a.clients.length ||
+      String(a.label || '').localeCompare(String(b.label || ''), 'es', { sensitivity: 'base' })
+  );
+};
+
+export const pickRecommendedPrimaryClient = (selectedClients = [], orders = [], movements = []) => {
+  const list = (Array.isArray(selectedClients) ? selectedClients : []).filter((c) => c && c.id);
+  if (list.length === 0) return null;
+  const safeOrders = Array.isArray(orders) ? orders : [];
+  const safeMovements = Array.isArray(movements) ? movements : [];
+
+  const score = (c) => {
+    let pts = 0;
+    if (sanitizeLocationUrl(c.ubicacionUrl)) pts += 40;
+    if (String(c.direccion || '').trim()) pts += Math.min(25, String(c.direccion).trim().length);
+    if (String(c.telefono || '').trim()) pts += 15;
+    if (c.tarifaTipo === 'Especial') pts += 10;
+    if (Number(c.saldoCxC || 0) > 0) pts += 20;
+    if (Number(c.saldoAFavor || 0) > 0) pts += 15;
+    const orderCount = safeOrders.filter((o) => o && o.clienteId === c.id).length;
+    const movCount = safeMovements.filter(
+      (m) => m && (m.clienteId === c.id || (m.referenciaId === c.id && m.tipo === 'ABONO_CLIENTE'))
+    ).length;
+    pts += orderCount * 12 + movCount * 8;
+    return pts;
+  };
+
+  return [...list].sort((a, b) => score(b) - score(a))[0];
+};
+
+export const buildMergedClientProposal = (primaryClient, duplicateClients = []) => {
+  if (!primaryClient) return null;
+  const all = [
+    primaryClient,
+    ...(Array.isArray(duplicateClients) ? duplicateClients : []).filter(
+      (c) => c && c.id && c.id !== primaryClient.id
+    )
+  ];
+
+  const pickBestText = (primaryVal, getter) => {
+    const cleanPrimary = String(primaryVal || '').trim();
+    if (cleanPrimary) return cleanPrimary;
+    const candidates = all
+      .map((c) => String(getter(c) || '').trim())
+      .filter(Boolean)
+      .sort((a, b) => b.length - a.length);
+    return candidates[0] || '';
+  };
+
+  const primaryUrl = sanitizeLocationUrl(primaryClient.ubicacionUrl) || '';
+  const bestUrl =
+    primaryUrl ||
+    all.map((c) => sanitizeLocationUrl(c.ubicacionUrl) || '').find(Boolean) ||
+    '';
+
+  const hasEspecial = all.some((c) => c.tarifaTipo === 'Especial');
+  const maxDiscount = hasEspecial
+    ? Math.min(
+        100,
+        Math.max(
+          0,
+          ...all.map((c) => (c.tarifaTipo === 'Especial' ? Number(c.descuentoFijo) || 0 : 0))
+        )
+      )
+    : 0;
+  const maxCreditLimit = Math.max(0, ...all.map((c) => Math.round(Number(c.limiteCredito) || 0)));
+  const totalCxC = all.reduce((sum, c) => sum + Math.max(0, Math.round(Number(c.saldoCxC) || 0)), 0);
+  const totalAFavor = all.reduce(
+    (sum, c) => sum + Math.max(0, Math.round(Number(c.saldoAFavor) || 0)),
+    0
+  );
+
+  return {
+    nombre: pickBestText(primaryClient.nombre, (c) => c.nombre),
+    telefono: pickBestText(primaryClient.telefono, (c) => c.telefono),
+    direccion: pickBestText(primaryClient.direccion, (c) => c.direccion),
+    ubicacionUrl: bestUrl,
+    tarifaTipo: hasEspecial ? 'Especial' : 'Estándar',
+    descuentoFijo: maxDiscount,
+    limiteCredito: maxCreditLimit,
+    saldoCxC: totalCxC,
+    saldoAFavor: totalAFavor
+  };
+};
+
+export const collectClientMergeReferences = (
+  primaryId,
+  duplicateIds = [],
+  orders = [],
+  movements = []
+) => {
+  const dupSet = new Set(
+    (Array.isArray(duplicateIds) ? duplicateIds : []).filter((id) => id && id !== primaryId)
+  );
+  if (!primaryId || dupSet.size === 0) {
+    return { ordersToUpdate: [], movementsToUpdate: [] };
+  }
+
+  const ordersToUpdate = (Array.isArray(orders) ? orders : []).filter(
+    (o) => o && o.id && dupSet.has(o.clienteId)
+  );
+
+  const movementsToUpdate = [];
+  for (const m of Array.isArray(movements) ? movements : []) {
+    if (!m || !m.id) continue;
+    const patch = {};
+    if (dupSet.has(m.clienteId)) {
+      patch.clienteId = primaryId;
+    }
+    if (dupSet.has(m.referenciaId) && m.tipo !== 'ELIMINACION_MAESTRO') {
+      patch.referenciaId = primaryId;
+    }
+    if (Object.keys(patch).length > 0) {
+      movementsToUpdate.push({ movement: m, patch });
+    }
+  }
+
+  return { ordersToUpdate, movementsToUpdate };
+};
+
+
 
 
 

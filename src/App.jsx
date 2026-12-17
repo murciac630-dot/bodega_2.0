@@ -792,13 +792,21 @@ export default function App() {
         setSelectedSessionRole(chosenRole);
       } catch (err) {
         console.error('Error activando perfil de sesión:', err);
-        showToast(
-          formatFirestoreError(
-            err,
-            'No fue posible activar el perfil seleccionado. Verifica que las reglas de Firestore estén actualizadas.'
-          ),
-          'error'
-        );
+        if (err?.code === 'permission-denied') {
+          showToast(
+            `Falta publicar las reglas actualizadas de Firestore (firestore.rules) en Firebase Console para permitir cambiar al perfil ${chosenRole}. Mientras tanto puedes ingresar como ${ownProfile.rol}.`,
+            'error'
+          );
+        } else {
+          showToast(
+            formatFirestoreError(
+              err,
+              'No fue posible activar el perfil seleccionado.',
+              'Activar perfil'
+            ),
+            'error'
+          );
+        }
       } finally {
         setRoleSwitchBusy(false);
       }
