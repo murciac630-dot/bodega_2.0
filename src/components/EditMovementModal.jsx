@@ -5,6 +5,7 @@ import { Modal } from './ui';
 import { getDocRef } from '../firebase';
 import {
   EXPENSE_CATEGORIES,
+  SUPPLIER_EXPENSE_CATEGORY,
   buildEditedMovementPayload,
   calcularRepartoFinanciero,
   formatCOP,
@@ -215,6 +216,15 @@ export default function EditMovementModal({
                 </option>
               ))}
             </select>
+            {categoria === SUPPLIER_EXPENSE_CATEGORY ? (
+              <p className="mt-1.5 text-[11px] text-indigo-300 bg-indigo-500/15 border border-indigo-500/30 rounded-lg px-2.5 py-1.5">
+                Se descontará del <strong>Fondo de Reposición</strong> (no de la Bolsa Operativa).
+              </p>
+            ) : (
+              <p className="mt-1 text-[11px] text-slate-400">
+                Descuenta de la <strong>Bolsa de Costos Operativos</strong>.
+              </p>
+            )}
           </div>
         )}
 

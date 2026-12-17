@@ -7,6 +7,7 @@ import {
   DEFAULT_INACTIVITY_MINUTES,
   DISPATCHER_SHIFT_TYPE,
   STAFF_ROLES,
+  SUPPLIER_EXPENSE_CATEGORY,
   addDaysToDateKey,
   allocateSurplusToClientAccounts,
   buildClientCreditStatement,
@@ -53,6 +54,7 @@ import {
   getScheduleWeekStart,
   getUserAssignedRoles,
   isDigitalPaymentMethod,
+  isReposicionExpense,
   isShiftPastAssignedSchedule,
   isWithinPeriod,
   nextConsecutivo,
@@ -2109,7 +2111,67 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
     expect(courierSummary.unsettledShifts.map((s) => s.id)).toEqual(['c1']);
     expect(courierSummary.totalTurnos).toBe(50000);
   });
+
+  it('descuenta pagos a proveedor del Fondo de Reposición y permite reclasificar un GASTO_OPERATIVO al editarlo', () => {
+    const baseMov = {
+      id: 'm1',
+      tipo: 'GASTO_OPERATIVO',
+      descripcion: '[Otros Gastos] Pago factura lab',
+      monto: 40000,
+      costoReposicion: 0,
+      montoOperativo: -40000,
+      montoUtilidad: 0,
+      medioPago: 'Transferencia',
+      fecha: '2026-12-16T10:00:00-05:00'
+    };
+
+    const editedToSupplier = buildEditedMovementPayload({
+      movement: baseMov,
+      descripcion: 'Pago factura lab',
+      categoria: SUPPLIER_EXPENSE_CATEGORY,
+      monto: 40000,
+      medioPago: 'Transferencia',
+      operator: { nombre: 'Admin' }
+    });
+    expect(editedToSupplier.costoReposicion).toBe(-40000);
+    expect(editedToSupplier.montoOperativo).toBe(0);
+    expect(editedToSupplier.bolsaOrigen).toBe('REPOSICION');
+
+    const reclassifiedMov = { ...baseMov, ...editedToSupplier };
+    expect(isReposicionExpense(reclassifiedMov)).toBe(true);
+
+    const kpi = computeFinancialKpis([
+      {
+        tipo: 'VENTA',
+        monto: 200000,
+        costoReposicion: 140000,
+        montoOperativo: 36000,
+        montoUtilidad: 24000,
+        medioPago: 'Efectivo'
+      },
+      reclassifiedMov,
+      { tipo: 'ABONO_PROVEEDOR', monto: 25000 }
+    ]);
+
+    expect(kpi.fondoReposicion).toBe(75000);
+    expect(kpi.bolsaOperativa).toBe(36000);
+    expect(kpi.gastosOperativos).toBe(0);
+
+    const revertedToOp = buildEditedMovementPayload({
+      movement: reclassifiedMov,
+      descripcion: 'Pago servicios',
+      categoria: 'Servicios Públicos',
+      monto: 40000,
+      medioPago: 'Transferencia',
+      operator: { nombre: 'Admin' }
+    });
+    expect(revertedToOp.costoReposicion).toBe(0);
+    expect(revertedToOp.montoOperativo).toBe(-40000);
+    expect(revertedToOp.bolsaOrigen).toBe('OPERATIVA');
+    expect(isReposicionExpense({ ...reclassifiedMov, ...revertedToOp })).toBe(false);
+  });
 });
+
 
 
 

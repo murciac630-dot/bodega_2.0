@@ -23,7 +23,7 @@ import {
 } from 'recharts';
 import SupplierSalesReportSection from '../components/SupplierSalesReportSection';
 import { KpiCard } from '../components/ui';
-import { compareProductsBySkuAsc, formatCOP } from '../utils';
+import { compareProductsBySkuAsc, formatCOP, isReposicionExpense, isWithinPeriod } from '../utils';
 
 export default function DashboardView({
   kpis,
@@ -55,6 +55,14 @@ export default function DashboardView({
         { name: 'Utilidades Netas', value: Math.max(0, kpis.bolsaUtilidades), color: '#10b981' }
       ].filter((d) => d.value > 0),
     [kpis.fondoReposicion, kpis.bolsaOperativa, kpis.bolsaUtilidades]
+  );
+
+  const supplierOutflowsPeriod = useMemo(
+    () =>
+      movements
+        .filter((m) => isWithinPeriod(m.fecha, periodFilter) && isReposicionExpense(m))
+        .reduce((sum, m) => sum + Math.max(0, Number(m.monto) || 0), 0),
+    [movements, periodFilter]
   );
 
   const deliveryStats = useMemo(() => {
@@ -129,7 +137,7 @@ export default function DashboardView({
         <KpiCard
           title="Fondo de Reposición"
           value={formatCOP(kpis.fondoReposicion)}
-          subtitle="Capital protegido para inventario"
+          subtitle={`Pagos proveedores descontados: ${formatCOP(supplierOutflowsPeriod)}`}
           icon={Package}
           accent="indigo"
         />

@@ -1413,6 +1413,7 @@ export default function App() {
             kpis={kpis}
             config={config}
             movements={movements}
+            suppliers={suppliers}
             periodFilter={periodFilter}
             setPeriodFilter={setPeriodFilter}
             activeOperator={activeOperator}

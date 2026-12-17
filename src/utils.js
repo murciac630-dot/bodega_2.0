@@ -358,8 +358,12 @@ export const computeFinancialKpis = (movements = [], clients = [], suppliers = [
       recaudoTransferencia += Number(m.deltaTransferencia) || 0;
       recaudoDatafono += Number(m.deltaDatafono) || 0;
     } else if (m.tipo === 'GASTO_OPERATIVO') {
-      gastosOperativos += monto;
-      bolsaOperativa -= monto;
+      if (isReposicionExpense(m)) {
+        fondoReposicion -= monto;
+      } else {
+        gastosOperativos += monto;
+        bolsaOperativa -= monto;
+      }
     } else if (m.tipo === 'COMPRA_PROVEEDOR' || m.tipo === 'ABONO_PROVEEDOR') {
       fondoReposicion -= monto;
     } else if (m.tipo === 'ANULACION') {
@@ -2399,8 +2403,11 @@ export const buildWhatsAppAccountStatementText = ({
   return lines.join('\n');
 };
 
+export const SUPPLIER_EXPENSE_CATEGORY = 'Pago a Proveedor (Fondo Reposición)';
+
 export const EXPENSE_CATEGORIES = [
   'Nómina / Domiciliarios',
+  SUPPLIER_EXPENSE_CATEGORY,
   'Arriendo Bodega',
   'Servicios Públicos',
   'Transporte / Combustible',
@@ -2422,6 +2429,18 @@ export const parseExpenseDescription = (descripcion = '') => {
     categoria: 'Caja Menor / Insumos',
     concepto: raw
   };
+};
+
+export const isReposicionExpense = (movement) => {
+  if (!movement) return false;
+  if (movement.tipo === 'COMPRA_PROVEEDOR' || movement.tipo === 'ABONO_PROVEEDOR') return true;
+  if (movement.tipo !== 'GASTO_OPERATIVO') return false;
+  if (movement.bolsaOrigen === 'REPOSICION') return true;
+  if (movement.bolsaOrigen === 'OPERATIVA') return false;
+  const rep = Number(movement.costoReposicion) || 0;
+  const op = Number(movement.montoOperativo) || 0;
+  if (rep < 0 && op === 0) return true;
+  return parseExpenseDescription(movement.descripcion).categoria === SUPPLIER_EXPENSE_CATEGORY;
 };
 
 export const buildEditedMovementPayload = ({
@@ -2487,9 +2506,21 @@ export const buildEditedMovementPayload = ({
   }
 
   if (tipo === 'GASTO_OPERATIVO') {
-    patch.costoReposicion = 0;
-    patch.montoOperativo = -rawMonto;
-    patch.montoUtilidad = 0;
+    const isFromReposicion =
+      categoria !== undefined
+        ? String(categoria).trim() === SUPPLIER_EXPENSE_CATEGORY
+        : isReposicionExpense(movement);
+    if (isFromReposicion) {
+      patch.costoReposicion = -rawMonto;
+      patch.montoOperativo = 0;
+      patch.montoUtilidad = 0;
+      patch.bolsaOrigen = 'REPOSICION';
+    } else {
+      patch.costoReposicion = 0;
+      patch.montoOperativo = -rawMonto;
+      patch.montoUtilidad = 0;
+      patch.bolsaOrigen = 'OPERATIVA';
+    }
   } else if (tipo === 'COMPRA_PROVEEDOR' || tipo === 'ABONO_PROVEEDOR') {
     patch.costoReposicion = -rawMonto;
     patch.montoOperativo = 0;
