@@ -43,6 +43,7 @@ import {
   formatDateTime,
   formatFirestoreError,
   getUserAssignedRoles,
+  isOrderAssignedToCourier,
   isWithinPeriod
 } from './utils';
 import { logSystemActivity } from './utils/activityLog';
@@ -377,6 +378,7 @@ export default function App() {
     }
 
     if (isDomiciliario) {
+      setOrders([]);
       knownCourierOrdersRef.current = null;
       knownSchedulesRef.current = null;
       unsubs.push(
@@ -385,6 +387,7 @@ export default function App() {
           (snap) => {
             const assigned = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
+              .filter((order) => isOrderAssignedToCourier(order, user.uid))
               .sort(compareByDateDesc);
 
             const prevMap = knownCourierOrdersRef.current;
@@ -1354,7 +1357,11 @@ export default function App() {
 
         {activeTab === 'deliveries' && (
           <DeliveriesView
-            orders={orders}
+            orders={
+              isDomiciliario
+                ? orders.filter((o) => isOrderAssignedToCourier(o, activeOperator.id))
+                : orders
+            }
             movements={movements}
             products={products}
             clients={clients}

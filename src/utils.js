@@ -617,6 +617,122 @@ export const compareOrdersForDeliveryRoute = (a, b) => {
   return compareByDateDesc(a, b);
 };
 
+export const isOrderAssignedToCourier = (order, courierUid) => {
+  if (!order || !courierUid) return false;
+  if (String(order.domiciliarioId || '') !== String(courierUid)) return false;
+  if (order.tipoEntrega === 'DELIVERY_APP' || order.tipoEntrega === 'RETIRO_BODEGA') return false;
+  return true;
+};
+
+export const getBlockingCourierOrder = (
+  targetOrder,
+  orders = [],
+  { localAcceptedOrderIds = {}, localWhatsappOrderIds = {} } = {}
+) => {
+  if (!targetOrder || !isActiveDeliveryOrder(targetOrder)) return null;
+  if (!targetOrder.domiciliarioId || !isOrderAssignedToCourier(targetOrder, targetOrder.domiciliarioId)) {
+    return null;
+  }
+  // An order already En Ruta must always be allowed to finish (avoids deadlocks on legacy concurrent orders).
+  if (targetOrder.estado === 'En Ruta') return null;
+
+  const courierActive = (orders || [])
+    .filter(
+      (o) =>
+        isActiveDeliveryOrder(o) && isOrderAssignedToCourier(o, targetOrder.domiciliarioId)
+    )
+    .sort(compareOrdersForDeliveryRoute);
+
+  if (courierActive.length === 0) return null;
+
+  const inRouteOrder = courierActive.find(
+    (o) => o.id !== targetOrder.id && o.estado === 'En Ruta'
+  );
+  if (inRouteOrder) {
+    const code = inRouteOrder.consecutivo || inRouteOrder.id;
+    const client = inRouteOrder.clienteNombre || 'Cliente';
+    return {
+      blockingOrder: inRouteOrder,
+      reason: 'IN_ROUTE',
+      message: `Debes terminar primero el pedido ${code} (${client}) que está En Ruta antes de iniciar otro.`
+    };
+  }
+
+  const startedOrder = courierActive.find((o) =>
+    Boolean(
+      o.ordenAceptadaAt ||
+        o.saludoWhatsappAt ||
+        localAcceptedOrderIds?.[o.id] ||
+        localWhatsappOrderIds?.[o.id]
+    )
+  );
+  if (startedOrder) {
+    if (startedOrder.id === targetOrder.id) return null;
+    const code = startedOrder.consecutivo || startedOrder.id;
+    const client = startedOrder.clienteNombre || 'Cliente';
+    return {
+      blockingOrder: startedOrder,
+      reason: 'IN_PROGRESS',
+      message: `Debes terminar primero el pedido ${code} (${client}) que ya fue iniciado antes de iniciar otro.`
+    };
+  }
+
+  const firstActive = courierActive[0];
+  if (firstActive && firstActive.id !== targetOrder.id) {
+    const code = firstActive.consecutivo || firstActive.id;
+    const client = firstActive.clienteNombre || 'Cliente';
+    return {
+      blockingOrder: firstActive,
+      reason: 'PREVIOUS_STOP',
+      message: `Debes terminar primero el pedido anterior ${code} (${client}) antes de iniciar este pedido.`
+    };
+  }
+
+  return null;
+};
+
+export const resolveInitialDispatchStatus = ({
+  deliveryMode = 'RETIRO',
+  paidTransferencia = 0,
+  hasTransferProof = false
+} = {}) => {
+  if (deliveryMode !== 'RETIRO') return 'Pendiente';
+  const transferAmt = Math.max(0, Math.round(Number(paidTransferencia) || 0));
+  if (transferAmt > 0 && !hasTransferProof) return 'Pendiente';
+  return 'Entregado';
+};
+
+export const doesDeliveryConfirmationRequireProof = ({
+  order = null,
+  isDom = false,
+  transferAmt = 0,
+  finalMethod = ''
+} = {}) => {
+  const orderHasProof = Boolean(order?.tieneSoportePago);
+  const transferNow = Math.max(0, Math.round(Number(transferAmt) || 0));
+  const orderPaidTransfer = Math.max(
+    0,
+    Math.round(
+      Number(
+        order?.montoPagadoTransferencia ??
+          (order?.medioPago === 'Transferencia' ? order?.montoPagado : 0)
+      ) || 0
+    )
+  );
+  if (transferNow > 0) {
+    return !orderHasProof || Boolean(isDom);
+  }
+  const hasPendingBalance = Math.max(0, Math.round(Number(order?.saldoPendiente) || 0)) > 0;
+  if (
+    !orderHasProof &&
+    orderPaidTransfer > 0 &&
+    (finalMethod === 'Transferencia' || finalMethod === 'Mixto' || !finalMethod || hasPendingBalance)
+  ) {
+    return true;
+  }
+  return false;
+};
+
 export const computeCourierRouteMap = (orders = []) => {
   const grouped = new Map();
   for (const order of orders) {

@@ -1,9 +1,56 @@
 export const MAX_PROOF_DATA_URL_LENGTH = 420000;
+export const MAX_PAYMENT_PROOFS_PER_ORDER = 8;
 const ALLOWED_IMAGE_DATA_PREFIXES = [
   'data:image/jpeg;base64,',
   'data:image/png;base64,',
   'data:image/webp;base64,'
 ];
+
+export const getOrderProofIds = (order) => {
+  if (!order) return [];
+  const rawList = Array.isArray(order.soportePagoIds)
+    ? order.soportePagoIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  if (rawList.length > 0) {
+    return [...new Set(rawList)];
+  }
+  if (order.tieneSoportePago && typeof order.id === 'string' && order.id.trim()) {
+    return [order.id.trim()];
+  }
+  return [];
+};
+
+export const allocatePaymentProofDocIds = (baseId, count, existingIds = []) => {
+  const cleanBase = typeof baseId === 'string' ? baseId.trim() : '';
+  const safeCount = Math.max(0, Math.floor(Number(count) || 0));
+  if (!cleanBase || safeCount === 0) return [];
+
+  const used = new Set(
+    (Array.isArray(existingIds) ? existingIds : []).filter(
+      (id) => typeof id === 'string' && id.trim().length > 0
+    )
+  );
+  const allocated = [];
+  let seq = 2;
+
+  for (let i = 0; i < safeCount; i += 1) {
+    if (!used.has(cleanBase)) {
+      used.add(cleanBase);
+      allocated.push(cleanBase);
+      continue;
+    }
+    let candidate = `${cleanBase}__p${seq}`;
+    while (used.has(candidate)) {
+      seq += 1;
+      candidate = `${cleanBase}__p${seq}`;
+    }
+    used.add(candidate);
+    allocated.push(candidate);
+    seq += 1;
+  }
+
+  return allocated;
+};
 
 export const isValidProofDataUrl = (value) => {
   if (typeof value !== 'string') return false;

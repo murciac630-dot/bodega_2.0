@@ -514,6 +514,10 @@ service cloud.firestore {
           && (!('fecha' in d) || validStringLength(d.fecha, 10, 40));
       }
 
+      function baseOrderIdOf(proofDocId) {
+        return safeId(proofDocId.split('__p')[0]);
+      }
+
       // Requires caller to verify exists(orderPath) first.
       function courierOwnsActiveOrder(orderPath) {
         let ord = get(orderPath).data;
@@ -528,14 +532,16 @@ service cloud.firestore {
           || (ord.get('novedadPendiente', false) == true && ord.get('estado', '') != 'Anulado');
       }
 
-      function canCourierWriteProof(targetOrderId) {
-        let orderPath = /databases/$(database)/documents/orders/$(targetOrderId);
+      function canCourierWriteProof(targetProofId) {
+        let baseId = baseOrderIdOf(targetProofId);
+        let orderPath = /databases/$(database)/documents/orders/$(baseId);
         return exists(orderPath) && courierOwnsActiveOrder(orderPath);
       }
 
-      function canDispatcherWriteProof(targetOrderId) {
-        let orderPath = /databases/$(database)/documents/orders/$(targetOrderId);
-        let movPath = /databases/$(database)/documents/movements/$(targetOrderId);
+      function canDispatcherWriteProof(targetProofId) {
+        let baseId = baseOrderIdOf(targetProofId);
+        let orderPath = /databases/$(database)/documents/orders/$(baseId);
+        let movPath = /databases/$(database)/documents/movements/$(baseId);
         return (!exists(orderPath)
             && existsAfter(orderPath)
             && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid)
@@ -560,8 +566,8 @@ service cloud.firestore {
 
       allow get: if callerRole() in ['Administrador', 'Despachador']
         || (callerRole() == 'Domiciliario'
-          && exists(/databases/$(database)/documents/orders/$(orderId))
-          && get(/databases/$(database)/documents/orders/$(orderId)).data.domiciliarioId == request.auth.uid);
+          && exists(/databases/$(database)/documents/orders/$(baseOrderIdOf(orderId)))
+          && get(/databases/$(database)/documents/orders/$(baseOrderIdOf(orderId))).data.domiciliarioId == request.auth.uid);
       allow list: if callerRole() in ['Administrador', 'Despachador'];
       allow create, update: if canWriteProof(orderId);
       allow delete: if callerRole() == 'Administrador';

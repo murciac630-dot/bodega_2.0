@@ -31,6 +31,7 @@ import {
   compareProductsBySkuAsc,
   computeCourierRouteMap,
   computeFinancialKpis,
+  doesDeliveryConfirmationRequireProof,
   escapeHtml,
   evaluateDispatcherShift,
   filterClientSuggestions,
@@ -44,6 +45,7 @@ import {
   formatScheduleWeekBanner,
   formatScheduleWeekOptionLabel,
   formatShiftDateWithWeekday,
+  getBlockingCourierOrder,
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
   getDefaultShiftType,
@@ -54,6 +56,7 @@ import {
   getScheduleWeekStart,
   getUserAssignedRoles,
   isDigitalPaymentMethod,
+  isOrderAssignedToCourier,
   isReposicionExpense,
   isShiftPastAssignedSchedule,
   isWithinPeriod,
@@ -65,6 +68,7 @@ import {
   parseQuantityInput,
   parseScheduleImportRows,
   parseScheduleTimeRange,
+  resolveInitialDispatchStatus,
   roundQuantity,
   sanitizeLocationUrl,
   staffHasRole,
@@ -72,7 +76,12 @@ import {
 } from './utils';
 import { buildActivityLogPayload, getDispatchCenter } from './utils/activityLog';
 import { buildSafePngFilename } from './utils/exportPng';
-import { isValidProofDataUrl } from './utils/imageProof';
+import {
+  MAX_PAYMENT_PROOFS_PER_ORDER,
+  allocatePaymentProofDocIds,
+  getOrderProofIds,
+  isValidProofDataUrl
+} from './utils/imageProof';
 
 describe('calcularRepartoFinanciero', () => {
   it('separa reposición, operación y utilidad y conserva el total', () => {
@@ -2170,7 +2179,248 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
     expect(revertedToOp.bolsaOrigen).toBe('OPERATIVA');
     expect(isReposicionExpense({ ...reclassifiedMov, ...revertedToOp })).toBe(false);
   });
+
+  it('filtra estrictamente pedidos asignados al domiciliario y excluye otros repartidores, Delivery App o retiros', () => {
+    const uid = 'domi-1';
+    expect(
+      isOrderAssignedToCourier({ id: 'o1', domiciliarioId: 'domi-1', tipoEntrega: 'INTERNO' }, uid)
+    ).toBe(true);
+    expect(
+      isOrderAssignedToCourier({ id: 'o2', domiciliarioId: 'domi-1' }, uid)
+    ).toBe(true);
+    expect(
+      isOrderAssignedToCourier({ id: 'o3', domiciliarioId: 'domi-2', tipoEntrega: 'INTERNO' }, uid)
+    ).toBe(false);
+    expect(
+      isOrderAssignedToCourier({ id: 'o4', domiciliarioId: null, tipoEntrega: 'INTERNO' }, uid)
+    ).toBe(false);
+    expect(
+      isOrderAssignedToCourier({ id: 'o5', domiciliarioId: 'domi-1', tipoEntrega: 'DELIVERY_APP' }, uid)
+    ).toBe(false);
+    expect(
+      isOrderAssignedToCourier({ id: 'o6', domiciliarioId: 'domi-1', tipoEntrega: 'RETIRO_BODEGA' }, uid)
+    ).toBe(false);
+    expect(isOrderAssignedToCourier({ id: 'o7', domiciliarioId: 'domi-1' }, '')).toBe(false);
+  });
+
+  it('impide iniciar un pedido mientras exista uno anterior sin terminar o uno ya en curso para el mismo domiciliario', () => {
+    const o1 = {
+      id: 'o1',
+      consecutivo: 'PED-001',
+      clienteNombre: 'Ana',
+      domiciliarioId: 'dom1',
+      estado: 'Pendiente',
+      ordenRuta: 1,
+      fecha: '2026-12-16T01:00:00Z'
+    };
+    const o2 = {
+      id: 'o2',
+      consecutivo: 'PED-002',
+      clienteNombre: 'Luis',
+      domiciliarioId: 'dom1',
+      estado: 'Pendiente',
+      ordenRuta: 2,
+      fecha: '2026-12-16T01:10:00Z'
+    };
+    const o3 = {
+      id: 'o3',
+      consecutivo: 'PED-003',
+      clienteNombre: 'Marta',
+      domiciliarioId: 'dom2',
+      estado: 'Pendiente',
+      ordenRuta: 1,
+      fecha: '2026-12-16T01:15:00Z'
+    };
+    const appOrder = {
+      id: 'app1',
+      consecutivo: 'PED-004',
+      domiciliarioId: '',
+      tipoEntrega: 'DELIVERY_APP',
+      estado: 'Pendiente',
+      fecha: '2026-12-16T01:20:00Z'
+    };
+
+    const all = [o1, o2, o3, appOrder];
+
+    // Parada #1 is unlocked; Parada #2 is blocked by Parada #1; another courier & Delivery App are unaffected
+    expect(getBlockingCourierOrder(o1, all)).toBeNull();
+    const blockByPrev = getBlockingCourierOrder(o2, all);
+    expect(blockByPrev?.reason).toBe('PREVIOUS_STOP');
+    expect(blockByPrev?.blockingOrder.id).toBe('o1');
+    expect(getBlockingCourierOrder(o3, all)).toBeNull();
+    expect(getBlockingCourierOrder(appOrder, all)).toBeNull();
+
+    // Once o1 is accepted, o1 remains unlocked and o2 is blocked with IN_PROGRESS
+    const o1Accepted = { ...o1, ordenAceptadaAt: '2026-12-16T01:05:00Z' };
+    expect(getBlockingCourierOrder(o1Accepted, [o1Accepted, o2])).toBeNull();
+    expect(getBlockingCourierOrder(o2, [o1Accepted, o2])?.reason).toBe('IN_PROGRESS');
+
+    // Once o1 is En Ruta (even if o2 had a lower ordenRuta), o2 is blocked by IN_ROUTE and o1 can finish
+    const o1InRoute = { ...o1Accepted, estado: 'En Ruta', ordenRuta: 2 };
+    const o2Bumped = { ...o2, ordenRuta: 1 };
+    expect(getBlockingCourierOrder(o1InRoute, [o1InRoute, o2Bumped])).toBeNull();
+    expect(getBlockingCourierOrder(o2Bumped, [o1InRoute, o2Bumped])?.reason).toBe('IN_ROUTE');
+
+    // Legacy safety: if two orders are already En Ruta, neither deadlocks the other, while a 3rd Pending stays blocked
+    const o2InRoute = { ...o2, estado: 'En Ruta' };
+    const o4Pending = { ...o2, id: 'o4', consecutivo: 'PED-005', estado: 'Pendiente', ordenRuta: 3 };
+    expect(getBlockingCourierOrder(o1InRoute, [o1InRoute, o2InRoute, o4Pending])).toBeNull();
+    expect(getBlockingCourierOrder(o2InRoute, [o1InRoute, o2InRoute, o4Pending])).toBeNull();
+    expect(getBlockingCourierOrder(o4Pending, [o1InRoute, o2InRoute, o4Pending])?.reason).toBe('IN_ROUTE');
+
+    // When o1 is delivered (or annulled), o2 unlocks immediately
+    const o1Delivered = { ...o1InRoute, estado: 'Entregado' };
+    expect(getBlockingCourierOrder(o2, [o1Delivered, o2])).toBeNull();
+    const o1Annulled = { ...o1, estado: 'Anulado' };
+    expect(getBlockingCourierOrder(o2, [o1Annulled, o2])).toBeNull();
+  });
+
+  it('guarda Retiro en Bodega con Transferencia sin soporte en Pendiente y confirma como Entregado solo con soporte', () => {
+    // Retiro en Bodega + Transferencia sin soporte => Pendiente (no confirma entrega)
+    expect(
+      resolveInitialDispatchStatus({
+        deliveryMode: 'RETIRO',
+        paidTransferencia: 50000,
+        hasTransferProof: false
+      })
+    ).toBe('Pendiente');
+
+    // Retiro en Bodega + Transferencia CON soporte => Entregado
+    expect(
+      resolveInitialDispatchStatus({
+        deliveryMode: 'RETIRO',
+        paidTransferencia: 50000,
+        hasTransferProof: true
+      })
+    ).toBe('Entregado');
+
+    // Retiro en Bodega + Efectivo sin soporte => Entregado
+    expect(
+      resolveInitialDispatchStatus({
+        deliveryMode: 'RETIRO',
+        paidTransferencia: 0,
+        hasTransferProof: false
+      })
+    ).toBe('Entregado');
+
+    // Domicilio propio o Delivery App siempre inicia en Pendiente aun con soporte cargado
+    expect(
+      resolveInitialDispatchStatus({
+        deliveryMode: 'DOMICILIO',
+        paidTransferencia: 50000,
+        hasTransferProof: true
+      })
+    ).toBe('Pendiente');
+    expect(
+      resolveInitialDispatchStatus({
+        deliveryMode: 'DELIVERY_APP',
+        paidTransferencia: 50000,
+        hasTransferProof: true
+      })
+    ).toBe('Pendiente');
+  });
+
+  it('exige soporte fotográfico al confirmar entrega con transferencia para todos los roles (incluyendo Administrador)', () => {
+    const orderPendingTransferNoProof = {
+      id: 'ord-1',
+      medioPago: 'Transferencia',
+      montoPagadoTransferencia: 45000,
+      tieneSoportePago: false
+    };
+
+    // Administrador confirmando sin soporte (aunque transferAmt en el modal sea 0 por abono previo en bodega)
+    expect(
+      doesDeliveryConfirmationRequireProof({
+        order: orderPendingTransferNoProof,
+        isDom: false,
+        transferAmt: 0,
+        finalMethod: 'Transferencia'
+      })
+    ).toBe(true);
+
+    // Administrador confirmando pago en transferencia registrado al entregar sin soporte previo
+    expect(
+      doesDeliveryConfirmationRequireProof({
+        order: { id: 'ord-2', medioPago: 'Efectivo', tieneSoportePago: false },
+        isDom: false,
+        transferAmt: 30000,
+        finalMethod: 'Transferencia'
+      })
+    ).toBe(true);
+
+    // Administrador confirmando pedido mixto con componente transferencia sin soporte previo
+    expect(
+      doesDeliveryConfirmationRequireProof({
+        order: {
+          id: 'ord-3',
+          medioPago: 'Mixto',
+          montoPagadoEfectivo: 20000,
+          montoPagadoTransferencia: 15000,
+          tieneSoportePago: false
+        },
+        isDom: false,
+        transferAmt: 0,
+        finalMethod: 'Mixto'
+      })
+    ).toBe(true);
+
+    // Si el pedido ya tiene soporte cargado y no hay nueva transferencia del domiciliario, permite confirmar
+    expect(
+      doesDeliveryConfirmationRequireProof({
+        order: { ...orderPendingTransferNoProof, tieneSoportePago: true },
+        isDom: false,
+        transferAmt: 0,
+        finalMethod: 'Transferencia'
+      })
+    ).toBe(false);
+
+    // Si el domiciliario recibe un pago adicional en transferencia en la entrega, exige soporte de esa transferencia
+    expect(
+      doesDeliveryConfirmationRequireProof({
+        order: { ...orderPendingTransferNoProof, tieneSoportePago: true },
+        isDom: true,
+        transferAmt: 20000,
+        finalMethod: 'Transferencia'
+      })
+    ).toBe(true);
+
+    // Efectivo puro sin transferencia no exige soporte
+    expect(
+      doesDeliveryConfirmationRequireProof({
+        order: { id: 'ord-4', medioPago: 'Efectivo', tieneSoportePago: false },
+        isDom: false,
+        transferAmt: 0,
+        finalMethod: 'Efectivo'
+      })
+    ).toBe(false);
+  });
+
+  it('soporta múltiples soportes de pago por pedido sin sobrescribir los previos', () => {
+    expect(MAX_PAYMENT_PROOFS_PER_ORDER).toBeGreaterThanOrEqual(4);
+
+    // Pedido legado con un solo soporte
+    expect(getOrderProofIds({ id: 'ord1', tieneSoportePago: true })).toEqual(['ord1']);
+    expect(getOrderProofIds({ id: 'ord1', tieneSoportePago: false })).toEqual([]);
+
+    // Primera carga de 2 soportes: primary = ord1, extra = ord1__p2
+    const firstBatch = allocatePaymentProofDocIds('ord1', 2, []);
+    expect(firstBatch).toEqual(['ord1', 'ord1__p2']);
+
+    // Segunda carga de 2 soportes adicionales sobre pedido que ya tenía ord1 y ord1__p2
+    const secondBatch = allocatePaymentProofDocIds('ord1', 2, firstBatch);
+    expect(secondBatch).toEqual(['ord1__p3', 'ord1__p4']);
+
+    // Deduplicación y lectura desde soportePagoIds
+    expect(
+      getOrderProofIds({
+        id: 'ord1',
+        tieneSoportePago: true,
+        soportePagoIds: ['ord1', 'ord1__p2', 'ord1__p2', 'ord1__p3']
+      })
+    ).toEqual(['ord1', 'ord1__p2', 'ord1__p3']);
+  });
 });
+
 
 
 
