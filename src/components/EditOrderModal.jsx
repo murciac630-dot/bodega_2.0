@@ -16,8 +16,8 @@ import {
   formatCOP,
   formatFirestoreError,
   formatQuantity,
+  getNextCourierRoutePosition,
   getOrderPaymentBreakdown,
-  isActiveDeliveryOrder,
   nextConsecutivo,
   parseQuantityInput,
   roundQuantity,
@@ -462,21 +462,33 @@ export default function EditOrderModal({
             ? await tx.get(nextClientRef)
             : prevClientSnap;
 
-        // Validar ruta si cambió a un nuevo domiciliario (solo en pedidos activos)
+        // Validar ruta y cambio de entrega si cambió de domiciliario o modalidad (solo en pedidos activos)
+        const prevTipoEntrega =
+          liveOrder.tipoEntrega ||
+          (liveOrder.domiciliario === 'Delivery App'
+            ? 'DELIVERY_APP'
+            : liveOrder.domiciliarioId
+              ? 'DOMICILIARIO'
+              : 'RETIRO_BODEGA');
+        const nextTipoEntrega = isDeliveryApp
+          ? 'DELIVERY_APP'
+          : assignedCourier
+            ? 'DOMICILIARIO'
+            : 'RETIRO_BODEGA';
         const courierChanged =
           (liveOrder.domiciliarioId || null) !== (assignedCourier?.id || null);
+        const deliveryModeChanged = prevTipoEntrega !== nextTipoEntrega;
+        const assignmentChanged = courierChanged || deliveryModeChanged;
         let nextOrderRoutePos = isAlreadyDelivered ? null : liveOrder.ordenRuta ?? null;
         if (!isAlreadyDelivered) {
           if (!assignedCourier) {
             nextOrderRoutePos = null;
-          } else if (courierChanged || !nextOrderRoutePos) {
-            const currentCourierCount = orders.filter(
-              (o) =>
-                o.id !== order.id &&
-                o.domiciliarioId === assignedCourier.id &&
-                isActiveDeliveryOrder(o)
-            ).length;
-            nextOrderRoutePos = currentCourierCount + 1;
+          } else if (assignmentChanged || !nextOrderRoutePos) {
+            nextOrderRoutePos = getNextCourierRoutePosition(
+              assignedCourier.id,
+              orders,
+              order.id
+            );
           }
         }
 
@@ -733,9 +745,19 @@ export default function EditOrderModal({
 
         const nextEstado = isAlreadyDelivered
           ? 'Entregado'
-          : courierChanged || !assignedCourier
+          : assignmentChanged || !assignedCourier
             ? 'Pendiente'
             : liveOrder.estado;
+
+        const resetCourierFlowPatch =
+          !isAlreadyDelivered && assignmentChanged
+            ? {
+                ordenAceptadaAt: null,
+                saludoWhatsappAt: null,
+                llegadaClienteAt: null,
+                ordenRutaActualizadoAt: nowIso
+              }
+            : {};
 
         const deliveredPaymentSyncPatch = isAlreadyDelivered
           ? {
@@ -803,6 +825,7 @@ export default function EditOrderModal({
           ultimaEdicionPor: activeOperator.nombre,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id,
+          ...resetCourierFlowPatch,
           ...deliveredPaymentSyncPatch,
           ...(needsAdjustMov
             ? { movimientosAjusteIds: [...prevAdjustIds, adjustMovRef.id] }

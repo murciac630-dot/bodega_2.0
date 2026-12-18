@@ -5,6 +5,7 @@ import {
   ClipboardList,
   Clock,
   Download,
+  HandCoins,
   Plus,
   Power,
   RotateCcw,
@@ -13,6 +14,7 @@ import {
   Wallet
 } from 'lucide-react';
 import { addDoc, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/firestore';
+import PayrollAdvanceModal from '../components/PayrollAdvanceModal';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
@@ -20,11 +22,16 @@ import {
   SHIFT_TYPES,
   buildCsvContent,
   calculateCourierSettlement,
+  calculateDispatcherSettlement,
+  computePayrollAdvanceDeduction,
   formatCOP,
   formatDateTime,
   formatFirestoreError,
   formatShiftDateWithWeekday,
   getBogotaDateKey,
+  getPayrollAdvancePendingBalance,
+  getPendingPayrollAdvances,
+  isPayrollAdvanceMovement,
   isShiftPastAssignedSchedule,
   nextConsecutivo,
   staffHasRole
@@ -37,6 +44,7 @@ export default function CourierPayrollView({
   shifts,
   orders,
   settlements,
+  movements = [],
   schedules = [],
   config,
   activeOperator,
@@ -54,6 +62,13 @@ export default function CourierPayrollView({
   const [settleScope, setSettleScope] = useState('SEMANAL');
   const [settleMethod, setSettleMethod] = useState('Efectivo');
   const [settleNotes, setSettleNotes] = useState('');
+  const [applyAdvances, setApplyAdvances] = useState(true);
+  const [advanceModalState, setAdvanceModalState] = useState({
+    isOpen: false,
+    employeeId: '',
+    rolNomina: 'DOMICILIARIO'
+  });
+  const [confirmDeleteAdvance, setConfirmDeleteAdvance] = useState(null);
   const [confirmEndShift, setConfirmEndShift] = useState(null);
   const [confirmDeleteShift, setConfirmDeleteShift] = useState(null);
   const [confirmExcludeOrder, setConfirmExcludeOrder] = useState(null);
@@ -62,6 +77,14 @@ export default function CourierPayrollView({
   const courierSettlements = useMemo(
     () => settlements.filter((s) => s.tipoLiquidacion !== 'DESPACHADOR'),
     [settlements]
+  );
+
+  const payrollAdvances = useMemo(
+    () =>
+      (Array.isArray(movements) ? movements : [])
+        .filter((m) => isPayrollAdvanceMovement(m))
+        .sort((a, b) => String(b.fecha || '').localeCompare(String(a.fecha || ''))),
+    [movements]
   );
 
   const couriers = useMemo(
@@ -78,13 +101,52 @@ export default function CourierPayrollView({
       });
       const activeShift =
         calc.unsettledShifts.find((s) => s.estado === 'ACTIVO') || null;
+      const pendingAdvances = getPendingPayrollAdvances({
+        movements,
+        employeeId: courier.id,
+        rolNomina: 'DOMICILIARIO'
+      });
+      const weeklyAdvanceCalc = computePayrollAdvanceDeduction({
+        grossAmount: calc.totalPagarSemana,
+        pendingAdvances
+      });
+      const totalNetoAcumulado =
+        weeklyAdvanceCalc.netToPay + calc.totalPagarDomisExtra;
       return {
         courier,
         activeShift,
+        pendingAdvances,
+        totalAdelantosPendientes: weeklyAdvanceCalc.totalPendingAdvances,
+        netoPagarSemana: weeklyAdvanceCalc.netToPay,
+        saldoAdelantoRestanteSemana: weeklyAdvanceCalc.remainingCarryOver,
+        totalNetoAcumulado,
         ...calc
       };
     });
-  }, [couriers, shifts, orders]);
+  }, [couriers, shifts, orders, movements]);
+
+  const accruedByKey = useMemo(() => {
+    const map = {};
+    for (const item of courierSummaries) {
+      map[`${item.courier.id}:DOMICILIARIO`] = item.totalPagarSemana;
+    }
+    const hourlyRate = Number.isFinite(Number(config?.tarifaHoraDespachador))
+      ? Number(config.tarifaHoraDespachador)
+      : DEFAULT_DISPATCHER_HOURLY_RATE;
+    const dispatchers = staff.filter(
+      (member) => staffHasRole(member, 'Despachador') && member.uid === member.id
+    );
+    for (const dispatcher of dispatchers) {
+      const dispCalc = calculateDispatcherSettlement({
+        shifts,
+        schedules,
+        dispatcherId: dispatcher.id,
+        hourlyRate
+      });
+      map[`${dispatcher.id}:DESPACHADOR`] = dispCalc.totalPagar;
+    }
+    return map;
+  }, [courierSummaries, staff, shifts, schedules, config?.tarifaHoraDespachador]);
 
   const settleCourierData = useMemo(
     () => courierSummaries.find((s) => s.courier.id === settleCourierId) || null,
@@ -93,27 +155,75 @@ export default function CourierPayrollView({
 
   const totals = useMemo(() => {
     let totalPendientePagar = 0;
+    let totalBrutoPendiente = 0;
+    let totalAdelantosPendientes = 0;
     let totalTurnosPendientes = 0;
     let totalDomiciliosPendientes = 0;
     let totalDomisExtraPendientes = 0;
     for (const item of courierSummaries) {
-      totalPendientePagar += item.totalPagar;
+      totalBrutoPendiente += item.totalPagar;
+      totalAdelantosPendientes += item.totalAdelantosPendientes;
+      totalPendientePagar += item.totalNetoAcumulado;
       totalTurnosPendientes += item.totalTurnos;
       totalDomiciliosPendientes += item.totalDomiciliosRegulares;
       totalDomisExtraPendientes += item.totalDomisExtra;
     }
     const totalLiquidadoHistorico = courierSettlements.reduce(
-      (sum, s) => sum + (Number(s.totalPagar) || 0),
+      (sum, s) => sum + (Number(s.totalPagar) || 0) + (Number(s.totalAdelantos) || 0),
       0
     );
     return {
       totalPendientePagar,
+      totalBrutoPendiente,
+      totalAdelantosPendientes,
       totalTurnosPendientes,
       totalDomiciliosPendientes,
       totalDomisExtraPendientes,
       totalLiquidadoHistorico
     };
   }, [courierSummaries, courierSettlements]);
+
+  const openAdvanceModal = (employeeId = '', rolNomina = '') => {
+    const defaultRole =
+      rolNomina || (payrollTab === 'despachadores' ? 'DESPACHADOR' : 'DOMICILIARIO');
+    setAdvanceModalState({
+      isOpen: true,
+      employeeId,
+      rolNomina: defaultRole
+    });
+  };
+
+  const handleDeleteAdvance = async () => {
+    if (!confirmDeleteAdvance) return;
+    const target = confirmDeleteAdvance;
+    if ((Number(target.montoAplicado) || 0) > 0) {
+      setConfirmDeleteAdvance(null);
+      return showToast(
+        'Este adelanto ya fue descontado parcial o totalmente en una liquidación y no se puede eliminar.',
+        'warning'
+      );
+    }
+    setBusy(true);
+    try {
+      await deleteDoc(getDocRef('movements', target.id));
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'ADELANTO_NOMINA_ELIMINADO',
+        categoria: 'NOMINA',
+        descripcion: `Adelanto ${target.consecutivo || target.id} de ${target.empleadoNombre || 'empleado'} (${formatCOP(target.monto)}) eliminado antes de liquidación`,
+        referenciaId: target.id,
+        referenciaCodigo: target.consecutivo || null,
+        config
+      });
+      setConfirmDeleteAdvance(null);
+      showToast('Abono / adelanto eliminado de nómina y caja', 'warning');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible eliminar el abono'), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const openManualShiftModal = (courier) => {
     setManualModalCourier(courier);
@@ -302,6 +412,7 @@ export default function CourierPayrollView({
     setSettleScope(scope);
     setSettleMethod('Efectivo');
     setSettleNotes('');
+    setApplyAdvances(scope !== 'DOMI_EXTRA');
   };
 
   const handleConfirmSettlement = async () => {
@@ -309,6 +420,7 @@ export default function CourierPayrollView({
     const isDomiExtraScope = settleScope === 'DOMI_EXTRA';
     const {
       courier,
+      pendingAdvances = [],
       unsettledShifts,
       nocheCount,
       madrugadaCount,
@@ -332,7 +444,7 @@ export default function CourierPayrollView({
     const targetMadrugadaCount = isDomiExtraScope ? 0 : madrugadaCount;
     const targetTotalTurnos = isDomiExtraScope ? 0 : totalTurnos;
     const targetTotalDomicilios = isDomiExtraScope ? totalDomisExtra : totalDomiciliosRegulares;
-    const targetTotalPagar = isDomiExtraScope ? totalPagarDomisExtra : totalPagarSemana;
+    const targetGrossTotal = isDomiExtraScope ? totalPagarDomisExtra : totalPagarSemana;
     const targetDelivered = isDomiExtraScope ? deliveredExtraOrders : deliveredRegularOrders;
     const targetEfectivoRef = targetDelivered.reduce(
       (sum, o) => sum + Math.max(0, Number(o.recaudoEfectivoEntrega) || 0),
@@ -352,8 +464,13 @@ export default function CourierPayrollView({
       );
     }
 
+    const advancesToCheck = applyAdvances ? pendingAdvances : [];
     const totalOps =
-      2 + targetShifts.length + targetPayableOrders.length + targetExcludedOrders.length;
+      2 +
+      targetShifts.length +
+      targetPayableOrders.length +
+      targetExcludedOrders.length +
+      advancesToCheck.length;
     if (totalOps > 490) {
       return showToast(
         'Hay demasiados registros en una sola liquidación (>490). Contacta soporte para dividir el lote.',
@@ -367,8 +484,9 @@ export default function CourierPayrollView({
       const cleanSettleNotes = settleNotes.trim().slice(0, 500);
       const settlementRef = doc(getColRef('settlements'));
       const consecutivo = nextConsecutivo(isDomiExtraScope ? 'EXT' : 'LIQ');
-      const movRef = targetTotalPagar > 0 ? doc(getColRef('movements')) : null;
       const allTargetOrders = [...targetPayableOrders, ...targetExcludedOrders];
+      let finalAppliedAdvances = 0;
+      let finalNetToPay = targetGrossTotal;
 
       await runTransaction(db, async (tx) => {
         const shiftSnaps = [];
@@ -381,6 +499,12 @@ export default function CourierPayrollView({
         for (const order of allTargetOrders) {
           const ref = getDocRef('orders', order.id);
           orderSnaps.push({ order, ref, snap: await tx.get(ref) });
+        }
+
+        const advanceSnaps = [];
+        for (const adv of advancesToCheck) {
+          const ref = getDocRef('movements', adv.id);
+          advanceSnaps.push({ adv, ref, snap: await tx.get(ref) });
         }
 
         for (const { snap } of shiftSnaps) {
@@ -407,6 +531,26 @@ export default function CourierPayrollView({
           }
         }
 
+        const liveAdvances = [];
+        const advRefById = new Map();
+        for (const { adv, ref, snap } of advanceSnaps) {
+          if (!snap.exists()) continue;
+          const liveData = { id: adv.id, ...snap.data() };
+          if (getPayrollAdvancePendingBalance(liveData) > 0) {
+            liveAdvances.push(liveData);
+            advRefById.set(adv.id, ref);
+          }
+        }
+
+        const liveDeduction = computePayrollAdvanceDeduction({
+          grossAmount: targetGrossTotal,
+          pendingAdvances: liveAdvances
+        });
+        finalAppliedAdvances = liveDeduction.appliedTotal;
+        finalNetToPay = liveDeduction.netToPay;
+
+        const movRef = finalNetToPay > 0 ? doc(getColRef('movements')) : null;
+
         tx.set(settlementRef, {
           consecutivo,
           tipoLiquidacion: isDomiExtraScope ? 'DOMI_EXTRA' : 'SEMANAL',
@@ -420,7 +564,9 @@ export default function CourierPayrollView({
           totalTurnos: targetTotalTurnos,
           entregasCount: targetPayableOrders.length,
           totalDomicilios: targetTotalDomicilios,
-          totalPagar: targetTotalPagar,
+          totalAdelantos: finalAppliedAdvances,
+          adelantoIds: liveDeduction.updates.map((u) => u.advance.id),
+          totalPagar: finalNetToPay,
           efectivoRecaudadoReferencia: targetEfectivoRef,
           medioPago: settleMethod,
           registradoEnCaja: Boolean(movRef),
@@ -444,17 +590,32 @@ export default function CourierPayrollView({
           });
         }
 
+        for (const upd of liveDeduction.updates) {
+          const advRef = advRefById.get(upd.advance.id);
+          if (!advRef) continue;
+          tx.update(advRef, {
+            montoAplicado: upd.nextMontoAplicado,
+            saldoPendienteAdelanto: upd.nextSaldoPendiente,
+            ultimaLiquidacionId: settlementRef.id,
+            ...(upd.fullySettled ? { liquidacionId: settlementRef.id } : {})
+          });
+        }
+
         if (movRef) {
           tx.set(movRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'GASTO_OPERATIVO',
             descripcion: isDomiExtraScope
-              ? `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (${targetPayableOrders.length} domis extra)`
-              : `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (${targetShifts.length} turnos + ${targetPayableOrders.length} domicilios)`,
+              ? finalAppliedAdvances > 0
+                ? `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+                : `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (${targetPayableOrders.length} domis extra)`
+              : finalAppliedAdvances > 0
+                ? `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+                : `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (${targetShifts.length} turnos + ${targetPayableOrders.length} domicilios)`,
             observaciones: cleanSettleNotes,
-            monto: targetTotalPagar,
+            monto: finalNetToPay,
             costoReposicion: 0,
-            montoOperativo: -targetTotalPagar,
+            montoOperativo: -finalNetToPay,
             montoUtilidad: 0,
             medioPago: settleMethod,
             usuario: activeOperator.nombre,
@@ -482,8 +643,12 @@ export default function CourierPayrollView({
         accion: isDomiExtraScope ? 'LIQUIDACION_DOMI_EXTRA' : 'LIQUIDACION_DOMICILIARIO',
         categoria: 'NOMINA',
         descripcion: isDomiExtraScope
-          ? `Liquidación Domis Extra ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(targetTotalPagar)} (${targetPayableOrders.length} domis extra)`
-          : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(targetTotalPagar)} (${targetShifts.length} turnos, ${targetPayableOrders.length} domicilios)`,
+          ? finalAppliedAdvances > 0
+            ? `Liquidación Domis Extra ${consecutivo} aplicada a ${courier.nombre}: Neto ${formatCOP(finalNetToPay)} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+            : `Liquidación Domis Extra ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(finalNetToPay)} (${targetPayableOrders.length} domis extra)`
+          : finalAppliedAdvances > 0
+            ? `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}: Neto ${formatCOP(finalNetToPay)} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+            : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}: ${formatCOP(finalNetToPay)} (${targetShifts.length} turnos, ${targetPayableOrders.length} domicilios)`,
         referenciaId: settlementRef.id,
         referenciaCodigo: consecutivo,
         config,
@@ -491,9 +656,11 @@ export default function CourierPayrollView({
       });
       setSettleCourierId(null);
       showToast(
-        isDomiExtraScope
-          ? `Pago diario Domis Extra ${consecutivo} aplicado a ${courier.nombre}`
-          : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}`
+        finalAppliedAdvances > 0
+          ? `${isDomiExtraScope ? 'Pago Domis Extra' : 'Liquidación semanal'} ${consecutivo} aplicada (${formatCOP(finalAppliedAdvances)} descontados en adelantos · Neto ${formatCOP(finalNetToPay)})`
+          : isDomiExtraScope
+            ? `Pago diario Domis Extra ${consecutivo} aplicado a ${courier.nombre}`
+            : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}`
       );
     } catch (err) {
       console.error(err);
@@ -514,7 +681,8 @@ export default function CourierPayrollView({
       'Valor Turnos',
       'Entregas',
       'Valor Domicilios',
-      'Total Pagado',
+      'Adelantos Descontados',
+      'Neto Pagado',
       'Medio Pago',
       'Notas',
       'Liquidado Por'
@@ -529,6 +697,7 @@ export default function CourierPayrollView({
       s.totalTurnos || 0,
       s.entregasCount || 0,
       s.totalDomicilios || 0,
+      s.totalAdelantos || 0,
       s.totalPagar || 0,
       s.medioPago || '',
       s.notas || '',
@@ -559,29 +728,40 @@ export default function CourierPayrollView({
           </p>
         </div>
 
-        <div className="inline-flex bg-[#0f1229] border border-purple-500/25 rounded-2xl p-1 self-start">
+        <div className="flex flex-wrap items-center gap-2.5 self-start md:self-auto">
           <button
             type="button"
-            onClick={() => setPayrollTab('domiciliarios')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition ${
-              payrollTab === 'domiciliarios'
-                ? 'bg-gradient-to-r from-purple-600 to-orange-500 text-white shadow'
-                : 'text-slate-300 hover:text-white'
-            }`}
+            disabled={busy}
+            onClick={() => openAdvanceModal()}
+            className="px-4 py-2.5 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-500 hover:from-emerald-500 hover:to-teal-400 disabled:opacity-50 text-xs font-extrabold text-white inline-flex items-center gap-2 shadow-lg shadow-emerald-950/40 transition"
           >
-            <Truck className="w-3.5 h-3.5" /> Domiciliarios
+            <HandCoins className="w-4 h-4" /> Registrar Abono / Adelanto
           </button>
-          <button
-            type="button"
-            onClick={() => setPayrollTab('despachadores')}
-            className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition ${
-              payrollTab === 'despachadores'
-                ? 'bg-gradient-to-r from-purple-600 to-orange-500 text-white shadow'
-                : 'text-slate-300 hover:text-white'
-            }`}
-          >
-            <ClipboardList className="w-3.5 h-3.5" /> Despachadores ($/hora)
-          </button>
+
+          <div className="inline-flex bg-[#0f1229] border border-purple-500/25 rounded-2xl p-1">
+            <button
+              type="button"
+              onClick={() => setPayrollTab('domiciliarios')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition ${
+                payrollTab === 'domiciliarios'
+                  ? 'bg-gradient-to-r from-purple-600 to-orange-500 text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <Truck className="w-3.5 h-3.5" /> Domiciliarios
+            </button>
+            <button
+              type="button"
+              onClick={() => setPayrollTab('despachadores')}
+              className={`px-4 py-2 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition ${
+                payrollTab === 'despachadores'
+                  ? 'bg-gradient-to-r from-purple-600 to-orange-500 text-white shadow'
+                  : 'text-slate-300 hover:text-white'
+              }`}
+            >
+              <ClipboardList className="w-3.5 h-3.5" /> Despachadores ($/hora)
+            </button>
+          </div>
         </div>
       </div>
 
@@ -590,18 +770,25 @@ export default function CourierPayrollView({
           staff={staff}
           shifts={shifts}
           settlements={settlements}
+          movements={movements}
           schedules={schedules}
           config={config}
           activeOperator={activeOperator}
           showToast={showToast}
+          onOpenAdvanceModal={openAdvanceModal}
+          onRequestDeleteAdvance={setConfirmDeleteAdvance}
         />
       ) : (
         <>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <KpiCard
-              title="Pendiente por Pagar"
+              title="Neto Pendiente por Pagar"
               value={formatCOP(totals.totalPendientePagar)}
-              subtitle="Turnos + domicilios sin liquidar"
+              subtitle={
+                totals.totalAdelantosPendientes > 0
+                  ? `Bruto ${formatCOP(totals.totalBrutoPendiente)} · Adelantos -${formatCOP(totals.totalAdelantosPendientes)}`
+                  : 'Turnos + domicilios sin liquidar'
+              }
               icon={Wallet}
               accent="orange"
             />
@@ -638,6 +825,11 @@ export default function CourierPayrollView({
             const {
               courier,
               activeShift,
+              pendingAdvances,
+              totalAdelantosPendientes,
+              netoPagarSemana,
+              saldoAdelantoRestanteSemana,
+              totalNetoAcumulado,
               unsettledShifts,
               nocheCount,
               madrugadaCount,
@@ -717,8 +909,22 @@ export default function CourierPayrollView({
                     )}
                   </div>
                   <div className="text-right">
-                    <p className="text-[11px] text-slate-400 uppercase font-semibold">Total Acumulado</p>
-                    <p className="text-2xl font-black text-orange-400">{formatCOP(totalPagar)}</p>
+                    <p className="text-[11px] text-slate-400 uppercase font-semibold">
+                      {totalAdelantosPendientes > 0 ? 'Neto Acumulado' : 'Total Acumulado'}
+                    </p>
+                    <p className="text-2xl font-black text-orange-400">
+                      {formatCOP(totalAdelantosPendientes > 0 ? totalNetoAcumulado : totalPagar)}
+                    </p>
+                    {totalAdelantosPendientes > 0 && (
+                      <p className="text-[11px] text-emerald-300 font-semibold">
+                        Bruto {formatCOP(totalPagar)} · Adelantos -{formatCOP(totalAdelantosPendientes)}
+                      </p>
+                    )}
+                    {saldoAdelantoRestanteSemana > 0 && (
+                      <p className="text-[10px] text-amber-300 font-bold">
+                        Saldo adelanto a descontar: {formatCOP(saldoAdelantoRestanteSemana)}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -911,6 +1117,69 @@ export default function CourierPayrollView({
                   </div>
                 )}
 
+                {pendingAdvances.length > 0 && (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 bg-emerald-500/5 border border-emerald-500/25 rounded-xl p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold text-emerald-300 uppercase">
+                        Abonos / Adelantos sin descontar ({pendingAdvances.length})
+                      </p>
+                      <span className="text-[11px] font-black text-emerald-300">
+                        -{formatCOP(totalAdelantosPendientes)}
+                      </span>
+                    </div>
+                    {pendingAdvances.map((adv) => {
+                      const pendingVal = getPayrollAdvancePendingBalance(adv);
+                      const appliedVal = Math.max(0, Math.round(Number(adv.montoAplicado) || 0));
+                      return (
+                        <div
+                          key={adv.id}
+                          className="flex items-center justify-between gap-2 bg-[#161a38]/70 px-3 py-1.5 rounded-lg text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[11px] text-emerald-300 font-bold">
+                                {adv.consecutivo || 'ADN'}
+                              </span>
+                              <span className="text-slate-300">{formatDateTime(adv.fecha)}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-300">
+                                {adv.medioPago || 'Efectivo'}
+                              </span>
+                            </div>
+                            {adv.observaciones && (
+                              <p className="text-[11px] text-slate-400 truncate">
+                                {adv.observaciones}
+                              </p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="text-right">
+                              <span className="font-bold text-emerald-300">
+                                -{formatCOP(pendingVal)}
+                              </span>
+                              {appliedVal > 0 && (
+                                <p className="text-[10px] text-slate-400">
+                                  de {formatCOP(adv.monto)}
+                                </p>
+                              )}
+                            </div>
+                            {appliedVal === 0 && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => setConfirmDeleteAdvance(adv)}
+                                title="Eliminar abono / adelanto"
+                                className="text-rose-400 hover:text-rose-300 disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="space-y-2 pt-2">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                     <button
@@ -927,16 +1196,28 @@ export default function CourierPayrollView({
                       onClick={() => openSettlementModal(summary, 'SEMANAL')}
                       className="py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-40 text-xs font-bold text-white transition"
                     >
-                      Liquidar Semana (Turnos + Domis · {formatCOP(totalPagarSemana)})
+                      {totalAdelantosPendientes > 0
+                        ? `Liquidar Semana (Neto · ${formatCOP(netoPagarSemana)})`
+                        : `Liquidar Semana (Turnos + Domis · ${formatCOP(totalPagarSemana)})`}
                     </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openManualShiftModal(courier)}
-                    className="w-full py-2 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Plus className="w-4 h-4" /> Registrar Turno Manual
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => openAdvanceModal(courier.id, 'DOMICILIARIO')}
+                      className="py-2 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-bold text-emerald-200 inline-flex items-center justify-center gap-1.5 transition"
+                    >
+                      <HandCoins className="w-4 h-4" /> Abono / Adelanto
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openManualShiftModal(courier)}
+                      className="py-2 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" /> Registrar Turno Manual
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -1005,9 +1286,21 @@ export default function CourierPayrollView({
                     <td className="p-3 text-slate-300">
                       {formatCOP(s.totalDomicilios)} ({s.entregasCount || 0})
                     </td>
-                    <td className="p-3 font-black text-orange-400">{formatCOP(s.totalPagar)}</td>
+                    <td className="p-3 font-black text-orange-400">
+                      <div>{formatCOP(s.totalPagar)}</div>
+                      {Number(s.totalAdelantos) > 0 && (
+                        <span className="text-[10px] font-semibold text-emerald-300">
+                          Adelantos: -{formatCOP(s.totalAdelantos)}
+                        </span>
+                      )}
+                    </td>
                     <td className="p-3 text-slate-300">
-                      {s.medioPago} · {s.registradoEnCaja ? 'En Caja' : 'Solo registro'}
+                      {s.medioPago} ·{' '}
+                      {s.registradoEnCaja
+                        ? 'En Caja'
+                        : Number(s.totalAdelantos) > 0
+                          ? 'Cubierto con adelantos'
+                          : 'Solo registro'}
                     </td>
                   </tr>
                 ))
@@ -1018,6 +1311,130 @@ export default function CourierPayrollView({
       </div>
         </>
       )}
+
+      <div className="bg-[#0f1229] rounded-2xl border border-emerald-500/25 p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-bold text-white flex items-center gap-2">
+              <HandCoins className="w-4 h-4 text-emerald-400" />
+              Abonos y Adelantos de Nómina ({payrollAdvances.length})
+            </h3>
+            <p className="text-xs text-slate-400">
+              Todos los abonos o adelantos entregados a empleados (se descuentan automáticamente en su liquidación).
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => openAdvanceModal()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-bold text-emerald-200 transition"
+          >
+            <Plus className="w-3.5 h-3.5" /> Nuevo Abono / Adelanto
+          </button>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead className="bg-[#161a38] text-slate-400 uppercase border-b border-purple-500/20">
+              <tr>
+                <th className="p-3">Consecutivo / Fecha</th>
+                <th className="p-3">Empleado / Nómina</th>
+                <th className="p-3">Monto Abono</th>
+                <th className="p-3">Saldo Pendiente</th>
+                <th className="p-3">Estado</th>
+                <th className="p-3">Medio / Notas</th>
+                <th className="p-3 text-right">Acción</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-purple-500/10">
+              {payrollAdvances.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="p-6 text-center text-slate-500">
+                    Aún no hay abonos ni adelantos de nómina registrados.
+                  </td>
+                </tr>
+              ) : (
+                payrollAdvances.map((adv) => {
+                  const pendingVal = getPayrollAdvancePendingBalance(adv);
+                  const originalVal = Math.max(0, Math.round(Number(adv.monto) || 0));
+                  const appliedVal = Math.max(0, originalVal - pendingVal);
+                  const status =
+                    pendingVal === 0
+                      ? 'DESCONTADO'
+                      : appliedVal > 0
+                        ? 'PARCIAL'
+                        : 'PENDIENTE';
+                  const roleLabel =
+                    adv.rolNomina === 'DESPACHADOR'
+                      ? 'Despachador'
+                      : adv.rolNomina === 'DOMICILIARIO'
+                        ? 'Domiciliario'
+                        : 'General';
+                  return (
+                    <tr key={adv.id} className="hover:bg-[#161a38]/50">
+                      <td className="p-3 whitespace-nowrap">
+                        <span className="font-mono font-bold text-emerald-300 block">
+                          {adv.consecutivo || adv.id}
+                        </span>
+                        <span className="text-[11px] text-slate-500">{formatDateTime(adv.fecha)}</span>
+                      </td>
+                      <td className="p-3">
+                        <span className="font-bold text-white block">
+                          {adv.empleadoNombre || 'Empleado'}
+                        </span>
+                        <span className="text-[10px] text-purple-300 font-semibold">{roleLabel}</span>
+                      </td>
+                      <td className="p-3 font-bold text-white">{formatCOP(originalVal)}</td>
+                      <td className="p-3 font-black text-emerald-300">
+                        {pendingVal > 0 ? formatCOP(pendingVal) : '—'}
+                      </td>
+                      <td className="p-3 whitespace-nowrap">
+                        <span
+                          className={`text-[10px] font-bold px-2 py-0.5 rounded border ${
+                            status === 'DESCONTADO'
+                              ? 'bg-slate-700/60 text-slate-300 border-slate-600'
+                              : status === 'PARCIAL'
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/35'
+                                : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/35'
+                          }`}
+                        >
+                          {status === 'DESCONTADO'
+                            ? 'Descontado'
+                            : status === 'PARCIAL'
+                              ? 'Parcial'
+                              : 'Pendiente'}
+                        </span>
+                      </td>
+                      <td className="p-3 text-slate-300 max-w-xs">
+                        <span className="font-semibold text-white">{adv.medioPago || 'Efectivo'}</span>
+                        {adv.observaciones ? (
+                          <p className="text-[11px] text-slate-400 truncate">{adv.observaciones}</p>
+                        ) : (
+                          <p className="text-[11px] text-slate-500">Por {adv.usuario || 'Admin'}</p>
+                        )}
+                      </td>
+                      <td className="p-3 text-right">
+                        {appliedVal === 0 ? (
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => setConfirmDeleteAdvance(adv)}
+                            title="Eliminar abono"
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-[11px] font-bold text-rose-300 disabled:opacity-40"
+                          >
+                            <Trash2 className="w-3 h-3" /> Eliminar
+                          </button>
+                        ) : (
+                          <span className="text-[11px] text-slate-500">Aplicado</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+      </div>
 
       <Modal
         isOpen={!!manualModalCourier}
@@ -1082,12 +1499,24 @@ export default function CourierPayrollView({
       >
         {settleCourierData && (() => {
           const isExtra = settleScope === 'DOMI_EXTRA';
-          const targetTotal = isExtra
+          const targetGross = isExtra
             ? settleCourierData.totalPagarDomisExtra
             : settleCourierData.totalPagarSemana;
           const targetExcluded = isExtra
             ? settleCourierData.excludedExtraOrders
             : settleCourierData.excludedRegularOrders;
+          const modalDeduction = applyAdvances
+            ? computePayrollAdvanceDeduction({
+                grossAmount: targetGross,
+                pendingAdvances: settleCourierData.pendingAdvances
+              })
+            : {
+                grossAmount: targetGross,
+                totalPendingAdvances: settleCourierData.totalAdelantosPendientes,
+                appliedTotal: 0,
+                netToPay: targetGross,
+                remainingCarryOver: settleCourierData.totalAdelantosPendientes
+              };
 
           return (
             <div className="space-y-4">
@@ -1154,11 +1583,44 @@ export default function CourierPayrollView({
                     <span>{targetExcluded.length}</span>
                   </div>
                 )}
+                {settleCourierData.totalAdelantosPendientes > 0 && (
+                  <>
+                    <div className="flex justify-between text-slate-300 border-t border-purple-500/15 pt-1.5">
+                      <span>Subtotal bruto:</span>
+                      <strong className="text-white">{formatCOP(targetGross)}</strong>
+                    </div>
+                    <div className="flex justify-between text-emerald-300">
+                      <span>Adelantos / abonos aplicados:</span>
+                      <strong>-{formatCOP(modalDeduction.appliedTotal)}</strong>
+                    </div>
+                  </>
+                )}
                 <div className="flex justify-between text-base font-black text-orange-400 border-t border-purple-500/20 pt-2">
-                  <span>TOTAL A PAGAR:</span>
-                  <span>{formatCOP(targetTotal)}</span>
+                  <span>{modalDeduction.appliedTotal > 0 ? 'NETO A PAGAR HOY:' : 'TOTAL A PAGAR:'}</span>
+                  <span>{formatCOP(modalDeduction.netToPay)}</span>
                 </div>
+                {modalDeduction.remainingCarryOver > 0 && (
+                  <p className="text-[11px] text-amber-300 pt-0.5">
+                    Quedará un saldo de adelanto pendiente de {formatCOP(modalDeduction.remainingCarryOver)} para próximas liquidaciones.
+                  </p>
+                )}
               </div>
+
+              {settleCourierData.pendingAdvances.length > 0 && (
+                <label className="flex items-start gap-2.5 bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 text-xs text-emerald-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyAdvances}
+                    onChange={(e) => setApplyAdvances(e.target.checked)}
+                    className="mt-0.5 rounded border-emerald-400 bg-[#0f1229] text-emerald-500"
+                  />
+                  <span>
+                    <strong>Descontar adelantos pendientes</strong> (
+                    {formatCOP(settleCourierData.totalAdelantosPendientes)} disponibles en{' '}
+                    {settleCourierData.pendingAdvances.length} abono(s)) en este pago.
+                  </span>
+                </label>
+              )}
 
               <div>
                 <label className="text-xs text-slate-400 block mb-1">Medio de Pago</label>
@@ -1173,11 +1635,20 @@ export default function CourierPayrollView({
               </div>
 
               <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-xs text-slate-200">
-                Al confirmar, este pago se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
-                <strong>
-                  {isExtra ? 'Gasto Operativo (Domis Extra del día)' : 'Gasto Operativo (Nómina Semanal)'}
-                </strong>
-                .
+                {modalDeduction.netToPay > 0 ? (
+                  <>
+                    Al confirmar, el saldo neto ({formatCOP(modalDeduction.netToPay)}) se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
+                    <strong>
+                      {isExtra ? 'Gasto Operativo (Domis Extra del día)' : 'Gasto Operativo (Nómina Semanal)'}
+                    </strong>
+                    .
+                  </>
+                ) : (
+                  <>
+                    El valor de esta liquidación queda cubierto al 100% con los{' '}
+                    <strong>adelantos ya descontados previamente de caja</strong>; no se generará un nuevo egreso hoy.
+                  </>
+                )}
               </div>
 
               <div>
@@ -1204,9 +1675,11 @@ export default function CourierPayrollView({
               >
                 {busy
                   ? 'Liquidando...'
-                  : isExtra
-                    ? 'Confirmar Pago Domis Extra'
-                    : 'Confirmar Liquidación Semanal'}
+                  : modalDeduction.appliedTotal > 0
+                    ? `Confirmar Liquidación (Neto ${formatCOP(modalDeduction.netToPay)})`
+                    : isExtra
+                      ? 'Confirmar Pago Domis Extra'
+                      : 'Confirmar Liquidación Semanal'}
               </button>
             </div>
           );
@@ -1245,6 +1718,33 @@ export default function CourierPayrollView({
         message={`¿Confirmas borrar el domicilio del pedido ${confirmExcludeOrder?.consecutivo || ''} (${confirmExcludeOrder?.clienteNombre || ''} · ${formatCOP(confirmExcludeOrder?.domicilioCosto || 0)}) del pago del domiciliario? No se pagará en la liquidación (la venta original no se anula).`}
         confirmLabel="Sí, borrar domicilio"
         busy={busy}
+      />
+
+      <ConfirmModal
+        isOpen={!!confirmDeleteAdvance}
+        onClose={() => setConfirmDeleteAdvance(null)}
+        onConfirm={handleDeleteAdvance}
+        title="Eliminar abono / adelanto de nómina"
+        message={
+          confirmDeleteAdvance
+            ? `¿Eliminar el abono ${confirmDeleteAdvance.consecutivo || ''} de ${confirmDeleteAdvance.empleadoNombre || 'empleado'} por ${formatCOP(confirmDeleteAdvance.monto)}? Esto revertirá el egreso en la Bolsa Operativa y ya no se descontará en su próxima liquidación.`
+            : ''
+        }
+        confirmLabel="Sí, eliminar abono"
+        busy={busy}
+      />
+
+      <PayrollAdvanceModal
+        isOpen={advanceModalState.isOpen}
+        onClose={() => setAdvanceModalState((prev) => ({ ...prev, isOpen: false }))}
+        staff={staff}
+        movements={movements}
+        initialEmployeeId={advanceModalState.employeeId}
+        initialRolNomina={advanceModalState.rolNomina}
+        accruedByKey={accruedByKey}
+        config={config}
+        activeOperator={activeOperator}
+        showToast={showToast}
       />
     </div>
   );

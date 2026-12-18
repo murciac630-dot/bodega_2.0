@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowLeftRight,
   ArrowUp,
   Camera,
   CheckCircle2,
@@ -46,6 +47,8 @@ import {
   buildClientWhatsAppChatUrl,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
+  buildOrderReassignmentPatch,
+  buildOrderStatusTransitionPatch,
   calcularRepartoFinanciero,
   calculateCourierSettlement,
   compareOrdersForDeliveryRoute,
@@ -116,6 +119,9 @@ export default function DeliveriesView({
   const [confirmDeleteAnnulledOrder, setConfirmDeleteAnnulledOrder] = useState(null);
   const [editAnnulledOrder, setEditAnnulledOrder] = useState(null);
   const [editOrderTarget, setEditOrderTarget] = useState(null);
+  const [reassignModalOrder, setReassignModalOrder] = useState(null);
+  const [reassignCourierKey, setReassignCourierKey] = useState('');
+  const [reassignEsDomiExtra, setReassignEsDomiExtra] = useState(false);
   const [annulledForm, setAnnulledForm] = useState({
     clienteId: '',
     clienteNombre: '',
@@ -286,14 +292,94 @@ export default function DeliveriesView({
     if (!isDom) return;
     if (guidedOrderId && !scopedOrders.some((o) => o.id === guidedOrderId && o.estado !== 'Anulado')) {
       setGuidedOrderId(null);
+      setCobrarOpen(false);
+      setCobrarValidated(false);
+      setGuidedProofDataUrls([]);
+      showToast('La orden ya no está asignada a tu ruta (fue reasignada o anulada).', 'warning');
     }
     if (
       deliverModalOrder &&
-      !scopedOrders.some((o) => o.id === deliverModalOrder.id && o.estado !== 'Anulado')
+      !scopedOrders.some(
+        (o) => o.id === deliverModalOrder.id && (o.estado === 'Pendiente' || o.estado === 'En Ruta')
+      )
     ) {
       setDeliverModalOrder(null);
     }
-  }, [isDom, scopedOrders, guidedOrderId, deliverModalOrder]);
+  }, [isDom, scopedOrders, guidedOrderId, deliverModalOrder, showToast]);
+
+  // Reset payment step in guided courier modal if dispatch reverts order from En Ruta back to Pendiente
+  useEffect(() => {
+    if (!isDom || !guidedOrder) return;
+    if (guidedOrder.estado !== 'En Ruta') {
+      setCobrarOpen(false);
+      setCobrarValidated(false);
+      setGuidedProofDataUrls([]);
+    }
+  }, [isDom, guidedOrder?.id, guidedOrder?.estado]);
+
+  // Keep optimistic courier step overrides synced when Firestore persists or remotely resets/reassigns orders
+  useEffect(() => {
+    const byId = new Map(scopedOrders.map((o) => [o.id, o]));
+    const shouldDropLocal = (orderId, field) => {
+      const live = byId.get(orderId);
+      if (!live || !isActiveDeliveryOrder(live)) return true;
+      if (live[field]) return true;
+      if (
+        live.estado === 'Pendiente' &&
+        !live[field] &&
+        live.ultimoCambioPorId &&
+        live.ultimoCambioPorId !== activeOperator.id
+      ) {
+        return true;
+      }
+      if (field === 'llegadaClienteAt' && live.estado === 'Pendiente') {
+        return true;
+      }
+      return false;
+    };
+
+    setLocalAcceptedOrderIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      keys.forEach((id) => {
+        if (shouldDropLocal(id, 'ordenAceptadaAt')) {
+          delete next[id];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+
+    setLocalWhatsappOrderIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      keys.forEach((id) => {
+        if (shouldDropLocal(id, 'saludoWhatsappAt')) {
+          delete next[id];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+
+    setLocalArrivedOrderIds((prev) => {
+      const keys = Object.keys(prev);
+      if (keys.length === 0) return prev;
+      let changed = false;
+      const next = { ...prev };
+      keys.forEach((id) => {
+        if (shouldDropLocal(id, 'llegadaClienteAt')) {
+          delete next[id];
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [scopedOrders, activeOperator.id]);
 
   const guidedInstruction = useMemo(
     () => getCourierDeliveryInstruction(guidedOrder),
@@ -397,8 +483,9 @@ export default function DeliveriesView({
 
   const handleMoveRouteStop = async (order, direction) => {
     if (!canReorderRoutes || !order?.domiciliarioId) return;
+    if (!isOrderAssignedToCourier(order, order.domiciliarioId)) return;
     const courierOrders = orders
-      .filter((o) => o.domiciliarioId === order.domiciliarioId && isActiveDeliveryOrder(o))
+      .filter((o) => isOrderAssignedToCourier(o, order.domiciliarioId) && isActiveDeliveryOrder(o))
       .sort(compareOrdersForDeliveryRoute);
 
     const idx = courierOrders.findIndex((o) => o.id === order.id);
@@ -432,15 +519,21 @@ export default function DeliveriesView({
     try {
       const nowIso = new Date().toISOString();
       const batch = writeBatch(db);
+      let updatedCount = 0;
       reordered.forEach((item, posIdx) => {
+        const nextPos = posIdx + 1;
+        if (Number(item.ordenRuta) === nextPos) return;
+        updatedCount += 1;
         batch.update(getDocRef('orders', item.id), {
-          ordenRuta: posIdx + 1,
+          ordenRuta: nextPos,
           ordenRutaActualizadoAt: nowIso,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id
         });
       });
-      await batch.commit();
+      if (updatedCount > 0) {
+        await batch.commit();
+      }
       logSystemActivity({
         operator: activeOperator,
         accion: 'RUTA_REORDENADA',
@@ -657,7 +750,16 @@ export default function DeliveriesView({
   };
 
   const updateOrderStatus = async (order, newStatus, { openMapsOnSuccess = false } = {}) => {
+    if (!order) return;
+    if (newStatus === 'Pendiente' && !isAdmin && !isDesp) {
+      showToast('Solo Administrador o Despachador pueden devolver un pedido a Pendiente', 'warning');
+      return;
+    }
     if (newStatus === 'En Ruta') {
+      if (order.tipoEntrega === 'RETIRO_BODEGA') {
+        showToast('Un retiro en bodega no puede pasar a En Ruta', 'warning');
+        return;
+      }
       const localBlock = getOrderBlockingInfo(order);
       if (localBlock) {
         showToast(localBlock.message, 'warning');
@@ -684,8 +786,9 @@ export default function DeliveriesView({
         }
       }
 
+      // Solo el Domiciliario captura GPS al iniciar ruta (evita esperar geolocalización en PC de Admin/Despachador)
       const { coords, gpsEstado } =
-        newStatus === 'En Ruta'
+        isDom && newStatus === 'En Ruta'
           ? await captureCurrentPosition({
               fallbackCoords: shiftControls?.getCachedCoords?.(),
               timeoutMs: 4000
@@ -698,27 +801,15 @@ export default function DeliveriesView({
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('El pedido ya no existe');
         const live = snap.data();
-        if (newStatus === 'En Ruta' && live.estado !== 'Pendiente') {
-          throw new Error('El pedido ya cambió de estado');
-        }
-        if (newStatus === 'Pendiente' && live.estado !== 'En Ruta') {
-          throw new Error('Solo se puede devolver a Pendiente un pedido que esté En Ruta');
-        }
-        const patch = {
-          estado: newStatus,
-          ultimoCambioPor: activeOperator.nombre,
-          ultimoCambioPorId: activeOperator.id
-        };
-        if (newStatus === 'En Ruta') {
-          if (!live.ordenAceptadaAt) {
-            patch.ordenAceptadaAt = (isDom ? localAcceptedOrderIds[order.id] : null) || nowIso;
-          }
-          if (!live.saludoWhatsappAt) {
-            patch.saludoWhatsappAt = (isDom ? localWhatsappOrderIds[order.id] : null) || nowIso;
-          }
-        } else if (newStatus === 'Pendiente') {
-          patch.llegadaClienteAt = null;
-        }
+        const patch = buildOrderStatusTransitionPatch({
+          liveOrder: live,
+          newStatus,
+          operator: activeOperator,
+          nowIso,
+          isDom,
+          localAcceptedAt: localAcceptedOrderIds[order.id] || null,
+          localWhatsappAt: localWhatsappOrderIds[order.id] || null
+        });
         tx.update(ref, patch);
       });
 
@@ -731,8 +822,8 @@ export default function DeliveriesView({
 
       logSystemActivity({
         operator: activeOperator,
-        accion: newStatus === 'En Ruta' ? 'SALIR_A_RUTA' : 'CAMBIO_ESTADO',
-        categoria: newStatus === 'En Ruta' ? 'GPS_DOMICILIARIO' : 'DESPACHOS',
+        accion: isDom && newStatus === 'En Ruta' ? 'SALIR_A_RUTA' : 'CAMBIO_ESTADO',
+        categoria: isDom && newStatus === 'En Ruta' ? 'GPS_DOMICILIARIO' : 'DESPACHOS',
         descripcion: `Pedido ${order.consecutivo} (${order.clienteNombre || 'Cliente'}) marcado como ${newStatus} por ${activeOperator.nombre}`,
         referenciaId: order.id,
         referenciaCodigo: order.consecutivo,
@@ -755,12 +846,113 @@ export default function DeliveriesView({
           showToast(`Pedido ${order.consecutivo} marcado como En Ruta`);
         }
       } else {
-        showToast(`Pedido ${order.consecutivo} marcado como ${newStatus}`);
+        showToast(
+          newStatus === 'Pendiente'
+            ? `Pedido ${order.consecutivo} devuelto a Pendiente (progreso de entrega reiniciado)`
+            : `Pedido ${order.consecutivo} marcado como ${newStatus}`
+        );
       }
     } catch (err) {
       console.error(err);
-      showToast(formatFirestoreError(err, 'Error actualizando estado', 'Salir a ruta'), 'error');
+      showToast(
+        formatFirestoreError(
+          err,
+          'Error actualizando estado',
+          newStatus === 'En Ruta' ? 'Iniciar ruta' : 'Cambiar a Pendiente'
+        ),
+        'error'
+      );
     } finally {
+      setBusyOrderId(null);
+    }
+  };
+
+  const openReassignModal = (order) => {
+    if (!order || (!isAdmin && !isDesp)) return;
+    const key =
+      order.tipoEntrega === 'DELIVERY_APP' || order.domiciliario === 'Delivery App'
+        ? '__DELIVERY_APP__'
+        : order.domiciliarioId || '';
+    setReassignModalOrder(order);
+    setReassignCourierKey(key);
+    setReassignEsDomiExtra(Boolean(order.esDomiExtra));
+  };
+
+  const handleConfirmReassignOrder = async (event) => {
+    event.preventDefault();
+    const target = reassignModalOrder;
+    if (!target || (!isAdmin && !isDesp)) return;
+
+    const isApp = reassignCourierKey === '__DELIVERY_APP__';
+    const nextCourier =
+      !isApp && reassignCourierKey
+        ? couriersList.find((c) => c.id === reassignCourierKey) || null
+        : null;
+    if (reassignCourierKey && !isApp && !nextCourier) {
+      return showToast('Selecciona un domiciliario válido de la lista', 'warning');
+    }
+
+    const wasAppWithOfficeExpense =
+      target.tipoEntrega === 'DELIVERY_APP' && Number(target.costoDomicilioDespacho || 0) > 0;
+    if (wasAppWithOfficeExpense && !isApp) {
+      return showToast(
+        'Este pedido tiene un gasto de Delivery App pagado desde despacho. Usa el botón "Editar" para cambiar de modalidad y ajustar el gasto.',
+        'warning'
+      );
+    }
+
+    setSaving(true);
+    setBusyOrderId(target.id);
+    try {
+      const nowIso = new Date().toISOString();
+      let summaryLabel = '';
+      let didChangeAssignment = false;
+
+      await runTransaction(db, async (tx) => {
+        const ref = getDocRef('orders', target.id);
+        const snap = await tx.get(ref);
+        if (!snap.exists()) throw new Error('El pedido ya no existe');
+        const liveOrder = { id: snap.id, ...snap.data() };
+        const { patch, assignmentChanged } = buildOrderReassignmentPatch({
+          liveOrder,
+          nextCourier,
+          isDeliveryApp: isApp,
+          deliveryAppPago: liveOrder.deliveryAppPago || 'CLIENTE',
+          esDomiExtra: reassignEsDomiExtra,
+          orders,
+          operator: activeOperator,
+          nowIso
+        });
+        didChangeAssignment = assignmentChanged;
+        summaryLabel = patch.domiciliario;
+        tx.update(ref, patch);
+      });
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'PEDIDO_REASIGNADO',
+        categoria: 'DESPACHOS',
+        descripcion: `Pedido ${target.consecutivo} (${target.clienteNombre || 'Cliente'}) reasignado de ${target.domiciliario || 'Sin asignar'} a ${summaryLabel}${reassignEsDomiExtra && nextCourier ? ' [DOMI EXTRA]' : ''}`,
+        referenciaId: target.id,
+        referenciaCodigo: target.consecutivo,
+        config,
+        fecha: nowIso
+      });
+
+      setReassignModalOrder(null);
+      showToast(
+        didChangeAssignment
+          ? `Pedido ${target.consecutivo} reasignado a ${summaryLabel} (reiniciado en Pendiente)`
+          : `Asignación de ${target.consecutivo} actualizada (${summaryLabel})`
+      );
+    } catch (err) {
+      console.error(err);
+      showToast(
+        formatFirestoreError(err, 'No fue posible reasignar la orden', 'Reasignar orden'),
+        'error'
+      );
+    } finally {
+      setSaving(false);
       setBusyOrderId(null);
     }
   };
@@ -3617,14 +3809,34 @@ export default function DeliveriesView({
                             : 'Iniciar Ruta'}
                       </button>
                     )}
-                    {o.estado === 'En Ruta' && (isAdmin || isDesp) && (
+                    {(isAdmin || isDesp) &&
+                      (o.estado === 'En Ruta' ||
+                        (o.estado === 'Pendiente' &&
+                          Boolean(o.ordenAceptadaAt || o.saludoWhatsappAt || o.llegadaClienteAt))) && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => updateOrderStatus(o, 'Pendiente')}
+                          title={
+                            o.estado === 'En Ruta'
+                              ? 'Devolver a Pendiente y reiniciar el progreso de entrega'
+                              : 'Reiniciar progreso de aceptación/saludo del domiciliario'
+                          }
+                          className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />{' '}
+                          {o.estado === 'En Ruta' ? 'Pendiente' : 'Reiniciar'}
+                        </button>
+                      )}
+                    {(isAdmin || isDesp) && isActiveOrder && (
                       <button
                         type="button"
                         disabled={isBusy}
-                        onClick={() => updateOrderStatus(o, 'Pendiente')}
-                        className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                        onClick={() => openReassignModal(o)}
+                        title="Reasignar domiciliario o modalidad de entrega"
+                        className="px-3 py-2 bg-sky-600/20 hover:bg-sky-600/30 border border-sky-400/40 disabled:opacity-50 text-sky-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" /> Pendiente
+                        <ArrowLeftRight className="w-3.5 h-3.5" /> Reasignar
                       </button>
                     )}
                     {canOrderBeConfirmedByOperator(o) &&
@@ -5461,6 +5673,114 @@ export default function DeliveriesView({
                 </div>
               )}
             </div>
+          )}
+        </Modal>
+      )}
+
+      {(isAdmin || isDesp) && (
+        <Modal
+          isOpen={!!reassignModalOrder}
+          onClose={() => !saving && setReassignModalOrder(null)}
+          title={`Reasignar Orden · ${reassignModalOrder?.consecutivo || ''}`}
+        >
+          {reassignModalOrder && (
+            <form onSubmit={handleConfirmReassignOrder} className="space-y-4 text-xs">
+              <div className="rounded-xl bg-[#161a38] border border-purple-500/25 p-3 space-y-1">
+                <p className="font-bold text-white">{reassignModalOrder.clienteNombre}</p>
+                <p className="text-slate-400">
+                  Asignación actual:{' '}
+                  <strong className="text-purple-200">
+                    {reassignModalOrder.domiciliario || 'Sin asignar'}
+                  </strong>{' '}
+                  · Estado:{' '}
+                  <strong className="text-amber-300">{reassignModalOrder.estado}</strong>
+                </p>
+              </div>
+
+              {(reassignModalOrder.estado === 'En Ruta' ||
+                reassignModalOrder.ordenAceptadaAt ||
+                reassignModalOrder.saludoWhatsappAt) && (
+                <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 p-3 text-amber-100 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <span>
+                    Al cambiar de domiciliario o modalidad, la orden volverá automáticamente a{' '}
+                    <strong>Pendiente</strong> y se reiniciará su progreso (aceptación, saludo y
+                    llegada) para no bloquear ni interferir con la ruta del nuevo domiciliario.
+                  </span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-slate-300 font-bold mb-1.5">
+                  Nuevo domiciliario o modalidad de entrega
+                </label>
+                <select
+                  value={reassignCourierKey}
+                  onChange={(e) => {
+                    const nextKey = e.target.value;
+                    setReassignCourierKey(nextKey);
+                    if (!nextKey || nextKey === '__DELIVERY_APP__') {
+                      setReassignEsDomiExtra(false);
+                    }
+                  }}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl text-white text-sm"
+                >
+                  <option value="">Retiro en Bodega</option>
+                  <option value="__DELIVERY_APP__">Delivery App (Externo)</option>
+                  {couriersList.map((c) => {
+                    const activeCount = orders.filter(
+                      (ord) =>
+                        ord.id !== reassignModalOrder.id &&
+                        isActiveDeliveryOrder(ord) &&
+                        isOrderAssignedToCourier(ord, c.id)
+                    ).length;
+                    return (
+                      <option key={c.id} value={c.id}>
+                        {c.nombre} ({activeCount} activas)
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+
+              {reassignCourierKey && reassignCourierKey !== '__DELIVERY_APP__' && (
+                <label className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={reassignEsDomiExtra}
+                    onChange={(e) => setReassignEsDomiExtra(e.target.checked)}
+                    className="mt-0.5 accent-amber-500 w-4 h-4 shrink-0"
+                  />
+                  <span>
+                    <span className="block font-bold text-amber-200">
+                      DOMI EXTRA (Fuera de turno)
+                    </span>
+                    <span className="block text-[11px] text-amber-100/80">
+                      Se liquida en el pago independiente de Domis Extra.
+                    </span>
+                  </span>
+                </label>
+              )}
+
+              <div className="flex justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => setReassignModalOrder(null)}
+                  className="px-4 py-2.5 rounded-xl bg-[#161a38] hover:bg-[#1e234a] text-slate-300 font-bold"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-600 to-purple-600 hover:from-sky-500 hover:to-purple-500 disabled:opacity-50 text-white font-extrabold inline-flex items-center gap-1.5"
+                >
+                  <ArrowLeftRight className="w-4 h-4" />
+                  {saving ? 'Reasignando...' : 'Guardar Reasignación'}
+                </button>
+              </div>
+            </form>
           )}
         </Modal>
       )}

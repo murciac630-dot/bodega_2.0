@@ -17,6 +17,9 @@ import {
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
   buildMergedClientProposal,
+  buildOrderReassignmentPatch,
+  buildOrderStatusTransitionPatch,
+  buildPayrollAdvanceMovementPayload,
   buildSupplierSalesReport,
   buildWhatsAppAccountStatementText,
   buildWhatsAppReceiptText,
@@ -33,6 +36,7 @@ import {
   compareProductsBySkuAsc,
   computeCourierRouteMap,
   computeFinancialKpis,
+  computePayrollAdvanceDeduction,
   doesDeliveryConfirmationRequireProof,
   escapeHtml,
   evaluateDispatcherShift,
@@ -53,13 +57,17 @@ import {
   getCourierOrderFlowState,
   getDefaultShiftType,
   getMondayOfWeek,
+  getNextCourierRoutePosition,
   getOrderExpectedDeliveryCollection,
   getOrderPaymentBreakdown,
+  getPayrollAdvancePendingBalance,
+  getPendingPayrollAdvances,
   getScheduleDays,
   getScheduleWeekStart,
   getUserAssignedRoles,
   isDigitalPaymentMethod,
   isOrderAssignedToCourier,
+  isPayrollAdvanceMovement,
   isReposicionExpense,
   isShiftPastAssignedSchedule,
   isWithinPeriod,
@@ -2512,6 +2520,317 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
       { id: 'm2', patch: { clienteId: 'c1' } },
       { id: 'm3', patch: { clienteId: 'c1' } }
     ]);
+  });
+
+  it('valida cambios de estado de pedido por Admin/Despachador y garantiza que la interfaz del domiciliario no quede bloqueada ni inconsistente', () => {
+    const admin = { id: 'adm1', nombre: 'Admin' };
+    const nowIso = '2026-12-17T18:00:00Z';
+
+    // 1. Pendiente -> En Ruta: completa ordenAceptadaAt y saludoWhatsappAt para que el domiciliario entre directo a Paso 4 (En Ruta)
+    const toRoutePatch = buildOrderStatusTransitionPatch({
+      liveOrder: { id: 'o1', estado: 'Pendiente', tipoEntrega: 'DOMICILIARIO' },
+      newStatus: 'En Ruta',
+      operator: admin,
+      nowIso
+    });
+    expect(toRoutePatch).toMatchObject({
+      estado: 'En Ruta',
+      ordenAceptadaAt: nowIso,
+      saludoWhatsappAt: nowIso,
+      ultimoCambioPorId: 'adm1'
+    });
+    const flowInRoute = getCourierOrderFlowState({ id: 'o1', ...toRoutePatch });
+    expect(flowInRoute.stage).toBe('EN_RUTA');
+    expect(flowInRoute.canViewLocation).toBe(true);
+
+    // 2. En Ruta -> Pendiente: limpia ordenAceptadaAt, saludoWhatsappAt y llegadaClienteAt para desbloquear reordenamiento y otros pedidos
+    const backToPendingPatch = buildOrderStatusTransitionPatch({
+      liveOrder: {
+        id: 'o1',
+        estado: 'En Ruta',
+        ordenAceptadaAt: '2026-12-17T17:00:00Z',
+        saludoWhatsappAt: '2026-12-17T17:01:00Z',
+        llegadaClienteAt: '2026-12-17T17:10:00Z'
+      },
+      newStatus: 'Pendiente',
+      operator: admin,
+      nowIso
+    });
+    expect(backToPendingPatch).toMatchObject({
+      estado: 'Pendiente',
+      ordenAceptadaAt: null,
+      saludoWhatsappAt: null,
+      llegadaClienteAt: null
+    });
+    const flowReset = getCourierOrderFlowState({ id: 'o1', ...backToPendingPatch });
+    expect(flowReset.stage).toBe('RECIBIDA');
+    expect(flowReset.isAccepted).toBe(false);
+    expect(flowReset.canViewLocation).toBe(false);
+
+    // 3. También permite reiniciar a Pendiente limpio un pedido Pendiente que el domiciliario ya había aceptado por error
+    const resetStartedPending = buildOrderStatusTransitionPatch({
+      liveOrder: {
+        id: 'o1',
+        estado: 'Pendiente',
+        ordenAceptadaAt: '2026-12-17T17:00:00Z'
+      },
+      newStatus: 'Pendiente',
+      operator: admin,
+      nowIso
+    });
+    expect(resetStartedPending.ordenAceptadaAt).toBeNull();
+    expect(resetStartedPending.saludoWhatsappAt).toBeNull();
+
+    // 4. Bloquea pasar Retiro en Bodega a En Ruta y transiciones sobre Entregado/Anulado
+    expect(() =>
+      buildOrderStatusTransitionPatch({
+        liveOrder: { id: 'o2', estado: 'Pendiente', tipoEntrega: 'RETIRO_BODEGA' },
+        newStatus: 'En Ruta',
+        operator: admin,
+        nowIso
+      })
+    ).toThrow();
+    expect(() =>
+      buildOrderStatusTransitionPatch({
+        liveOrder: { id: 'o3', estado: 'Entregado' },
+        newStatus: 'Pendiente',
+        operator: admin,
+        nowIso
+      })
+    ).toThrow();
+  });
+
+  it('reasigna pedidos sin heredar progreso del domiciliario anterior ni colisionar ordenRuta ni bloquear paradas previas del nuevo domiciliario', () => {
+    const desp = { id: 'desp1', nombre: 'Despachador 1' };
+    const nowIso = '2026-12-17T18:30:00Z';
+
+    // Domiciliario B ya tiene una orden activa con ordenRuta: 2 (porque la #1 ya se entregó)
+    const courierBOrder = {
+      id: 'b1',
+      consecutivo: 'PED-200',
+      clienteNombre: 'Cliente B1',
+      domiciliarioId: 'domB',
+      tipoEntrega: 'DOMICILIARIO',
+      estado: 'Pendiente',
+      ordenRuta: 2,
+      fecha: '2026-12-17T18:10:00Z'
+    };
+    // Pedido de Domiciliario A (más antiguo, ya estaba En Ruta con aceptación/WhatsApp/llegada)
+    const courierAOrder = {
+      id: 'a1',
+      consecutivo: 'PED-100',
+      clienteNombre: 'Cliente A1',
+      domiciliarioId: 'domA',
+      domiciliario: 'Domi A',
+      tipoEntrega: 'DOMICILIARIO',
+      estado: 'En Ruta',
+      ordenRuta: 1,
+      ordenAceptadaAt: '2026-12-17T17:00:00Z',
+      saludoWhatsappAt: '2026-12-17T17:02:00Z',
+      llegadaClienteAt: '2026-12-17T17:15:00Z',
+      fecha: '2026-12-17T16:50:00Z'
+    };
+
+    // getNextCourierRoutePosition devuelve 3 (strictly > maxPos 2) evitando colisión con ordenRuta: 2
+    expect(getNextCourierRoutePosition('domB', [courierBOrder, courierAOrder], 'a1')).toBe(3);
+
+    const { patch, assignmentChanged } = buildOrderReassignmentPatch({
+      liveOrder: courierAOrder,
+      nextCourier: { id: 'domB', nombre: 'Domi B' },
+      orders: [courierBOrder, courierAOrder],
+      operator: desp,
+      nowIso
+    });
+    expect(assignmentChanged).toBe(true);
+    expect(patch).toMatchObject({
+      tipoEntrega: 'DOMICILIARIO',
+      domiciliarioId: 'domB',
+      domiciliario: 'Domi B',
+      estado: 'Pendiente',
+      ordenRuta: 3,
+      ordenAceptadaAt: null,
+      saludoWhatsappAt: null,
+      llegadaClienteAt: null,
+      ultimoCambioPorId: 'desp1'
+    });
+
+    // Verificar impacto real en la interfaz del Domiciliario B:
+    const reassignedOrder = { ...courierAOrder, ...patch };
+    const updatedList = [courierBOrder, reassignedOrder];
+    const routeMap = computeCourierRouteMap(updatedList);
+    expect(routeMap.get('b1')).toEqual({ stopNumber: 1, totalStops: 2 });
+    expect(routeMap.get('a1')).toEqual({ stopNumber: 2, totalStops: 2 });
+
+    // La orden previa de Domi B (b1) SIGUE desbloqueada como Parada #1 y la reasignada (a1) espera su turno como Parada #2
+    expect(getBlockingCourierOrder(courierBOrder, updatedList)).toBeNull();
+    expect(getBlockingCourierOrder(reassignedOrder, updatedList)?.blockingOrder.id).toBe('b1');
+
+    // Reasignar a Retiro en Bodega limpia domiciliarioId, ordenRuta y progreso del domiciliario
+    const toPickup = buildOrderReassignmentPatch({
+      liveOrder: courierAOrder,
+      nextCourier: null,
+      isDeliveryApp: false,
+      orders: [courierAOrder],
+      operator: desp,
+      nowIso
+    });
+    expect(toPickup.patch).toMatchObject({
+      tipoEntrega: 'RETIRO_BODEGA',
+      domiciliarioId: null,
+      domiciliario: 'Retiro en Bodega',
+      ordenRuta: null,
+      estado: 'Pendiente',
+      ordenAceptadaAt: null,
+      saludoWhatsappAt: null,
+      llegadaClienteAt: null
+    });
+  });
+
+  it('registra abonos/adelantos de nómina, aísla por rol y descuenta FIFO con arrastre de saldo sin duplicar egresos', () => {
+    const admin = { id: 'adm1', nombre: 'Admin', rol: 'Administrador' };
+    const emp = { id: 'emp1', nombre: 'David L.' };
+
+    const adv1 = {
+      id: 'm_adv1',
+      ...buildPayrollAdvanceMovementPayload({
+        employee: emp,
+        rolNomina: 'DOMICILIARIO',
+        monto: 60000,
+        medioPago: 'Efectivo',
+        notas: 'Adelanto miércoles',
+        operator: admin,
+        nowIso: '2026-12-16T15:00:00Z',
+        consecutivo: 'ADN-001'
+      })
+    };
+    const adv2 = {
+      id: 'm_adv2',
+      ...buildPayrollAdvanceMovementPayload({
+        employee: emp,
+        rolNomina: 'DOMICILIARIO',
+        monto: 40000,
+        medioPago: 'Transferencia',
+        notas: 'Adelanto viernes',
+        operator: admin,
+        nowIso: '2026-12-18T15:00:00Z',
+        consecutivo: 'ADN-002'
+      })
+    };
+    const advDesp = {
+      id: 'm_adv3',
+      ...buildPayrollAdvanceMovementPayload({
+        employee: emp,
+        rolNomina: 'DESPACHADOR',
+        monto: 30000,
+        medioPago: 'Efectivo',
+        operator: admin,
+        nowIso: '2026-12-17T15:00:00Z',
+        consecutivo: 'ADN-003'
+      })
+    };
+
+    // Compatible con reglas de Firestore (<=25 campos) y descuenta de Bolsa Operativa
+    expect(Object.keys(adv1).length).toBeLessThanOrEqual(25);
+    expect(isPayrollAdvanceMovement(adv1)).toBe(true);
+    expect(adv1.tipo).toBe('GASTO_OPERATIVO');
+    expect(adv1.montoOperativo).toBe(-60000);
+    expect(adv1.bolsaOrigen).toBe('OPERATIVA');
+    expect(getPayrollAdvancePendingBalance(adv1)).toBe(60000);
+
+    // Validación de monto > 0
+    expect(() =>
+      buildPayrollAdvanceMovementPayload({ employee: emp, monto: 0, operator: admin })
+    ).toThrow();
+
+    // Aislamiento por rolNomina para empleados con doble rol
+    const domPending = getPendingPayrollAdvances({
+      movements: [adv2, advDesp, adv1],
+      employeeId: 'emp1',
+      rolNomina: 'DOMICILIARIO'
+    });
+    expect(domPending.map((a) => a.id)).toEqual(['m_adv1', 'm_adv2']);
+
+    const despPending = getPendingPayrollAdvances({
+      movements: [adv2, advDesp, adv1],
+      employeeId: 'emp1',
+      rolNomina: 'DESPACHADOR'
+    });
+    expect(despPending.map((a) => a.id)).toEqual(['m_adv3']);
+
+    // Deducción FIFO cuando adelantos ($100,000) > bruto semanal ($70,000): neto $0 y arrastre de $30,000
+    const firstSettlement = computePayrollAdvanceDeduction({
+      grossAmount: 70000,
+      pendingAdvances: domPending
+    });
+    expect(firstSettlement.totalPendingAdvances).toBe(100000);
+    expect(firstSettlement.appliedTotal).toBe(70000);
+    expect(firstSettlement.netToPay).toBe(0);
+    expect(firstSettlement.remainingCarryOver).toBe(30000);
+    expect(firstSettlement.updates).toHaveLength(2);
+    expect(firstSettlement.updates[0]).toMatchObject({
+      appliedNow: 60000,
+      nextMontoAplicado: 60000,
+      nextSaldoPendiente: 0,
+      fullySettled: true
+    });
+    expect(firstSettlement.updates[1]).toMatchObject({
+      appliedNow: 10000,
+      nextMontoAplicado: 10000,
+      nextSaldoPendiente: 30000,
+      fullySettled: false
+    });
+
+    // Semana siguiente: el saldo restante ($30,000) de adv2 se descuenta de un bruto de $150,000 -> neto $120,000
+    const updatedAdv1 = {
+      ...adv1,
+      montoAplicado: 60000,
+      saldoPendienteAdelanto: 0,
+      liquidacionId: 'liq1'
+    };
+    const updatedAdv2 = {
+      ...adv2,
+      montoAplicado: 10000,
+      saldoPendienteAdelanto: 30000,
+      liquidacionId: null
+    };
+    const nextWeekPending = getPendingPayrollAdvances({
+      movements: [updatedAdv1, updatedAdv2],
+      employeeId: 'emp1',
+      rolNomina: 'DOMICILIARIO'
+    });
+    expect(nextWeekPending.map((a) => a.id)).toEqual(['m_adv2']);
+
+    const secondSettlement = computePayrollAdvanceDeduction({
+      grossAmount: 150000,
+      pendingAdvances: nextWeekPending
+    });
+    expect(secondSettlement.appliedTotal).toBe(30000);
+    expect(secondSettlement.netToPay).toBe(120000);
+    expect(secondSettlement.remainingCarryOver).toBe(0);
+    expect(secondSettlement.updates[0].fullySettled).toBe(true);
+
+    // Editar adelanto en Caja y Gastos recalcula saldoPendienteAdelanto y bloquea bajar por debajo de lo aplicado
+    const editedPatch = buildEditedMovementPayload({
+      movement: updatedAdv2,
+      descripcion: 'Adelanto ajustado',
+      categoria: 'Nómina / Adelanto',
+      monto: 50000,
+      medioPago: 'Transferencia',
+      operator: admin
+    });
+    expect(editedPatch.saldoPendienteAdelanto).toBe(40000);
+    expect(editedPatch.montoOperativo).toBe(-50000);
+
+    expect(() =>
+      buildEditedMovementPayload({
+        movement: updatedAdv2,
+        descripcion: 'Adelanto inválido',
+        categoria: 'Nómina / Adelanto',
+        monto: 5000,
+        medioPago: 'Transferencia',
+        operator: admin
+      })
+    ).toThrow();
   });
 });
 

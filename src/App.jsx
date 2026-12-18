@@ -1405,6 +1405,7 @@ export default function App() {
             shifts={shifts}
             orders={orders}
             settlements={settlements}
+            movements={movements}
             schedules={schedules}
             config={config}
             activeOperator={activeOperator}

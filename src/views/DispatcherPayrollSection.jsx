@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  HandCoins,
   Plus,
   Power,
   ShieldAlert,
@@ -20,6 +21,7 @@ import {
   addDaysToDateKey,
   buildCsvContent,
   calculateDispatcherSettlement,
+  computePayrollAdvanceDeduction,
   evaluateDispatcherShift,
   findScheduledShiftForDate,
   formatCOP,
@@ -27,6 +29,8 @@ import {
   formatFirestoreError,
   formatShiftDateWithWeekday,
   getBogotaDateKey,
+  getPayrollAdvancePendingBalance,
+  getPendingPayrollAdvances,
   nextConsecutivo,
   staffHasRole
 } from '../utils';
@@ -95,10 +99,13 @@ export default function DispatcherPayrollSection({
   staff = [],
   shifts = [],
   settlements = [],
+  movements = [],
   schedules = [],
   config,
   activeOperator,
-  showToast
+  showToast,
+  onOpenAdvanceModal,
+  onRequestDeleteAdvance
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [manualModalDispatcher, setManualModalDispatcher] = useState(null);
@@ -110,6 +117,7 @@ export default function DispatcherPayrollSection({
   const [settleDispatcherId, setSettleDispatcherId] = useState(null);
   const [settleMethod, setSettleMethod] = useState('Efectivo');
   const [settleNotes, setSettleNotes] = useState('');
+  const [applyAdvances, setApplyAdvances] = useState(true);
   const [confirmEndShift, setConfirmEndShift] = useState(null);
   const [confirmDeleteShift, setConfirmDeleteShift] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -147,13 +155,27 @@ export default function DispatcherPayrollSection({
         hourlyRate,
         nowDate
       });
+      const pendingAdvances = getPendingPayrollAdvances({
+        movements,
+        employeeId: dispatcher.id,
+        rolNomina: 'DESPACHADOR'
+      });
+      const advanceCalc = computePayrollAdvanceDeduction({
+        grossAmount: calc.totalPagar,
+        pendingAdvances
+      });
       return {
         dispatcher,
         activeEval: calc.activeShifts[0] || null,
+        pendingAdvances,
+        totalAdelantosPendientes: advanceCalc.totalPendingAdvances,
+        adelantosAplicables: advanceCalc.appliedTotal,
+        netoPagar: advanceCalc.netToPay,
+        saldoAdelantoRestante: advanceCalc.remainingCarryOver,
         ...calc
       };
     });
-  }, [dispatchers, shifts, schedules, hourlyRate, nowMs]);
+  }, [dispatchers, shifts, schedules, movements, hourlyRate, nowMs]);
 
   const settleDispatcherData = useMemo(
     () => dispatcherSummaries.find((s) => s.dispatcher.id === settleDispatcherId) || null,
@@ -162,6 +184,8 @@ export default function DispatcherPayrollSection({
 
   const totals = useMemo(() => {
     let totalPendientePagar = 0;
+    let totalBrutoPendiente = 0;
+    let totalAdelantosPendientes = 0;
     let totalHorasPagables = 0;
     let totalHorasProgramadas = 0;
     let totalHorasTrabajadas = 0;
@@ -170,7 +194,9 @@ export default function DispatcherPayrollSection({
     let totalSinMalla = 0;
     let totalEnCurso = 0;
     for (const item of dispatcherSummaries) {
-      totalPendientePagar += item.totalPagar;
+      totalBrutoPendiente += item.totalPagar;
+      totalAdelantosPendientes += item.totalAdelantosPendientes;
+      totalPendientePagar += item.netoPagar;
       totalHorasPagables += item.totalHorasPagables;
       totalHorasProgramadas += item.totalHorasProgramadas;
       totalHorasTrabajadas += item.totalHorasTrabajadas;
@@ -180,11 +206,13 @@ export default function DispatcherPayrollSection({
       totalEnCurso += item.enCursoCount;
     }
     const totalLiquidadoHistorico = dispatcherSettlements.reduce(
-      (sum, s) => sum + (Number(s.totalPagar) || 0),
+      (sum, s) => sum + (Number(s.totalPagar) || 0) + (Number(s.totalAdelantos) || 0),
       0
     );
     return {
       totalPendientePagar,
+      totalBrutoPendiente,
+      totalAdelantosPendientes,
       totalHorasPagables: Math.round(totalHorasPagables * 100) / 100,
       totalHorasProgramadas: Math.round(totalHorasProgramadas * 100) / 100,
       totalHorasTrabajadas: Math.round(totalHorasTrabajadas * 100) / 100,
@@ -366,6 +394,7 @@ export default function DispatcherPayrollSection({
     setSettleDispatcherId(summary.dispatcher.id);
     setSettleMethod('Efectivo');
     setSettleNotes('');
+    setApplyAdvances(true);
   };
 
   const handleConfirmSettlement = async () => {
@@ -373,10 +402,11 @@ export default function DispatcherPayrollSection({
     const {
       dispatcher,
       settleableShifts,
+      pendingAdvances = [],
       totalHorasTrabajadas,
       totalHorasProgramadas,
       totalHorasPagables,
-      totalPagar,
+      totalPagar: grossTotalPagar,
       cumplidosCount,
       incompletosCount,
       sinMallaCount
@@ -386,9 +416,10 @@ export default function DispatcherPayrollSection({
       return showToast('No hay turnos finalizados pendientes por liquidar', 'warning');
     }
 
-    if (2 + settleableShifts.length > 490) {
+    const advancesToCheck = applyAdvances ? pendingAdvances : [];
+    if (2 + settleableShifts.length + advancesToCheck.length > 490) {
       return showToast(
-        'Hay demasiados turnos en una sola liquidación (>490).',
+        'Hay demasiados registros en una sola liquidación (>490).',
         'error'
       );
     }
@@ -399,13 +430,20 @@ export default function DispatcherPayrollSection({
       const cleanNotes = settleNotes.trim().slice(0, 500);
       const settlementRef = doc(getColRef('settlements'));
       const consecutivo = nextConsecutivo('DSP');
-      const movRef = totalPagar > 0 ? doc(getColRef('movements')) : null;
+      let finalAppliedAdvances = 0;
+      let finalNetToPay = grossTotalPagar;
 
       await runTransaction(db, async (tx) => {
         const shiftSnaps = [];
         for (const item of settleableShifts) {
           const ref = getDocRef('shifts', item.shift.id);
           shiftSnaps.push({ item, ref, snap: await tx.get(ref) });
+        }
+
+        const advanceSnaps = [];
+        for (const adv of advancesToCheck) {
+          const ref = getDocRef('movements', adv.id);
+          advanceSnaps.push({ adv, ref, snap: await tx.get(ref) });
         }
 
         for (const { snap } of shiftSnaps) {
@@ -423,6 +461,26 @@ export default function DispatcherPayrollSection({
           }
         }
 
+        const liveAdvances = [];
+        const advRefById = new Map();
+        for (const { adv, ref, snap } of advanceSnaps) {
+          if (!snap.exists()) continue;
+          const liveData = { id: adv.id, ...snap.data() };
+          if (getPayrollAdvancePendingBalance(liveData) > 0) {
+            liveAdvances.push(liveData);
+            advRefById.set(adv.id, ref);
+          }
+        }
+
+        const liveDeduction = computePayrollAdvanceDeduction({
+          grossAmount: grossTotalPagar,
+          pendingAdvances: liveAdvances
+        });
+        finalAppliedAdvances = liveDeduction.appliedTotal;
+        finalNetToPay = liveDeduction.netToPay;
+
+        const movRef = finalNetToPay > 0 ? doc(getColRef('movements')) : null;
+
         tx.set(settlementRef, {
           consecutivo,
           tipoLiquidacion: 'DESPACHADOR',
@@ -431,8 +489,6 @@ export default function DispatcherPayrollSection({
           shiftIds: settleableShifts.map((item) => item.shift.id),
           orderIds: [],
           excludedOrderIds: [],
-          nocheCount: 0,
-          madrugadaCount: 0,
           turnosCount: settleableShifts.length,
           cumplidosCount,
           incompletosCount,
@@ -441,11 +497,12 @@ export default function DispatcherPayrollSection({
           horasProgramadas: totalHorasProgramadas,
           horasPagables: totalHorasPagables,
           tarifaHora: hourlyRate,
-          totalTurnos: totalPagar,
+          totalTurnos: grossTotalPagar,
           entregasCount: 0,
           totalDomicilios: 0,
-          totalPagar,
-          efectivoRecaudadoReferencia: 0,
+          totalAdelantos: finalAppliedAdvances,
+          adelantoIds: liveDeduction.updates.map((u) => u.advance.id),
+          totalPagar: finalNetToPay,
           medioPago: settleMethod,
           registradoEnCaja: Boolean(movRef),
           movimientoId: movRef?.id || null,
@@ -465,15 +522,29 @@ export default function DispatcherPayrollSection({
           });
         }
 
+        for (const upd of liveDeduction.updates) {
+          const advRef = advRefById.get(upd.advance.id);
+          if (!advRef) continue;
+          tx.update(advRef, {
+            montoAplicado: upd.nextMontoAplicado,
+            saldoPendienteAdelanto: upd.nextSaldoPendiente,
+            ultimaLiquidacionId: settlementRef.id,
+            ...(upd.fullySettled ? { liquidacionId: settlementRef.id } : {})
+          });
+        }
+
         if (movRef) {
           tx.set(movRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'GASTO_OPERATIVO',
-            descripcion: `[Nómina / Despachadores] Liquidación ${consecutivo} - ${dispatcher.nombre} (${totalHorasPagables.toFixed(2)} h · ${settleableShifts.length} turnos)`,
+            descripcion:
+              finalAppliedAdvances > 0
+                ? `[Nómina / Despachadores] Liquidación ${consecutivo} - ${dispatcher.nombre} (${totalHorasPagables.toFixed(2)} h · Bruto ${formatCOP(grossTotalPagar)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+                : `[Nómina / Despachadores] Liquidación ${consecutivo} - ${dispatcher.nombre} (${totalHorasPagables.toFixed(2)} h · ${settleableShifts.length} turnos)`,
             observaciones: cleanNotes,
-            monto: totalPagar,
+            monto: finalNetToPay,
             costoReposicion: 0,
-            montoOperativo: -totalPagar,
+            montoOperativo: -finalNetToPay,
             montoUtilidad: 0,
             medioPago: settleMethod,
             usuario: activeOperator.nombre,
@@ -488,14 +559,21 @@ export default function DispatcherPayrollSection({
         operator: activeOperator,
         accion: 'LIQUIDACION_DESPACHADOR',
         categoria: 'NOMINA',
-        descripcion: `Liquidación despachador ${consecutivo} aplicada a ${dispatcher.nombre}: ${formatCOP(totalPagar)} (${totalHorasPagables.toFixed(2)} h pagables · ${settleableShifts.length} turnos)`,
+        descripcion:
+          finalAppliedAdvances > 0
+            ? `Liquidación despachador ${consecutivo} aplicada a ${dispatcher.nombre}: Neto ${formatCOP(finalNetToPay)} (Bruto ${formatCOP(grossTotalPagar)} - Adelantos ${formatCOP(finalAppliedAdvances)} · ${totalHorasPagables.toFixed(2)} h)`
+            : `Liquidación despachador ${consecutivo} aplicada a ${dispatcher.nombre}: ${formatCOP(finalNetToPay)} (${totalHorasPagables.toFixed(2)} h pagables · ${settleableShifts.length} turnos)`,
         referenciaId: settlementRef.id,
         referenciaCodigo: consecutivo,
         config,
         fecha: nowIso
       });
       setSettleDispatcherId(null);
-      showToast(`Liquidación ${consecutivo} aplicada a ${dispatcher.nombre}`);
+      showToast(
+        finalAppliedAdvances > 0
+          ? `Liquidación ${consecutivo} aplicada (${formatCOP(finalAppliedAdvances)} descontados en adelantos · Neto ${formatCOP(finalNetToPay)})`
+          : `Liquidación ${consecutivo} aplicada a ${dispatcher.nombre}`
+      );
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error al liquidar despachador'), 'error');
@@ -517,7 +595,9 @@ export default function DispatcherPayrollSection({
       'Horas Programadas',
       'Horas Pagables',
       'Tarifa Hora',
-      'Total Pagado',
+      'Subtotal Bruto',
+      'Adelantos Descontados',
+      'Neto Pagado',
       'Medio Pago',
       'Notas',
       'Liquidado Por'
@@ -534,6 +614,8 @@ export default function DispatcherPayrollSection({
       s.horasProgramadas ?? 0,
       s.horasPagables ?? 0,
       s.tarifaHora ?? hourlyRate,
+      s.totalTurnos ?? s.totalPagar ?? 0,
+      s.totalAdelantos || 0,
       s.totalPagar || 0,
       s.medioPago || '',
       s.notas || '',
@@ -565,9 +647,13 @@ export default function DispatcherPayrollSection({
 
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
-          title="Pendiente por Pagar"
+          title="Neto Pendiente por Pagar"
           value={formatCOP(totals.totalPendientePagar)}
-          subtitle={`${totals.totalHorasPagables.toFixed(2)} h pagables · ${formatCOP(hourlyRate)}/h`}
+          subtitle={
+            totals.totalAdelantosPendientes > 0
+              ? `Bruto ${formatCOP(totals.totalBrutoPendiente)} · Adelantos -${formatCOP(totals.totalAdelantosPendientes)}`
+              : `${totals.totalHorasPagables.toFixed(2)} h pagables · ${formatCOP(hourlyRate)}/h`
+          }
           icon={Wallet}
           accent="orange"
         />
@@ -604,6 +690,10 @@ export default function DispatcherPayrollSection({
             const {
               dispatcher,
               activeEval,
+              pendingAdvances,
+              totalAdelantosPendientes,
+              netoPagar,
+              saldoAdelantoRestante,
               evaluatedShifts,
               settleableShifts,
               totalHorasTrabajadas,
@@ -651,8 +741,22 @@ export default function DispatcherPayrollSection({
                     )}
                   </div>
                   <div className="text-right">
-                    <p className="text-[11px] text-slate-400 uppercase font-semibold">Total a Liquidar</p>
-                    <p className="text-2xl font-black text-orange-400">{formatCOP(totalPagar)}</p>
+                    <p className="text-[11px] text-slate-400 uppercase font-semibold">
+                      {totalAdelantosPendientes > 0 ? 'Neto a Liquidar' : 'Total a Liquidar'}
+                    </p>
+                    <p className="text-2xl font-black text-orange-400">
+                      {formatCOP(totalAdelantosPendientes > 0 ? netoPagar : totalPagar)}
+                    </p>
+                    {totalAdelantosPendientes > 0 && (
+                      <p className="text-[11px] text-emerald-300 font-semibold">
+                        Bruto {formatCOP(totalPagar)} · Adelantos -{formatCOP(totalAdelantosPendientes)}
+                      </p>
+                    )}
+                    {saldoAdelantoRestante > 0 && (
+                      <p className="text-[10px] text-amber-300 font-bold">
+                        Saldo adelanto a descontar: {formatCOP(saldoAdelantoRestante)}
+                      </p>
+                    )}
                   </div>
                 </div>
 
@@ -770,6 +874,67 @@ export default function DispatcherPayrollSection({
                   </p>
                 )}
 
+                {pendingAdvances.length > 0 && (
+                  <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1 bg-emerald-500/5 border border-emerald-500/25 rounded-xl p-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold text-emerald-300 uppercase">
+                        Abonos / Adelantos sin descontar ({pendingAdvances.length})
+                      </p>
+                      <span className="text-[11px] font-black text-emerald-300">
+                        -{formatCOP(totalAdelantosPendientes)}
+                      </span>
+                    </div>
+                    {pendingAdvances.map((adv) => {
+                      const pendingVal = getPayrollAdvancePendingBalance(adv);
+                      const appliedVal = Math.max(0, Math.round(Number(adv.montoAplicado) || 0));
+                      return (
+                        <div
+                          key={adv.id}
+                          className="flex items-center justify-between gap-2 bg-[#161a38]/70 px-3 py-1.5 rounded-lg text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono text-[11px] text-emerald-300 font-bold">
+                                {adv.consecutivo || 'ADN'}
+                              </span>
+                              <span className="text-slate-300">{formatDateTime(adv.fecha)}</span>
+                              <span className="text-[10px] px-1.5 py-0.5 rounded bg-slate-700/70 text-slate-300">
+                                {adv.medioPago || 'Efectivo'}
+                              </span>
+                            </div>
+                            {adv.observaciones && (
+                              <p className="text-[11px] text-slate-400 truncate">{adv.observaciones}</p>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <div className="text-right">
+                              <span className="font-bold text-emerald-300">
+                                -{formatCOP(pendingVal)}
+                              </span>
+                              {appliedVal > 0 && (
+                                <p className="text-[10px] text-slate-400">
+                                  de {formatCOP(adv.monto)}
+                                </p>
+                              )}
+                            </div>
+                            {appliedVal === 0 && onRequestDeleteAdvance && (
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => onRequestDeleteAdvance(adv)}
+                                title="Eliminar abono / adelanto"
+                                className="text-rose-400 hover:text-rose-300 disabled:opacity-40"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
                 <div className="space-y-2 pt-1">
                   <button
                     type="button"
@@ -777,15 +942,27 @@ export default function DispatcherPayrollSection({
                     onClick={() => openSettlementModal(summary)}
                     className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-40 text-xs font-bold text-white transition"
                   >
-                    Liquidar Despachador ({totalHorasPagables.toFixed(2)} h · {formatCOP(totalPagar)})
+                    {totalAdelantosPendientes > 0
+                      ? `Liquidar Despachador (${totalHorasPagables.toFixed(2)} h · Neto ${formatCOP(netoPagar)})`
+                      : `Liquidar Despachador (${totalHorasPagables.toFixed(2)} h · ${formatCOP(totalPagar)})`}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => openManualShiftModal(dispatcher)}
-                    className="w-full py-2 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Plus className="w-4 h-4" /> Registrar Turno Manual
-                  </button>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => onOpenAdvanceModal?.(dispatcher.id, 'DESPACHADOR')}
+                      className="py-2 px-3 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-xs font-bold text-emerald-200 inline-flex items-center justify-center gap-1.5 transition"
+                    >
+                      <HandCoins className="w-4 h-4" /> Abono / Adelanto
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openManualShiftModal(dispatcher)}
+                      className="py-2 px-3 rounded-xl bg-[#161a38] hover:bg-[#1e234a] border border-purple-500/30 text-xs font-bold text-purple-200 inline-flex items-center justify-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" /> Registrar Turno Manual
+                    </button>
+                  </div>
                 </div>
               </div>
             );
@@ -857,9 +1034,16 @@ export default function DispatcherPayrollSection({
                         / {Number(s.horasProgramadas || 0).toFixed(2)} h · {formatCOP(s.tarifaHora || hourlyRate)}/h
                       </span>
                     </td>
-                    <td className="p-3 font-black text-orange-400">{formatCOP(s.totalPagar)}</td>
+                    <td className="p-3 font-black text-orange-400">
+                      <div>{formatCOP(s.totalPagar)}</div>
+                      {Number(s.totalAdelantos) > 0 && (
+                        <span className="text-[10px] font-semibold text-emerald-300">
+                          Adelantos: -{formatCOP(s.totalAdelantos)}
+                        </span>
+                      )}
+                    </td>
                     <td className="p-3 text-slate-300">
-                      {s.medioPago} · {s.registradoEnCaja ? 'En Caja' : 'Solo registro'}
+                      {s.medioPago} · {s.registradoEnCaja ? 'En Caja' : Number(s.totalAdelantos) > 0 ? 'Cubierto con adelantos' : 'Solo registro'}
                     </td>
                   </tr>
                 ))
@@ -972,86 +1156,144 @@ export default function DispatcherPayrollSection({
         onClose={() => !busy && setSettleDispatcherId(null)}
         title={`Liquidar Despachador · ${settleDispatcherData?.dispatcher?.nombre || ''}`}
       >
-        {settleDispatcherData && (
-          <div className="space-y-4">
-            <div className="bg-[#161a38] rounded-xl p-4 border border-purple-500/25 text-xs space-y-1.5">
-              <div className="flex justify-between text-slate-300">
-                <span>Turnos finalizados incluidos:</span>
-                <strong className="text-white">{settleDispatcherData.settleableShifts.length}</strong>
+        {settleDispatcherData && (() => {
+          const modalDeduction = applyAdvances
+            ? computePayrollAdvanceDeduction({
+                grossAmount: settleDispatcherData.totalPagar,
+                pendingAdvances: settleDispatcherData.pendingAdvances
+              })
+            : {
+                grossAmount: settleDispatcherData.totalPagar,
+                totalPendingAdvances: settleDispatcherData.totalAdelantosPendientes,
+                appliedTotal: 0,
+                netToPay: settleDispatcherData.totalPagar,
+                remainingCarryOver: settleDispatcherData.totalAdelantosPendientes
+              };
+
+          return (
+            <div className="space-y-4">
+              <div className="bg-[#161a38] rounded-xl p-4 border border-purple-500/25 text-xs space-y-1.5">
+                <div className="flex justify-between text-slate-300">
+                  <span>Turnos finalizados incluidos:</span>
+                  <strong className="text-white">{settleDispatcherData.settleableShifts.length}</strong>
+                </div>
+                <div className="flex justify-between text-slate-300">
+                  <span>Cumplimiento malla:</span>
+                  <span>
+                    <strong className="text-emerald-300">{settleDispatcherData.cumplidosCount} cumplidos</strong>
+                    {settleDispatcherData.incompletosCount > 0 && (
+                      <span className="text-amber-300"> · {settleDispatcherData.incompletosCount} incompletos</span>
+                    )}
+                    {settleDispatcherData.sinMallaCount > 0 && (
+                      <span className="text-rose-300"> · {settleDispatcherData.sinMallaCount} sin malla</span>
+                    )}
+                  </span>
+                </div>
+                <div className="flex justify-between text-slate-300">
+                  <span>Horas pagables (dentro de malla):</span>
+                  <strong className="text-purple-200">
+                    {settleDispatcherData.totalHorasPagables.toFixed(2)} h /{' '}
+                    {settleDispatcherData.totalHorasProgramadas.toFixed(2)} h prog.
+                  </strong>
+                </div>
+                <div className="flex justify-between text-slate-300">
+                  <span>Horas reales trabajadas:</span>
+                  <span>{settleDispatcherData.totalHorasTrabajadas.toFixed(2)} h</span>
+                </div>
+                {settleDispatcherData.totalAdelantosPendientes > 0 && (
+                  <>
+                    <div className="flex justify-between text-slate-300 border-t border-purple-500/15 pt-1.5">
+                      <span>Subtotal bruto:</span>
+                      <strong className="text-white">{formatCOP(settleDispatcherData.totalPagar)}</strong>
+                    </div>
+                    <div className="flex justify-between text-emerald-300">
+                      <span>Adelantos / abonos aplicados:</span>
+                      <strong>-{formatCOP(modalDeduction.appliedTotal)}</strong>
+                    </div>
+                  </>
+                )}
+                {settleDispatcherData.activeShifts.length > 0 && (
+                  <p className="text-[11px] text-amber-300 pt-1">
+                    Nota: Tiene un turno en curso actualmente; ese turno no se incluye hasta ser finalizado.
+                  </p>
+                )}
+                <div className="flex justify-between text-base font-black text-orange-400 border-t border-purple-500/20 pt-2">
+                  <span>{modalDeduction.appliedTotal > 0 ? 'NETO A PAGAR HOY:' : 'TOTAL A PAGAR:'}</span>
+                  <span>{formatCOP(modalDeduction.netToPay)}</span>
+                </div>
+                {modalDeduction.remainingCarryOver > 0 && (
+                  <p className="text-[11px] text-amber-300 pt-0.5">
+                    Quedará un saldo de adelanto pendiente de {formatCOP(modalDeduction.remainingCarryOver)} para próximas liquidaciones.
+                  </p>
+                )}
               </div>
-              <div className="flex justify-between text-slate-300">
-                <span>Cumplimiento malla:</span>
-                <span>
-                  <strong className="text-emerald-300">{settleDispatcherData.cumplidosCount} cumplidos</strong>
-                  {settleDispatcherData.incompletosCount > 0 && (
-                    <span className="text-amber-300"> · {settleDispatcherData.incompletosCount} incompletos</span>
-                  )}
-                  {settleDispatcherData.sinMallaCount > 0 && (
-                    <span className="text-rose-300"> · {settleDispatcherData.sinMallaCount} sin malla</span>
-                  )}
-                </span>
-              </div>
-              <div className="flex justify-between text-slate-300">
-                <span>Horas pagables (dentro de malla):</span>
-                <strong className="text-purple-200">
-                  {settleDispatcherData.totalHorasPagables.toFixed(2)} h /{' '}
-                  {settleDispatcherData.totalHorasProgramadas.toFixed(2)} h prog.
-                </strong>
-              </div>
-              <div className="flex justify-between text-slate-300">
-                <span>Horas reales trabajadas:</span>
-                <span>{settleDispatcherData.totalHorasTrabajadas.toFixed(2)} h</span>
-              </div>
-              {settleDispatcherData.activeShifts.length > 0 && (
-                <p className="text-[11px] text-amber-300 pt-1">
-                  Nota: Tiene un turno en curso actualmente; ese turno no se incluye hasta ser finalizado.
-                </p>
+
+              {settleDispatcherData.pendingAdvances.length > 0 && (
+                <label className="flex items-start gap-2.5 bg-emerald-500/10 border border-emerald-500/30 rounded-xl p-3 text-xs text-emerald-100 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyAdvances}
+                    onChange={(e) => setApplyAdvances(e.target.checked)}
+                    className="mt-0.5 rounded border-emerald-400 bg-[#0f1229] text-emerald-500"
+                  />
+                  <span>
+                    <strong>Descontar adelantos pendientes</strong> ({formatCOP(settleDispatcherData.totalAdelantosPendientes)} disponibles en {settleDispatcherData.pendingAdvances.length} abono(s)) de esta liquidación.
+                  </span>
+                </label>
               )}
-              <div className="flex justify-between text-base font-black text-orange-400 border-t border-purple-500/20 pt-2">
-                <span>TOTAL A PAGAR:</span>
-                <span>{formatCOP(settleDispatcherData.totalPagar)}</span>
+
+              <div>
+                <label className="text-xs text-slate-400 block mb-1">Medio de Pago</label>
+                <select
+                  value={settleMethod}
+                  onChange={(e) => setSettleMethod(e.target.value)}
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                >
+                  <option value="Efectivo">Efectivo</option>
+                  <option value="Transferencia">Transferencia</option>
+                </select>
               </div>
-            </div>
 
-            <div>
-              <label className="text-xs text-slate-400 block mb-1">Medio de Pago</label>
-              <select
-                value={settleMethod}
-                onChange={(e) => setSettleMethod(e.target.value)}
-                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+              <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-xs text-slate-200">
+                {modalDeduction.netToPay > 0 ? (
+                  <>
+                    Al confirmar, el saldo neto ({formatCOP(modalDeduction.netToPay)}) se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
+                    <strong>Gasto Operativo (Nómina Despachadores)</strong>.
+                  </>
+                ) : (
+                  <>
+                    El valor de esta liquidación queda cubierto al 100% con los <strong>adelantos ya descontados previamente de caja</strong>; no se generará un nuevo egreso hoy.
+                  </>
+                )}
+              </div>
+
+              <div>
+                <label className="text-xs text-slate-400 block mb-1">Notas (Opcional)</label>
+                <input
+                  type="text"
+                  maxLength={500}
+                  value={settleNotes}
+                  onChange={(e) => setSettleNotes(e.target.value)}
+                  placeholder="Ej: Liquidación semana 1, novedades de horario..."
+                  className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
+                />
+              </div>
+
+              <button
+                type="button"
+                disabled={busy}
+                onClick={handleConfirmSettlement}
+                className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white font-bold rounded-xl"
               >
-                <option value="Efectivo">Efectivo</option>
-                <option value="Transferencia">Transferencia</option>
-              </select>
+                {busy
+                  ? 'Liquidando...'
+                  : modalDeduction.appliedTotal > 0
+                    ? `Confirmar Liquidación (Neto ${formatCOP(modalDeduction.netToPay)})`
+                    : 'Confirmar Liquidación Despachador'}
+              </button>
             </div>
-
-            <div className="bg-purple-500/10 border border-purple-500/30 rounded-xl p-3 text-xs text-slate-200">
-              Al confirmar, este pago se descontará automáticamente de la <strong>Bolsa Operativa</strong> como{' '}
-              <strong>Gasto Operativo (Nómina Despachadores)</strong>.
-            </div>
-
-            <div>
-              <label className="text-xs text-slate-400 block mb-1">Notas (Opcional)</label>
-              <input
-                type="text"
-                maxLength={500}
-                value={settleNotes}
-                onChange={(e) => setSettleNotes(e.target.value)}
-                placeholder="Ej: Liquidación semana 1, novedades de horario..."
-                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
-              />
-            </div>
-
-            <button
-              type="button"
-              disabled={busy}
-              onClick={handleConfirmSettlement}
-              className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white font-bold rounded-xl"
-            >
-              {busy ? 'Liquidando...' : 'Confirmar Liquidación Despachador'}
-            </button>
-          </div>
-        )}
+          );
+        })()}
       </Modal>
 
       <ConfirmModal

@@ -737,6 +737,7 @@ export const computeCourierRouteMap = (orders = []) => {
   const grouped = new Map();
   for (const order of orders) {
     if (!order?.domiciliarioId || !isActiveDeliveryOrder(order)) continue;
+    if (!isOrderAssignedToCourier(order, order.domiciliarioId)) continue;
     const list = grouped.get(order.domiciliarioId) || [];
     list.push(order);
     grouped.set(order.domiciliarioId, list);
@@ -750,6 +751,152 @@ export const computeCourierRouteMap = (orders = []) => {
     });
   }
   return routeMap;
+};
+
+export const getNextCourierRoutePosition = (courierId, orders = [], excludeOrderId = null) => {
+  if (!courierId) return null;
+  const activeOrders = (Array.isArray(orders) ? orders : []).filter(
+    (o) =>
+      o &&
+      o.id !== excludeOrderId &&
+      isActiveDeliveryOrder(o) &&
+      isOrderAssignedToCourier(o, courierId)
+  );
+  const maxPos = activeOrders.reduce((max, o) => {
+    const pos = Number(o.ordenRuta);
+    return Number.isFinite(pos) && pos > max ? pos : max;
+  }, 0);
+  return Math.max(activeOrders.length, maxPos) + 1;
+};
+
+export const buildOrderStatusTransitionPatch = ({
+  liveOrder,
+  newStatus,
+  operator,
+  nowIso,
+  isDom = false,
+  localAcceptedAt = null,
+  localWhatsappAt = null
+}) => {
+  if (!liveOrder) throw new Error('El pedido ya no existe');
+  const currentEstado = liveOrder.estado || 'Pendiente';
+
+  if (newStatus === 'En Ruta') {
+    if (currentEstado !== 'Pendiente') {
+      throw new Error('El pedido ya cambió de estado');
+    }
+    if (liveOrder.tipoEntrega === 'RETIRO_BODEGA') {
+      throw new Error('Un retiro en bodega no puede pasar a En Ruta');
+    }
+    const patch = {
+      estado: 'En Ruta',
+      ultimoCambioPor: operator?.nombre || '',
+      ultimoCambioPorId: operator?.id || ''
+    };
+    if (!liveOrder.ordenAceptadaAt) {
+      patch.ordenAceptadaAt = (isDom ? localAcceptedAt : null) || nowIso;
+    }
+    if (!liveOrder.saludoWhatsappAt) {
+      patch.saludoWhatsappAt = (isDom ? localWhatsappAt : null) || nowIso;
+    }
+    return patch;
+  }
+
+  if (newStatus === 'Pendiente') {
+    const hasCourierProgress = Boolean(
+      liveOrder.ordenAceptadaAt || liveOrder.saludoWhatsappAt || liveOrder.llegadaClienteAt
+    );
+    if (currentEstado !== 'En Ruta' && !(currentEstado === 'Pendiente' && hasCourierProgress)) {
+      throw new Error(
+        'Solo se puede devolver a Pendiente un pedido que esté En Ruta o ya iniciado por un domiciliario'
+      );
+    }
+    return {
+      estado: 'Pendiente',
+      ordenAceptadaAt: null,
+      saludoWhatsappAt: null,
+      llegadaClienteAt: null,
+      ultimoCambioPor: operator?.nombre || '',
+      ultimoCambioPorId: operator?.id || ''
+    };
+  }
+
+  throw new Error(`Transición de estado no permitida (${currentEstado} → ${newStatus})`);
+};
+
+export const buildOrderReassignmentPatch = ({
+  liveOrder,
+  nextCourier = null,
+  isDeliveryApp = false,
+  deliveryAppPago = 'CLIENTE',
+  esDomiExtra = false,
+  orders = [],
+  operator,
+  nowIso
+}) => {
+  if (!liveOrder) throw new Error('El pedido ya no existe');
+  if (!isActiveDeliveryOrder(liveOrder)) {
+    throw new Error('Solo se pueden reasignar pedidos activos (Pendiente o En Ruta)');
+  }
+
+  const prevCourierId = liveOrder.domiciliarioId || null;
+  const nextCourierId = !isDeliveryApp && nextCourier?.id ? nextCourier.id : null;
+  const prevTipo =
+    liveOrder.tipoEntrega ||
+    (liveOrder.domiciliario === 'Delivery App'
+      ? 'DELIVERY_APP'
+      : prevCourierId
+        ? 'DOMICILIARIO'
+        : 'RETIRO_BODEGA');
+  const nextTipo = isDeliveryApp
+    ? 'DELIVERY_APP'
+    : nextCourierId
+      ? 'DOMICILIARIO'
+      : 'RETIRO_BODEGA';
+
+  const courierChanged = prevCourierId !== nextCourierId;
+  const modeChanged = prevTipo !== nextTipo;
+  const assignmentChanged = courierChanged || modeChanged;
+
+  const nextOrdenRuta = !nextCourierId
+    ? null
+    : assignmentChanged || !liveOrder.ordenRuta
+      ? getNextCourierRoutePosition(nextCourierId, orders, liveOrder.id)
+      : liveOrder.ordenRuta;
+
+  const nextEstado = assignmentChanged || !nextCourierId ? 'Pendiente' : liveOrder.estado;
+
+  const patch = {
+    tipoEntrega: nextTipo,
+    deliveryAppPago: isDeliveryApp ? deliveryAppPago || liveOrder.deliveryAppPago || 'CLIENTE' : null,
+    domiciliarioId: nextCourierId,
+    domiciliario: isDeliveryApp
+      ? 'Delivery App'
+      : nextCourier
+        ? nextCourier.nombre
+        : 'Retiro en Bodega',
+    esDomiExtra: Boolean(nextCourierId && esDomiExtra),
+    ordenRuta: nextOrdenRuta,
+    estado: nextEstado,
+    ultimoCambioPor: operator?.nombre || '',
+    ultimoCambioPorId: operator?.id || ''
+  };
+
+  if (assignmentChanged) {
+    patch.ordenRutaActualizadoAt = nowIso;
+    patch.ordenAceptadaAt = null;
+    patch.saludoWhatsappAt = null;
+    patch.llegadaClienteAt = null;
+  }
+
+  return {
+    patch,
+    assignmentChanged,
+    courierChanged,
+    modeChanged,
+    prevTipo,
+    nextTipo
+  };
 };
 
 export const getCourierDeliveryInstruction = (order) => {
@@ -2622,10 +2769,12 @@ export const buildEditedMovementPayload = ({
   }
 
   if (tipo === 'GASTO_OPERATIVO') {
+    const isAdvance = movement.subtipo === PAYROLL_ADVANCE_SUBTYPE;
     const isFromReposicion =
-      categoria !== undefined
+      !isAdvance &&
+      (categoria !== undefined
         ? String(categoria).trim() === SUPPLIER_EXPENSE_CATEGORY
-        : isReposicionExpense(movement);
+        : isReposicionExpense(movement));
     if (isFromReposicion) {
       patch.costoReposicion = -rawMonto;
       patch.montoOperativo = 0;
@@ -2636,6 +2785,19 @@ export const buildEditedMovementPayload = ({
       patch.montoOperativo = -rawMonto;
       patch.montoUtilidad = 0;
       patch.bolsaOrigen = 'OPERATIVA';
+    }
+    if (isAdvance) {
+      const applied = Math.max(0, Math.round(Number(movement.montoAplicado) || 0));
+      if (rawMonto < applied) {
+        throw new Error(
+          `El monto no puede ser menor a lo ya descontado en liquidación (${formatCOP(applied)})`
+        );
+      }
+      const nextPending = Math.max(0, rawMonto - applied);
+      patch.saldoPendienteAdelanto = nextPending;
+      if (nextPending > 0 && movement.liquidacionId) {
+        patch.liquidacionId = null;
+      }
     }
   } else if (tipo === 'COMPRA_PROVEEDOR' || tipo === 'ABONO_PROVEEDOR') {
     patch.costoReposicion = -rawMonto;
@@ -3273,6 +3435,155 @@ export const collectClientMergeReferences = (
   }
 
   return { ordersToUpdate, movementsToUpdate };
+};
+
+export const PAYROLL_ADVANCE_SUBTYPE = 'ADELANTO_NOMINA';
+export const PAYROLL_ADVANCE_CATEGORY = 'Nómina / Adelanto';
+
+export const isPayrollAdvanceMovement = (movement) =>
+  Boolean(
+    movement &&
+      movement.tipo === 'GASTO_OPERATIVO' &&
+      movement.subtipo === PAYROLL_ADVANCE_SUBTYPE
+  );
+
+export const getPayrollAdvancePendingBalance = (movement) => {
+  if (!isPayrollAdvanceMovement(movement)) return 0;
+  const original = Math.max(0, Math.round(Number(movement.monto) || 0));
+  if (original <= 0) return 0;
+  if (movement.saldoPendienteAdelanto !== undefined && movement.saldoPendienteAdelanto !== null) {
+    return Math.min(original, Math.max(0, Math.round(Number(movement.saldoPendienteAdelanto) || 0)));
+  }
+  if (movement.liquidacionId) return 0;
+  const applied = Math.max(0, Math.round(Number(movement.montoAplicado) || 0));
+  return Math.max(0, original - applied);
+};
+
+export const getPendingPayrollAdvances = ({ movements = [], employeeId, rolNomina = null } = {}) => {
+  if (!employeeId) return [];
+  const normalizedTargetRole = rolNomina ? String(rolNomina).toUpperCase() : null;
+  return (Array.isArray(movements) ? movements : [])
+    .filter((m) => {
+      if (!isPayrollAdvanceMovement(m)) return false;
+      if (m.empleadoId !== employeeId) return false;
+      if (getPayrollAdvancePendingBalance(m) <= 0) return false;
+      if (!normalizedTargetRole) return true;
+      const advRole = String(m.rolNomina || '').toUpperCase();
+      if (!advRole || advRole === 'GENERAL') {
+        return normalizedTargetRole === 'DOMICILIARIO';
+      }
+      return advRole === normalizedTargetRole;
+    })
+    .sort((a, b) => String(a.fecha || '').localeCompare(String(b.fecha || '')));
+};
+
+export const computePayrollAdvanceDeduction = ({ grossAmount = 0, pendingAdvances = [] } = {}) => {
+  const safeGross = Math.max(0, Math.round(Number(grossAmount) || 0));
+  const sorted = [...(Array.isArray(pendingAdvances) ? pendingAdvances : [])].sort((a, b) =>
+    String(a?.fecha || '').localeCompare(String(b?.fecha || ''))
+  );
+
+  let totalPendingAdvances = 0;
+  let remainingGross = safeGross;
+  let appliedTotal = 0;
+  const updates = [];
+
+  for (const advance of sorted) {
+    const pending = getPayrollAdvancePendingBalance(advance);
+    if (pending <= 0) continue;
+    totalPendingAdvances += pending;
+
+    if (remainingGross <= 0) continue;
+    const appliedNow = Math.min(remainingGross, pending);
+    if (appliedNow <= 0) continue;
+
+    const original = Math.max(0, Math.round(Number(advance.monto) || 0));
+    const prevApplied = Math.max(0, original - pending);
+    const nextMontoAplicado = prevApplied + appliedNow;
+    const nextSaldoPendiente = Math.max(0, original - nextMontoAplicado);
+
+    remainingGross -= appliedNow;
+    appliedTotal += appliedNow;
+    updates.push({
+      advance,
+      appliedNow,
+      nextMontoAplicado,
+      nextSaldoPendiente,
+      fullySettled: nextSaldoPendiente === 0
+    });
+  }
+
+  return {
+    grossAmount: safeGross,
+    totalPendingAdvances,
+    appliedTotal,
+    netToPay: Math.max(0, safeGross - appliedTotal),
+    remainingCarryOver: Math.max(0, totalPendingAdvances - appliedTotal),
+    updates
+  };
+};
+
+export const buildPayrollAdvanceMovementPayload = ({
+  employee,
+  rolNomina = 'GENERAL',
+  monto,
+  medioPago = 'Efectivo',
+  notas = '',
+  operator,
+  nowIso = new Date().toISOString(),
+  consecutivo = nextConsecutivo('ADN')
+} = {}) => {
+  if (!employee?.id || !String(employee?.nombre || '').trim()) {
+    throw new Error('Selecciona un empleado válido para registrar el abono o adelanto');
+  }
+  const val = Math.round(Number(monto) || 0);
+  if (!Number.isFinite(val) || val <= 0) {
+    throw new Error('El monto del abono o adelanto debe ser mayor a cero');
+  }
+
+  const normalizedRole = ['DOMICILIARIO', 'DESPACHADOR', 'GENERAL'].includes(
+    String(rolNomina || '').toUpperCase()
+  )
+    ? String(rolNomina).toUpperCase()
+    : 'GENERAL';
+
+  const roleLabel =
+    normalizedRole === 'DOMICILIARIO'
+      ? 'Domiciliario'
+      : normalizedRole === 'DESPACHADOR'
+        ? 'Despachador'
+        : 'Empleado';
+
+  const cleanNotes = String(notas || '').trim().slice(0, 500);
+  const cleanName = String(employee.nombre).trim().slice(0, 120);
+  const cleanMethod = String(medioPago || 'Efectivo').trim() || 'Efectivo';
+
+  const descripcion = cleanNotes
+    ? `[${PAYROLL_ADVANCE_CATEGORY}] Abono a ${cleanName} (${roleLabel}) · ${cleanNotes}`
+    : `[${PAYROLL_ADVANCE_CATEGORY}] Abono / adelanto de nómina a ${cleanName} (${roleLabel})`;
+
+  return {
+    consecutivo,
+    tipo: 'GASTO_OPERATIVO',
+    subtipo: PAYROLL_ADVANCE_SUBTYPE,
+    empleadoId: employee.id,
+    empleadoNombre: cleanName,
+    rolNomina: normalizedRole,
+    descripcion: descripcion.slice(0, 1000),
+    observaciones: cleanNotes,
+    monto: val,
+    montoAplicado: 0,
+    saldoPendienteAdelanto: val,
+    costoReposicion: 0,
+    montoOperativo: -val,
+    montoUtilidad: 0,
+    bolsaOrigen: 'OPERATIVA',
+    medioPago: cleanMethod,
+    usuario: operator?.nombre || 'Administrador',
+    rol: operator?.rol || 'Administrador',
+    fecha: nowIso,
+    liquidacionId: null
+  };
 };
 
 
