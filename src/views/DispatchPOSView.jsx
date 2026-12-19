@@ -84,6 +84,7 @@ export default function DispatchPOSView({
   const [searchProd, setSearchProd] = useState('');
   const [saving, setSaving] = useState(false);
   const [savingManualClient, setSavingManualClient] = useState(false);
+  const [applyingFavorToCxC, setApplyingFavorToCxC] = useState(false);
   const [lastCreatedOrder, setLastCreatedOrder] = useState(null);
   const [receiptOrder, setReceiptOrder] = useState(null);
 
@@ -382,6 +383,95 @@ export default function DispatchPOSView({
     setItemQty(productId, nextQty);
   };
 
+  const handleApplySaldoAFavorToCxC = async () => {
+    if (!selectedClient) return;
+    const estFavor = Math.max(0, Math.round(Number(selectedClient.saldoAFavor) || 0));
+    const estCxC = Math.max(0, Math.round(Number(selectedClient.saldoCxC) || 0));
+    if (estFavor <= 0 || estCxC <= 0) {
+      return showToast(
+        'Este cliente no tiene saldo a favor y crédito pendiente al tiempo',
+        'warning'
+      );
+    }
+
+    const clientRef = getDocRef('clients', selectedClient.id);
+    const movementRef = doc(getColRef('movements'));
+    setApplyingFavorToCxC(true);
+    try {
+      const nowIso = new Date().toISOString();
+      let appliedAmount = 0;
+      let remainingCxC = 0;
+      let remainingFavor = 0;
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(clientRef);
+        if (!snap.exists()) throw new Error('El cliente ya no existe');
+        const current = snap.data();
+        const liveCxC = Math.max(0, Math.round(Number(current.saldoCxC) || 0));
+        const liveFavor = Math.max(0, Math.round(Number(current.saldoAFavor) || 0));
+        appliedAmount = Math.min(liveCxC, liveFavor);
+        if (appliedAmount <= 0) {
+          throw new Error('No hay saldo a favor o deuda CxC disponible para cruzar');
+        }
+        remainingCxC = liveCxC - appliedAmount;
+        remainingFavor = liveFavor - appliedAmount;
+
+        tx.update(clientRef, {
+          saldoCxC: remainingCxC,
+          saldoAFavor: remainingFavor,
+          ultimoAbonoMovimientoId: movementRef.id
+        });
+
+        const split = calcularRepartoFinanciero(
+          appliedAmount,
+          Math.round(appliedAmount * 0.7),
+          config.porcentajeOperativo
+        );
+        tx.set(movementRef, {
+          consecutivo: nextConsecutivo('MOV'),
+          tipo: 'ABONO_CLIENTE',
+          descripcion: `Abono a crédito desde Saldo a Favor de ${current.nombre} (POS)`,
+          monto: appliedAmount,
+          costoReposicion: split.costoReposicion,
+          montoOperativo: split.montoOperativo,
+          montoUtilidad: split.montoUtilidad,
+          medioPago: 'Saldo a Favor',
+          deltaEfectivo: 0,
+          deltaTransferencia: 0,
+          deltaDatafono: 0,
+          usuario: activeOperator.nombre,
+          rol: activeOperator.rol,
+          fecha: nowIso,
+          referenciaId: selectedClient.id
+        });
+      });
+
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'SALDO_A_FAVOR_APLICADO_CXC',
+        categoria: 'CARTERA',
+        descripcion: `Saldo a favor de ${selectedClient.nombre} aplicado a crédito CxC por ${formatCOP(appliedAmount)} desde POS`,
+        referenciaId: selectedClient.id,
+        config,
+        fecha: nowIso
+      });
+      if (remainingCxC === 0 && remainingFavor > 0) {
+        setUsarSaldoAFavor(true);
+        showToast(
+          `Se abonaron ${formatCOP(appliedAmount)} a créditos (quedó en $0). Sobrante de ${formatCOP(remainingFavor)} habilitado para esta compra.`
+        );
+      } else {
+        showToast(
+          `Se abonaron ${formatCOP(appliedAmount)} desde saldo a favor a los créditos de ${selectedClient.nombre}.`
+        );
+      }
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'Error aplicando saldo a favor a créditos'), 'error');
+    } finally {
+      setApplyingFavorToCxC(false);
+    }
+  };
+
   const handleConfirmOrder = async () => {
     if (cart.length === 0) return showToast('Agrega al menos un producto', 'warning');
 
@@ -403,6 +493,25 @@ export default function DispatchPOSView({
       if (parsedMixto.credito > 0 && !selectedClient) {
         return showToast(
           'Selecciona un cliente del catálogo para asignar saldo a Crédito en pago Mixto',
+          'warning'
+        );
+      }
+    }
+
+    if (
+      totals.saldoCredito > 0 &&
+      selectedClient &&
+      (Number(selectedClient.saldoAFavor) || 0) > 0
+    ) {
+      if (totals.saldoAFavorBloqueadoPorCredito) {
+        return showToast(
+          'El cliente tiene saldo a favor y deuda pendiente. Aplica primero el saldo a favor a sus créditos antes de generar más crédito.',
+          'warning'
+        );
+      }
+      if (!usarSaldoAFavor) {
+        return showToast(
+          'Activa el descuento de Saldo a Favor antes de enviar saldo a Crédito.',
           'warning'
         );
       }
@@ -585,10 +694,20 @@ export default function DispatchPOSView({
         if (clientRef) {
           if (!currentClient?.exists()) throw new Error('El cliente seleccionado ya no existe');
           const liveClient = currentClient.data();
-          const liveCxC = Number(liveClient.saldoCxC) || 0;
+          const liveCxC = Math.max(0, Math.round(Number(liveClient.saldoCxC) || 0));
           const liveAFavor = Math.max(0, Math.round(Number(liveClient.saldoAFavor) || 0));
+          if (totals.saldoAFavorAplicado > 0 && liveCxC > 0) {
+            throw new Error(
+              'El cliente tiene créditos pendientes (CxC). El saldo a favor debe abonarse primero a sus créditos antes de descontarse en compras.'
+            );
+          }
           if (totals.saldoAFavorAplicado > liveAFavor) {
             throw new Error('El saldo a favor del cliente cambió. Revisa el detalle e intenta de nuevo.');
+          }
+          if (totals.saldoCredito > 0 && liveAFavor - totals.saldoAFavorAplicado > 0) {
+            throw new Error(
+              'El cliente tiene saldo a favor disponible. Aplícalo primero antes de generar un nuevo crédito.'
+            );
           }
           if (
             totals.saldoCredito > 0 &&
@@ -1072,25 +1191,62 @@ export default function DispatchPOSView({
                 {selectedClient.descuentoFijo}%)
               </div>
             )}
-            {selectedClient && (Number(selectedClient.saldoAFavor) || 0) > 0 && (
-              <div className="mt-2 bg-emerald-500/15 border border-emerald-500/30 rounded-xl p-2.5 text-xs space-y-1">
-                <div className="flex items-center justify-between text-emerald-200 font-bold">
-                  <span className="flex items-center gap-1.5">
-                    <Wallet className="w-3.5 h-3.5 text-emerald-400" /> Saldo a favor disponible:
-                  </span>
-                  <span>{formatCOP(selectedClient.saldoAFavor)}</span>
+            {selectedClient && (Number(selectedClient.saldoAFavor) || 0) > 0 && (() => {
+              const liveDebt = Math.max(0, Math.round(Number(selectedClient.saldoCxC) || 0));
+              const liveFavor = Math.max(0, Math.round(Number(selectedClient.saldoAFavor) || 0));
+              const crossAmount = Math.min(liveDebt, liveFavor);
+              const excessAfterCross = Math.max(0, liveFavor - liveDebt);
+
+              if (liveDebt > 0) {
+                return (
+                  <div className="mt-2 bg-indigo-500/15 border border-indigo-400/45 rounded-xl p-2.5 text-xs space-y-2">
+                    <div className="flex items-center justify-between text-indigo-100 font-bold">
+                      <span className="flex items-center gap-1.5">
+                        <Wallet className="w-3.5 h-3.5 text-indigo-300" /> Saldo a favor retenido por crédito:
+                      </span>
+                      <span className="tabular-nums">{formatCOP(liveFavor)}</span>
+                    </div>
+                    <p className="text-[11px] text-indigo-100/85 leading-snug">
+                      No se descuenta en esta compra porque el cliente tiene créditos pendientes por{' '}
+                      <strong>{formatCOP(liveDebt)}</strong>. Primero debe abonarse a su crédito
+                      {excessAfterCross > 0
+                        ? ` (quedarán ${formatCOP(excessAfterCross)} libres para descontar en esta compra).`
+                        : '.'}
+                    </p>
+                    <button
+                      type="button"
+                      disabled={applyingFavorToCxC || saving}
+                      onClick={handleApplySaldoAFavorToCxC}
+                      className="w-full py-1.5 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-xs transition"
+                    >
+                      {applyingFavorToCxC
+                        ? 'Abonando a créditos...'
+                        : `Abonar ${formatCOP(crossAmount)} a Créditos ahora`}
+                    </button>
+                  </div>
+                );
+              }
+
+              return (
+                <div className="mt-2 bg-emerald-500/15 border border-emerald-500/30 rounded-xl p-2.5 text-xs space-y-1">
+                  <div className="flex items-center justify-between text-emerald-200 font-bold">
+                    <span className="flex items-center gap-1.5">
+                      <Wallet className="w-3.5 h-3.5 text-emerald-400" /> Saldo a favor disponible:
+                    </span>
+                    <span className="tabular-nums">{formatCOP(liveFavor)}</span>
+                  </div>
+                  <label className="flex items-center gap-2 text-emerald-100/90 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={usarSaldoAFavor}
+                      onChange={(e) => setUsarSaldoAFavor(e.target.checked)}
+                      className="accent-emerald-500"
+                    />
+                    <span>Descontar automáticamente en esta compra (créditos al día)</span>
+                  </label>
                 </div>
-                <label className="flex items-center gap-2 text-emerald-100/90 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={usarSaldoAFavor}
-                    onChange={(e) => setUsarSaldoAFavor(e.target.checked)}
-                    className="accent-emerald-500"
-                  />
-                  <span>Descontar automáticamente en esta compra</span>
-                </label>
-              </div>
-            )}
+              );
+            })()}
           </div>
 
           <div className="space-y-2 max-h-48 overflow-y-auto pr-1">

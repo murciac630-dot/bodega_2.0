@@ -9,6 +9,7 @@ import {
   STAFF_ROLES,
   SUPPLIER_EXPENSE_CATEGORY,
   addDaysToDateKey,
+  allocateClientPaymentWithCreditPriority,
   allocateSurplusToClientAccounts,
   buildClientCreditStatement,
   buildClientWhatsAppChatUrl,
@@ -244,41 +245,58 @@ describe('calculatePosTotals', () => {
       saldoAFavorDisponible: 0,
       saldoAFavorAplicado: 0,
       saldoAFavorRestante: 0,
+      saldoAFavorBloqueadoPorCredito: false,
       totalACobrar: 23000,
       montoPagadoHoy: 10000,
       saldoCredito: 13000
     });
   });
 
-  it('descuenta saldo a favor parcial y total en la siguiente compra', () => {
+  it('descuenta saldo a favor parcial y total en la siguiente compra solo cuando créditos (CxC) están en $0', () => {
     const partial = calculatePosTotals({
       cart: sampleCart,
-      client: { tarifaTipo: 'Estándar', saldoAFavor: 7000 },
+      client: { tarifaTipo: 'Estándar', saldoCxC: 0, saldoAFavor: 7000 },
       medioPago: 'Efectivo'
     });
     expect(partial.totalFinal).toBe(25000);
     expect(partial.saldoAFavorAplicado).toBe(7000);
     expect(partial.saldoAFavorRestante).toBe(0);
+    expect(partial.saldoAFavorBloqueadoPorCredito).toBe(false);
     expect(partial.totalACobrar).toBe(18000);
     expect(partial.montoPagadoHoy).toBe(18000);
 
     const fullCover = calculatePosTotals({
       cart: sampleCart,
-      client: { tarifaTipo: 'Estándar', saldoAFavor: 40000 },
+      client: { tarifaTipo: 'Estándar', saldoCxC: 0, saldoAFavor: 40000 },
       medioPago: 'Efectivo'
     });
     expect(fullCover.saldoAFavorAplicado).toBe(25000);
     expect(fullCover.saldoAFavorRestante).toBe(15000);
+    expect(fullCover.saldoAFavorBloqueadoPorCredito).toBe(false);
     expect(fullCover.totalACobrar).toBe(0);
     expect(fullCover.montoPagadoHoy).toBe(0);
 
     const skipped = calculatePosTotals({
       cart: sampleCart,
-      client: { tarifaTipo: 'Estándar', saldoAFavor: 7000 },
+      client: { tarifaTipo: 'Estándar', saldoCxC: 0, saldoAFavor: 7000 },
       usarSaldoAFavor: false
     });
     expect(skipped.saldoAFavorAplicado).toBe(0);
+    expect(skipped.saldoAFavorBloqueadoPorCredito).toBe(false);
     expect(skipped.totalACobrar).toBe(25000);
+
+    // Regla estricta: si el cliente tiene deuda CxC pendiente, NO puede descontar saldo a favor en compras
+    const blockedByDebt = calculatePosTotals({
+      cart: sampleCart,
+      client: { tarifaTipo: 'Estándar', saldoCxC: 15000, saldoAFavor: 20000 },
+      usarSaldoAFavor: true,
+      medioPago: 'Efectivo'
+    });
+    expect(blockedByDebt.saldoAFavorBloqueadoPorCredito).toBe(true);
+    expect(blockedByDebt.saldoAFavorDisponible).toBe(0);
+    expect(blockedByDebt.saldoAFavorAplicado).toBe(0);
+    expect(blockedByDebt.totalACobrar).toBe(25000);
+    expect(blockedByDebt.montoPagadoHoy).toBe(25000);
   });
 
   it('calcula correctamente Delivery App pagado por el cliente o desde despacho', () => {
@@ -1744,6 +1762,88 @@ describe('medios digitales en abonos, aplicación de saldo a favor a CxC e infor
     });
   });
 
+  it('prioriza siempre créditos (CxC) cruzando saldo a favor previo y abonos antes de dejar saldo a favor', () => {
+    // 1. Deuda 100k + saldo a favor previo 20k + abono 50k -> todo va a CxC, queda 30k deuda y 0 favor
+    expect(
+      allocateClientPaymentWithCreditPriority({
+        paymentAmount: 50000,
+        currentCxC: 100000,
+        currentSaldoAFavor: 20000
+      })
+    ).toEqual({
+      existingFavorAppliedToCxC: 20000,
+      paymentAppliedToCxC: 50000,
+      totalAppliedToCxC: 70000,
+      surplusToFavor: 0,
+      nextCxC: 30000,
+      nextSaldoAFavor: 0
+    });
+
+    // 2. Deuda 60k + saldo a favor previo 20k + abono 50k -> CxC queda en 0 y solo el excedente (10k) pasa a favor
+    expect(
+      allocateClientPaymentWithCreditPriority({
+        paymentAmount: 50000,
+        currentCxC: 60000,
+        currentSaldoAFavor: 20000
+      })
+    ).toEqual({
+      existingFavorAppliedToCxC: 20000,
+      paymentAppliedToCxC: 40000,
+      totalAppliedToCxC: 60000,
+      surplusToFavor: 10000,
+      nextCxC: 0,
+      nextSaldoAFavor: 10000
+    });
+
+    // 3. Deuda 40k + sin favor previo + pago mayor (55k) -> liquida 40k de CxC y deja 15k a favor
+    expect(
+      allocateClientPaymentWithCreditPriority({
+        paymentAmount: 55000,
+        currentCxC: 40000,
+        currentSaldoAFavor: 0
+      })
+    ).toEqual({
+      existingFavorAppliedToCxC: 0,
+      paymentAppliedToCxC: 40000,
+      totalAppliedToCxC: 40000,
+      surplusToFavor: 15000,
+      nextCxC: 0,
+      nextSaldoAFavor: 15000
+    });
+
+    // 4. Créditos al día ($0) -> todo pasa a saldo a favor
+    expect(
+      allocateClientPaymentWithCreditPriority({
+        paymentAmount: 10000,
+        currentCxC: 0,
+        currentSaldoAFavor: 5000
+      })
+    ).toEqual({
+      existingFavorAppliedToCxC: 0,
+      paymentAppliedToCxC: 0,
+      totalAppliedToCxC: 0,
+      surplusToFavor: 10000,
+      nextCxC: 0,
+      nextSaldoAFavor: 15000
+    });
+
+    // 5. Favor previo (30k) superior a deuda (15k) con pago 0 -> liquida deuda y deja 15k a favor
+    expect(
+      allocateClientPaymentWithCreditPriority({
+        paymentAmount: 0,
+        currentCxC: 15000,
+        currentSaldoAFavor: 30000
+      })
+    ).toEqual({
+      existingFavorAppliedToCxC: 15000,
+      paymentAppliedToCxC: 0,
+      totalAppliedToCxC: 15000,
+      surplusToFavor: 0,
+      nextCxC: 0,
+      nextSaldoAFavor: 15000
+    });
+  });
+
   it('no duplica recaudo cuando ABONO_CLIENTE viene de Saldo a Favor y clasifica medios digitales', () => {
     const kpi = computeFinancialKpis(
       [
@@ -2509,8 +2609,9 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
       tarifaTipo: 'Especial',
       descuentoFijo: 10,
       limiteCredito: 500000,
-      saldoCxC: 65000,
-      saldoAFavor: 15000
+      saldoCxC: 50000,
+      saldoAFavor: 0,
+      saldoAFavorCruzado: 15000
     });
 
     const refs = collectClientMergeReferences('c1', ['c2', 'c3'], orders, movements);

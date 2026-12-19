@@ -1333,6 +1333,12 @@ export default function EditOrderModal({
           </div>
         )}
 
+        {totals.saldoAFavorBloqueadoPorCredito && (
+          <div className="bg-indigo-500/15 border border-indigo-400/40 rounded-xl p-2.5 text-xs text-indigo-100">
+            Este cliente tiene saldo a favor ({formatCOP(restoredClientForTotals?.saldoAFavor || 0)}) pero registra créditos pendientes ({formatCOP(restoredClientForTotals?.saldoCxC || 0)}). El saldo a favor no se descuenta en compras hasta poner los créditos en $0.
+          </div>
+        )}
+
         <div>
           <label className="text-slate-400 font-semibold block mb-1">Observaciones</label>
           <textarea
@@ -1359,6 +1365,12 @@ export default function EditOrderModal({
             <div className="flex justify-between text-slate-300">
               <span>Domicilio</span>
               <span>{formatCOP(totals.domicilioCosto)}</span>
+            </div>
+          )}
+          {totals.saldoAFavorAplicado > 0 && (
+            <div className="flex justify-between text-emerald-300 font-semibold">
+              <span>Saldo a Favor Aplicado</span>
+              <span>-{formatCOP(totals.saldoAFavorAplicado)}</span>
             </div>
           )}
           <div className="flex justify-between text-base font-black text-white pt-1 border-t border-purple-500/20">

@@ -43,7 +43,7 @@ import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   SHIFT_TYPES,
-  allocateSurplusToClientAccounts,
+  allocateClientPaymentWithCreditPriority,
   buildClientWhatsAppChatUrl,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
@@ -1516,8 +1516,10 @@ export default function DeliveriesView({
         const effectiveFlagNovelty = flagNovelty || cxcReconcileNeeded;
         const hasExactConfirmation = !effectiveFlagNovelty;
 
-        // Si el excedente corresponde a un cliente con deuda CxC pendiente (y el operador puede leer cartera),
-        // se abona primero a su cuenta de créditos y solo el sobrante pasa a Saldo a Favor.
+        // Si el cliente tiene deuda CxC pendiente (y el operador puede leer cartera),
+        // tanto cualquier saldo a favor previo como el excedente se abonan primero a sus créditos
+        // y solo el sobrante (cuando CxC === 0) pasa a Saldo a Favor.
+        let existingFavorAppliedToCxC = 0;
         let surplusAppliedToCxC = 0;
         let surplusRemainingToFavor = creditSurplus;
         let surplusCxCCash = 0;
@@ -1528,25 +1530,29 @@ export default function DeliveriesView({
         let finalFavorDatafono = surplusDatafono;
         let computedNextClientCxC = null;
         let computedNextClientAFavor = null;
+        let liveClientAFavorBefore = 0;
 
         if (!isDom && clientRef && liveClientSnap?.exists()) {
           const liveClientData = liveClientSnap.data() || {};
           const liveCxC = Math.max(0, Math.round(Number(liveClientData.saldoCxC) || 0));
           const liveAFavor = Math.max(0, Math.round(Number(liveClientData.saldoAFavor) || 0));
+          liveClientAFavorBefore = liveAFavor;
           const safeOrderCxCReduction =
             !skipClientCxCDecrement && collectedForOrder > 0
               ? Math.min(liveCxC, collectedForOrder)
               : 0;
           const cxcAfterOrder = Math.max(0, liveCxC - safeOrderCxCReduction);
 
-          if (creditSurplus > 0) {
-            const alloc = allocateSurplusToClientAccounts({
-              surplus: creditSurplus,
+          if (creditSurplus > 0 || (cxcAfterOrder > 0 && liveAFavor > 0)) {
+            const alloc = allocateClientPaymentWithCreditPriority({
+              paymentAmount: creditSurplus,
               currentCxC: cxcAfterOrder,
-              currentSaldoAFavor: liveAFavor
+              currentSaldoAFavor: liveAFavor,
+              applyExistingFavorFirst: true
             });
-            surplusAppliedToCxC = alloc.appliedToCxC;
-            surplusRemainingToFavor = alloc.remainingToFavor;
+            existingFavorAppliedToCxC = alloc.existingFavorAppliedToCxC;
+            surplusAppliedToCxC = alloc.paymentAppliedToCxC;
+            surplusRemainingToFavor = alloc.surplusToFavor;
             computedNextClientCxC = alloc.nextCxC;
             computedNextClientAFavor = alloc.nextSaldoAFavor;
 
@@ -1566,6 +1572,8 @@ export default function DeliveriesView({
           }
         }
 
+        const existingFavorCxCMovRef =
+          existingFavorAppliedToCxC > 0 ? doc(getColRef('movements')) : null;
         const surplusCxCMovRef = surplusAppliedToCxC > 0 ? doc(getColRef('movements')) : null;
         const surplusMovIds = [];
         if (finalFavorCash > 0) surplusMovIds.push(saldoCashMovRef.id);
@@ -1577,15 +1585,24 @@ export default function DeliveriesView({
             ? [liveOrder.movimientoSaldoAFavorId]
             : [];
 
-        const cxcNoteSuffix = cxcReconcileNeeded
-          ? 'Conciliar saldo CxC del cliente en bodega (abono previo detectado)'
-          : '';
+        const courierSurplusReconcileNote =
+          isDom && creditSurplus > 0
+            ? 'Validar excedente contra créditos CxC del cliente antes de dejarlo como saldo a favor'
+            : '';
+        const cxcNoteSuffix = [
+          cxcReconcileNeeded
+            ? 'Conciliar saldo CxC del cliente en bodega (abono previo detectado)'
+            : '',
+          courierSurplusReconcileNote
+        ]
+          .filter(Boolean)
+          .join(' · ');
         const effectiveNoveltySummary = effectiveFlagNovelty
           ? cxcReconcileNeeded && !flagNovelty
             ? `${breakdownLabel} (${cxcNoteSuffix})`
-            : `${breakdownLabel} (${diffLabel}${cxcReconcileNeeded ? ' · Conciliar CxC' : ''})`
+            : `${breakdownLabel} (${diffLabel}${cxcNoteSuffix ? ` · ${cxcNoteSuffix}` : ''})`
           : '';
-        const effectiveDeliveryNotes = cxcReconcileNeeded
+        const effectiveDeliveryNotes = cxcNoteSuffix
           ? [cleanNotes, cxcNoteSuffix].filter(Boolean).join(' | ').slice(0, 500)
           : cleanNotes;
 
@@ -1684,13 +1701,21 @@ export default function DeliveriesView({
 
         tx.update(orderRef, orderUpdatePatch);
 
-        if (clientRef && ((!skipClientCxCDecrement && collectedForOrder > 0) || creditSurplus > 0)) {
+        if (
+          clientRef &&
+          ((!skipClientCxCDecrement && collectedForOrder > 0) ||
+            creditSurplus > 0 ||
+            existingFavorAppliedToCxC > 0)
+        ) {
           const clientPatch = { ultimoAbonoPedidoId: order.id };
           if (!isDom && liveClientSnap?.exists()) {
             if (computedNextClientCxC !== null) {
               clientPatch.saldoCxC = computedNextClientCxC;
             }
-            if (computedNextClientAFavor !== null && surplusRemainingToFavor > 0) {
+            if (
+              computedNextClientAFavor !== null &&
+              (surplusRemainingToFavor > 0 || computedNextClientAFavor !== liveClientAFavorBefore)
+            ) {
               clientPatch.saldoAFavor = computedNextClientAFavor;
             }
           } else {
@@ -1794,6 +1819,33 @@ export default function DeliveriesView({
             rol: activeOperator.rol,
             fecha: nowIso,
             referenciaId: order.id
+          });
+        }
+
+        if (existingFavorAppliedToCxC > 0 && existingFavorCxCMovRef) {
+          const favorCrossSplit = calcularRepartoFinanciero(
+            existingFavorAppliedToCxC,
+            Math.round(existingFavorAppliedToCxC * 0.7),
+            config.porcentajeOperativo
+          );
+          tx.set(existingFavorCxCMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'ABONO_CLIENTE',
+            descripcion: `Saldo a favor previo aplicado automáticamente a crédito CxC de ${liveOrder.clienteNombre} (${liveOrder.consecutivo})`,
+            observaciones: cleanNotes,
+            monto: existingFavorAppliedToCxC,
+            deltaEfectivo: 0,
+            deltaTransferencia: 0,
+            deltaDatafono: 0,
+            costoReposicion: favorCrossSplit.costoReposicion,
+            montoOperativo: favorCrossSplit.montoOperativo,
+            montoUtilidad: favorCrossSplit.montoUtilidad,
+            medioPago: 'Saldo a Favor',
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: liveOrder.clienteId,
+            pedidoReferenciaId: order.id
           });
         }
 
@@ -2249,6 +2301,7 @@ export default function DeliveriesView({
         }
 
         let adjustSurplusAppliedToCxC = 0;
+        let adjustExistingFavorCross = 0;
         let netDeltaAFavor = deltaAFavor;
         let finalExcedenteNew = excedenteNew;
 
@@ -2270,6 +2323,11 @@ export default function DeliveriesView({
             netDeltaAFavor = deltaAFavor - adjustSurplusAppliedToCxC;
             finalExcedenteNew = Math.max(0, excedenteNew - adjustSurplusAppliedToCxC);
           }
+          if (updatedCxC > 0 && updatedAFavor > 0) {
+            adjustExistingFavorCross = Math.min(updatedCxC, updatedAFavor);
+            updatedCxC -= adjustExistingFavorCross;
+            updatedAFavor -= adjustExistingFavorCross;
+          }
           tx.update(targetClientRef, {
             saldoCxC: updatedCxC,
             saldoAFavor: updatedAFavor,
@@ -2279,6 +2337,8 @@ export default function DeliveriesView({
 
         const adjustSurplusCxCMovRef =
           adjustSurplusAppliedToCxC > 0 ? doc(getColRef('movements')) : null;
+        const adjustExistingFavorMovRef =
+          adjustExistingFavorCross > 0 ? doc(getColRef('movements')) : null;
         const cleanAdjustNote = adjustNote.trim().slice(0, 500);
         const prevAdjustIds = Array.isArray(liveOrder.movimientosAjusteIds)
           ? liveOrder.movimientosAjusteIds
@@ -2421,6 +2481,33 @@ export default function DeliveriesView({
             montoOperativo: splitCxC.montoOperativo,
             montoUtilidad: splitCxC.montoUtilidad,
             medioPago: adjustMethod,
+            usuario: activeOperator.nombre,
+            rol: activeOperator.rol,
+            fecha: nowIso,
+            referenciaId: nextClientId,
+            pedidoReferenciaId: adjustModalOrder.id
+          });
+        }
+
+        if (adjustExistingFavorCross > 0 && adjustExistingFavorMovRef) {
+          const crossSplit = calcularRepartoFinanciero(
+            adjustExistingFavorCross,
+            Math.round(adjustExistingFavorCross * 0.7),
+            config.porcentajeOperativo
+          );
+          tx.set(adjustExistingFavorMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'ABONO_CLIENTE',
+            descripcion: `Saldo a favor cruzado automáticamente a crédito CxC tras ajuste de ${liveOrder.consecutivo} (${selectedClientObj?.nombre || liveOrder.clienteNombre})`,
+            observaciones: cleanAdjustNote,
+            monto: adjustExistingFavorCross,
+            deltaEfectivo: 0,
+            deltaTransferencia: 0,
+            deltaDatafono: 0,
+            costoReposicion: crossSplit.costoReposicion,
+            montoOperativo: crossSplit.montoOperativo,
+            montoUtilidad: crossSplit.montoUtilidad,
+            medioPago: 'Saldo a Favor',
             usuario: activeOperator.nombre,
             rol: activeOperator.rol,
             fecha: nowIso,
@@ -2641,17 +2728,50 @@ export default function DeliveriesView({
         });
 
         if (clientRef) {
+          const liveCxC = Math.max(0, Math.round(Number(clientSnap.data().saldoCxC) || 0));
+          const liveAFavor = Math.max(0, Math.round(Number(clientSnap.data().saldoAFavor) || 0));
+          let nextCxC = Math.max(0, liveCxC - pendingCxC);
+          let nextAFavor = Math.max(0, liveAFavor - earnedSaldoAFavor + usedSaldoAFavor);
+          const cancelCross = Math.min(nextCxC, nextAFavor);
+          if (cancelCross > 0) {
+            nextCxC -= cancelCross;
+            nextAFavor -= cancelCross;
+          }
           const clientPatch = {};
-          if (pendingCxC > 0) {
-            clientPatch.saldoCxC = (Number(clientSnap.data().saldoCxC) || 0) - pendingCxC;
+          if (nextCxC !== liveCxC || pendingCxC > 0) {
+            clientPatch.saldoCxC = nextCxC;
           }
-          if (usedSaldoAFavor > 0 || earnedSaldoAFavor > 0) {
-            clientPatch.saldoAFavor =
-              Math.max(0, Math.round(Number(clientSnap.data().saldoAFavor) || 0)) -
-              earnedSaldoAFavor +
-              usedSaldoAFavor;
+          if (nextAFavor !== liveAFavor || usedSaldoAFavor > 0 || earnedSaldoAFavor > 0) {
+            clientPatch.saldoAFavor = nextAFavor;
           }
-          tx.update(clientRef, clientPatch);
+          if (Object.keys(clientPatch).length > 0) {
+            tx.update(clientRef, clientPatch);
+          }
+          if (cancelCross > 0) {
+            const crossSplit = calcularRepartoFinanciero(
+              cancelCross,
+              Math.round(cancelCross * 0.7),
+              config.porcentajeOperativo
+            );
+            tx.set(doc(getColRef('movements')), {
+              consecutivo: nextConsecutivo('MOV'),
+              tipo: 'ABONO_CLIENTE',
+              descripcion: `Saldo a favor restituido aplicado automáticamente a crédito CxC tras anulación de ${liveOrder.consecutivo} (${liveOrder.clienteNombre})`,
+              monto: cancelCross,
+              deltaEfectivo: 0,
+              deltaTransferencia: 0,
+              deltaDatafono: 0,
+              costoReposicion: crossSplit.costoReposicion,
+              montoOperativo: crossSplit.montoOperativo,
+              montoUtilidad: crossSplit.montoUtilidad,
+              medioPago: 'Saldo a Favor',
+              usuario: activeOperator.nombre,
+              rol: activeOperator.rol,
+              fecha: nowIso,
+              referenciaId: liveOrder.clienteId,
+              pedidoReferenciaId: order.id
+            });
+          }
         }
 
         const reversals = paidMovements.length
@@ -4085,18 +4205,54 @@ export default function DeliveriesView({
 
                 {Number.isFinite(deliverEffectiveAmount) &&
                   deliverEffectiveAmount > deliverExpected.valorEsperado &&
-                  deliverEffectiveMethod !== 'Crédito' && (
-                    <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-lg p-2.5 text-xs text-emerald-200">
-                      Excedente de{' '}
-                      <strong>{formatCOP(deliverEffectiveAmount - deliverExpected.valorEsperado)}</strong>:{' '}
-                      {deliverModalOrder.clienteId &&
+                  deliverEffectiveMethod !== 'Crédito' && (() => {
+                    const excessVal = deliverEffectiveAmount - deliverExpected.valorEsperado;
+                    const canApplyToClient =
+                      deliverModalOrder.clienteId &&
                       (deliverExpected.valorEsperado === 0 ||
                         deliverEffectiveMethod === deliverExpected.medioEsperado ||
-                        Number(deliverModalOrder.saldoPendiente) > 0)
-                        ? 'se abonará automáticamente como Saldo a Favor del cliente para su próxima compra.'
-                        : 'se reportará al despachador/administrador para aplicarlo correctamente al pedido.'}
-                    </div>
-                  )}
+                        Number(deliverModalOrder.saldoPendiente) > 0);
+                    const matchedClient =
+                      !isDom && deliverModalOrder.clienteId
+                        ? clients.find((c) => c.id === deliverModalOrder.clienteId) || null
+                        : null;
+                    const orderPendingReduction = Math.min(
+                      Math.max(0, Math.round(Number(deliverModalOrder.saldoPendiente) || 0)),
+                      Math.max(0, Math.round(Number(deliverExpected.valorEsperado) || 0))
+                    );
+                    const estRemainingCxC = matchedClient
+                      ? Math.max(
+                          0,
+                          Math.round(Number(matchedClient.saldoCxC) || 0) - orderPendingReduction
+                        )
+                      : 0;
+                    const estAlloc = matchedClient
+                      ? allocateClientPaymentWithCreditPriority({
+                          paymentAmount: excessVal,
+                          currentCxC: estRemainingCxC,
+                          currentSaldoAFavor: Math.max(
+                            0,
+                            Math.round(Number(matchedClient.saldoAFavor) || 0)
+                          ),
+                          applyExistingFavorFirst: true
+                        })
+                      : null;
+
+                    return (
+                      <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-lg p-2.5 text-xs text-emerald-200">
+                        Excedente de <strong>{formatCOP(excessVal)}</strong>:{' '}
+                        {!canApplyToClient
+                          ? 'se reportará al despachador/administrador para aplicarlo correctamente al pedido.'
+                          : isDom
+                            ? 'se registrará para validación en bodega (si el cliente tiene créditos pendientes se abonará primero a su deuda antes de dejar saldo a favor).'
+                            : estAlloc && estAlloc.paymentAppliedToCxC > 0
+                              ? estAlloc.surplusToFavor > 0
+                                ? `se abonarán ${formatCOP(estAlloc.paymentAppliedToCxC)} directamente a sus créditos pendientes (queda en $0) y solo el sobrante de ${formatCOP(estAlloc.surplusToFavor)} pasará a Saldo a Favor.`
+                                : `se abonará completo (${formatCOP(estAlloc.paymentAppliedToCxC)}) directamente a sus créditos pendientes (CxC).`
+                              : 'el cliente tiene créditos al día ($0), por lo que pasará a Saldo a Favor para una futura compra.'}
+                      </div>
+                    );
+                  })()}
 
                 {Number.isFinite(deliverEffectiveAmount) &&
                   (deliverEffectiveAmount < deliverExpected.valorEsperado ||

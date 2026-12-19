@@ -24,6 +24,7 @@ import { Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   CREDIT_ABONO_PAYMENT_METHODS,
+  allocateClientPaymentWithCreditPriority,
   buildClientCreditStatement,
   buildSupplierSalesReport,
   calcularRepartoFinanciero,
@@ -307,57 +308,144 @@ export default function CreditsAndCrossingsView({
 
     const entityRef = getDocRef(isClient ? 'clients' : 'suppliers', entity.id);
     const movementRef = doc(getColRef('movements'));
-    const proofRef = getDocRef('paymentProofs', movementRef.id);
+    const favorCrossMovRef = isClient ? doc(getColRef('movements')) : null;
+    const surplusFavorMovRef = isClient ? doc(getColRef('movements')) : null;
 
     setSaving(true);
     try {
       const nowIso = new Date().toISOString();
+      let clientAllocSummary = null;
       await runTransaction(db, async (tx) => {
         const snap = await tx.get(entityRef);
         if (!snap.exists()) throw new Error('El registro ya no existe');
         const current = snap.data();
-        const debt = Number(isClient ? current.saldoCxC : current.saldoCxP) || 0;
-        if (val > debt) throw new Error('El abono supera el saldo pendiente actual');
-
-        tx.update(
-          entityRef,
-          isClient
-            ? { saldoCxC: debt - val, ultimoAbonoMovimientoId: movementRef.id }
-            : { saldoCxP: debt - val }
-        );
-
         const hasProof = Boolean(abonoProofDataUrl);
 
         if (isClient) {
-          const split = calcularRepartoFinanciero(
-            val,
-            Math.round(val * 0.7),
-            config.porcentajeOperativo
-          );
-          const deltaEfectivo = abonoMedio === 'Efectivo' ? val : 0;
-          const deltaDatafono = abonoMedio === 'Datáfono' ? val : 0;
-          const deltaTransferencia =
-            abonoMedio !== 'Efectivo' && abonoMedio !== 'Datáfono' ? val : 0;
-          tx.set(movementRef, {
-            consecutivo: nextConsecutivo('MOV'),
-            tipo: 'ABONO_CLIENTE',
-            descripcion: `Abono a crédito de ${current.nombre}`,
-            monto: val,
-            costoReposicion: split.costoReposicion,
-            montoOperativo: split.montoOperativo,
-            montoUtilidad: split.montoUtilidad,
-            medioPago: abonoMedio,
-            deltaEfectivo,
-            deltaTransferencia,
-            deltaDatafono,
-            tieneSoportePago: hasProof,
-            soportePagoId: hasProof ? movementRef.id : null,
-            usuario: activeOperator.nombre,
-            rol: activeOperator.rol,
-            fecha: nowIso,
-            referenciaId: entity.id
+          const liveCxC = Math.max(0, Math.round(Number(current.saldoCxC) || 0));
+          const liveFavor = Math.max(0, Math.round(Number(current.saldoAFavor) || 0));
+          const alloc = allocateClientPaymentWithCreditPriority({
+            paymentAmount: val,
+            currentCxC: liveCxC,
+            currentSaldoAFavor: liveFavor,
+            applyExistingFavorFirst: true
           });
+          clientAllocSummary = alloc;
+
+          const primaryMovId =
+            alloc.paymentAppliedToCxC > 0
+              ? movementRef.id
+              : alloc.surplusToFavor > 0
+                ? surplusFavorMovRef.id
+                : favorCrossMovRef.id;
+
+          tx.update(entityRef, {
+            saldoCxC: alloc.nextCxC,
+            saldoAFavor: alloc.nextSaldoAFavor,
+            ultimoAbonoMovimientoId: primaryMovId
+          });
+
+          if (alloc.existingFavorAppliedToCxC > 0 && favorCrossMovRef) {
+            const favorSplit = calcularRepartoFinanciero(
+              alloc.existingFavorAppliedToCxC,
+              Math.round(alloc.existingFavorAppliedToCxC * 0.7),
+              config.porcentajeOperativo
+            );
+            tx.set(favorCrossMovRef, {
+              consecutivo: nextConsecutivo('MOV'),
+              tipo: 'ABONO_CLIENTE',
+              descripcion: `Abono automático a crédito desde Saldo a Favor de ${current.nombre}`,
+              monto: alloc.existingFavorAppliedToCxC,
+              costoReposicion: favorSplit.costoReposicion,
+              montoOperativo: favorSplit.montoOperativo,
+              montoUtilidad: favorSplit.montoUtilidad,
+              medioPago: 'Saldo a Favor',
+              deltaEfectivo: 0,
+              deltaTransferencia: 0,
+              deltaDatafono: 0,
+              usuario: activeOperator.nombre,
+              rol: activeOperator.rol,
+              fecha: nowIso,
+              referenciaId: entity.id
+            });
+          }
+
+          if (alloc.paymentAppliedToCxC > 0) {
+            const split = calcularRepartoFinanciero(
+              alloc.paymentAppliedToCxC,
+              Math.round(alloc.paymentAppliedToCxC * 0.7),
+              config.porcentajeOperativo
+            );
+            const deltaEfectivo = abonoMedio === 'Efectivo' ? alloc.paymentAppliedToCxC : 0;
+            const deltaDatafono = abonoMedio === 'Datáfono' ? alloc.paymentAppliedToCxC : 0;
+            const deltaTransferencia =
+              abonoMedio !== 'Efectivo' && abonoMedio !== 'Datáfono'
+                ? alloc.paymentAppliedToCxC
+                : 0;
+            tx.set(movementRef, {
+              consecutivo: nextConsecutivo('MOV'),
+              tipo: 'ABONO_CLIENTE',
+              descripcion: `Abono a crédito de ${current.nombre}`,
+              monto: alloc.paymentAppliedToCxC,
+              costoReposicion: split.costoReposicion,
+              montoOperativo: split.montoOperativo,
+              montoUtilidad: split.montoUtilidad,
+              medioPago: abonoMedio,
+              deltaEfectivo,
+              deltaTransferencia,
+              deltaDatafono,
+              tieneSoportePago: hasProof,
+              soportePagoId: hasProof ? primaryMovId : null,
+              usuario: activeOperator.nombre,
+              rol: activeOperator.rol,
+              fecha: nowIso,
+              referenciaId: entity.id
+            });
+          }
+
+          if (alloc.surplusToFavor > 0 && surplusFavorMovRef) {
+            const deltaEfectivo = abonoMedio === 'Efectivo' ? alloc.surplusToFavor : 0;
+            const deltaDatafono = abonoMedio === 'Datáfono' ? alloc.surplusToFavor : 0;
+            const deltaTransferencia =
+              abonoMedio !== 'Efectivo' && abonoMedio !== 'Datáfono' ? alloc.surplusToFavor : 0;
+            tx.set(surplusFavorMovRef, {
+              consecutivo: nextConsecutivo('MOV'),
+              tipo: 'SALDO_A_FAVOR',
+              descripcion: `Excedente de abono dejado como saldo a favor de ${current.nombre} (créditos al día)`,
+              monto: alloc.surplusToFavor,
+              costoReposicion: 0,
+              montoOperativo: 0,
+              montoUtilidad: 0,
+              medioPago: abonoMedio,
+              deltaEfectivo,
+              deltaTransferencia,
+              deltaDatafono,
+              tieneSoportePago: hasProof,
+              soportePagoId: hasProof ? primaryMovId : null,
+              usuario: activeOperator.nombre,
+              rol: activeOperator.rol,
+              fecha: nowIso,
+              referenciaId: entity.id,
+              clienteId: entity.id
+            });
+          }
+
+          if (hasProof) {
+            tx.set(getDocRef('paymentProofs', primaryMovId), {
+              orderId: primaryMovId,
+              dataUrl: abonoProofDataUrl,
+              mimeType: 'image/jpeg',
+              subidoPor: activeOperator.nombre,
+              subidoPorId: activeOperator.id,
+              rol: activeOperator.rol,
+              fecha: nowIso
+            });
+          }
         } else {
+          const debt = Number(current.saldoCxP) || 0;
+          if (val > debt) throw new Error('El abono supera el saldo pendiente actual');
+
+          tx.update(entityRef, { saldoCxP: debt - val });
           tx.set(movementRef, {
             consecutivo: nextConsecutivo('MOV'),
             tipo: 'ABONO_PROVEEDOR',
@@ -375,25 +463,43 @@ export default function CreditsAndCrossingsView({
             referenciaProveedorId: entity.id,
             proveedorId: entity.id
           });
-        }
 
-        if (hasProof) {
-          tx.set(proofRef, {
-            orderId: movementRef.id,
-            dataUrl: abonoProofDataUrl,
-            mimeType: 'image/jpeg',
-            subidoPor: activeOperator.nombre,
-            subidoPorId: activeOperator.id,
-            rol: activeOperator.rol,
-            fecha: nowIso
-          });
+          if (hasProof) {
+            tx.set(getDocRef('paymentProofs', movementRef.id), {
+              orderId: movementRef.id,
+              dataUrl: abonoProofDataUrl,
+              mimeType: 'image/jpeg',
+              subidoPor: activeOperator.nombre,
+              subidoPorId: activeOperator.id,
+              rol: activeOperator.rol,
+              fecha: nowIso
+            });
+          }
         }
       });
+
+      const summaryNote =
+        isClient && clientAllocSummary
+          ? [
+              clientAllocSummary.existingFavorAppliedToCxC > 0
+                ? `Saldo a favor cruzado a crédito: ${formatCOP(clientAllocSummary.existingFavorAppliedToCxC)}`
+                : null,
+              clientAllocSummary.paymentAppliedToCxC > 0
+                ? `Abono a crédito: ${formatCOP(clientAllocSummary.paymentAppliedToCxC)}`
+                : null,
+              clientAllocSummary.surplusToFavor > 0
+                ? `Excedente a Saldo a Favor: ${formatCOP(clientAllocSummary.surplusToFavor)}`
+                : null
+            ]
+              .filter(Boolean)
+              .join(' · ')
+          : '';
+
       logSystemActivity({
         operator: activeOperator,
         accion: 'ABONO_REGISTRADO',
         categoria: 'CARTERA',
-        descripcion: `Abono a ${isClient ? 'cliente (CxC)' : 'proveedor (CxP)'} ${entity.nombre}: ${formatCOP(val)} (${abonoMedio})${abonoProofDataUrl ? ' · Con soporte' : ''}`,
+        descripcion: `Abono a ${isClient ? 'cliente (CxC)' : 'proveedor (CxP)'} ${entity.nombre}: ${formatCOP(val)} (${abonoMedio})${summaryNote ? ` · ${summaryNote}` : ''}${abonoProofDataUrl ? ' · Con soporte' : ''}`,
         referenciaId: entity.id,
         config,
         fecha: nowIso
@@ -401,7 +507,7 @@ export default function CreditsAndCrossingsView({
       setAbonoModal(null);
       setAbonoMonto('');
       setAbonoProofDataUrl('');
-      showToast('Abono registrado correctamente');
+      showToast(summaryNote || 'Abono registrado correctamente');
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'Error al registrar abono'), 'error');
@@ -587,10 +693,31 @@ export default function CreditsAndCrossingsView({
     }
   };
 
+  const modalLiveEntity = abonoModal
+    ? abonoModal.type === 'client'
+      ? clients.find((c) => c.id === abonoModal.entity?.id) || abonoModal.entity
+      : suppliers.find((s) => s.id === abonoModal.entity?.id) || abonoModal.entity
+    : null;
+
   const modalCurrentDebt =
     abonoModal?.type === 'client'
-      ? Number(abonoModal?.entity?.saldoCxC) || 0
-      : Number(abonoModal?.entity?.saldoCxP) || 0;
+      ? Math.max(0, Math.round(Number(modalLiveEntity?.saldoCxC) || 0))
+      : Math.max(0, Math.round(Number(modalLiveEntity?.saldoCxP) || 0));
+
+  const modalCurrentFavor =
+    abonoModal?.type === 'client'
+      ? Math.max(0, Math.round(Number(modalLiveEntity?.saldoAFavor) || 0))
+      : 0;
+
+  const modalClientPreview =
+    abonoModal?.type === 'client'
+      ? allocateClientPaymentWithCreditPriority({
+          paymentAmount: Math.max(0, Math.round(Number(abonoMonto) || 0)),
+          currentCxC: modalCurrentDebt,
+          currentSaldoAFavor: modalCurrentFavor,
+          applyExistingFavorFirst: true
+        })
+      : null;
 
   return (
     <div className="space-y-5">
@@ -1058,31 +1185,100 @@ export default function CreditsAndCrossingsView({
         }
       >
         <div className="space-y-4">
-          <div className="flex items-center justify-between gap-2 text-sm text-slate-300">
-            <span>
-              Saldo actual:{' '}
-              <strong className="text-orange-400">{formatCOP(modalCurrentDebt)}</strong>
-            </span>
-            {modalCurrentDebt > 0 && (
-              <button
-                type="button"
-                onClick={() => setAbonoMonto(String(Math.round(modalCurrentDebt)))}
-                className="text-xs font-semibold text-purple-300 hover:text-orange-300 underline"
-              >
-                Pagar saldo total
-              </button>
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2 text-sm text-slate-300">
+              <span>
+                Saldo actual:{' '}
+                <strong className="text-orange-400">{formatCOP(modalCurrentDebt)}</strong>
+              </span>
+              {modalCurrentDebt > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const remainingToPay =
+                      abonoModal?.type === 'client'
+                        ? Math.max(0, modalCurrentDebt - modalCurrentFavor)
+                        : modalCurrentDebt;
+                    setAbonoMonto(String(Math.round(remainingToPay || modalCurrentDebt)));
+                  }}
+                  className="text-xs font-semibold text-purple-300 hover:text-orange-300 underline"
+                >
+                  {abonoModal?.type === 'client' && modalCurrentFavor > 0 && modalCurrentDebt > modalCurrentFavor
+                    ? `Pagar saldo neto (${formatCOP(modalCurrentDebt - modalCurrentFavor)})`
+                    : 'Pagar saldo total'}
+                </button>
+              )}
+            </div>
+            {abonoModal?.type === 'client' && modalCurrentFavor > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-500/15 border border-indigo-400/40 rounded-xl px-3 py-2 text-xs text-indigo-100">
+                <span>
+                  Saldo a favor disponible:{' '}
+                  <strong className="text-emerald-300">{formatCOP(modalCurrentFavor)}</strong>{' '}
+                  (se cruzará primero contra la deuda)
+                </span>
+                {modalCurrentDebt > 0 && (
+                  <button
+                    type="button"
+                    disabled={saving}
+                    onClick={async () => {
+                      await handleApplySaldoAFavorToCxC(modalLiveEntity);
+                      if (modalCurrentFavor >= modalCurrentDebt) {
+                        setAbonoModal(null);
+                        setAbonoMonto('');
+                        setAbonoProofDataUrl('');
+                      }
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-[11px]"
+                  >
+                    Solo aplicar Saldo a Favor ({formatCOP(Math.min(modalCurrentDebt, modalCurrentFavor))})
+                  </button>
+                )}
+              </div>
             )}
           </div>
           <input
             type="number"
             min="1"
             step="1"
-            max={modalCurrentDebt}
+            max={abonoModal?.type === 'supplier' ? modalCurrentDebt : undefined}
             value={abonoMonto}
             onChange={(e) => setAbonoMonto(e.target.value)}
             placeholder="Monto del abono ($)"
             className="w-full p-3 bg-[#161a38] border border-purple-500/25 rounded-xl text-sm text-white"
           />
+          {modalClientPreview && (modalCurrentFavor > 0 || (Number(abonoMonto) || 0) > 0) && (
+            <div className="bg-[#161a38] border border-purple-500/25 rounded-xl p-3 text-xs space-y-1">
+              <p className="font-bold text-slate-200">Aplicación prioritaria a créditos:</p>
+              {modalClientPreview.existingFavorAppliedToCxC > 0 && (
+                <div className="flex justify-between text-indigo-200">
+                  <span>Cruce automático de saldo a favor a CxC</span>
+                  <span className="font-bold tabular-nums">
+                    -{formatCOP(modalClientPreview.existingFavorAppliedToCxC)}
+                  </span>
+                </div>
+              )}
+              {modalClientPreview.paymentAppliedToCxC > 0 && (
+                <div className="flex justify-between text-emerald-300">
+                  <span>Abono ingresado aplicado a CxC</span>
+                  <span className="font-bold tabular-nums">
+                    -{formatCOP(modalClientPreview.paymentAppliedToCxC)}
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between text-slate-300 pt-1 border-t border-purple-500/20">
+                <span>Crédito pendiente resultante (CxC)</span>
+                <strong className={modalClientPreview.nextCxC === 0 ? 'text-emerald-300' : 'text-orange-300'}>
+                  {formatCOP(modalClientPreview.nextCxC)}
+                </strong>
+              </div>
+              {modalClientPreview.nextSaldoAFavor > 0 && (
+                <div className="flex justify-between text-emerald-300">
+                  <span>Saldo a favor resultante (créditos al día)</span>
+                  <strong className="tabular-nums">{formatCOP(modalClientPreview.nextSaldoAFavor)}</strong>
+                </div>
+              )}
+            </div>
+          )}
           <div className="space-y-1">
             <label className="text-xs font-semibold text-slate-400 block">
               Medio de pago del abono

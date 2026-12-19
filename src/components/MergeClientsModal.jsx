@@ -13,6 +13,7 @@ import { Modal } from './ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   buildMergedClientProposal,
+  calcularRepartoFinanciero,
   collectClientMergeReferences,
   compareClientsByNameDesc,
   formatCOP,
@@ -254,6 +255,7 @@ export default function MergeClientsModal({
       let transferredAFavor = 0;
       let liveMergedCxC = 0;
       let liveMergedAFavor = 0;
+      let netFavorAppliedToCxC = 0;
       const duplicatesNeedingSecondDelete = [];
 
       await runTransaction(db, async (tx) => {
@@ -295,8 +297,13 @@ export default function MergeClientsModal({
           }
         });
 
-        liveMergedCxC = baseCxC + transferredCxC;
-        liveMergedAFavor = baseAFavor + transferredAFavor;
+        const rawMergedCxC = baseCxC + transferredCxC;
+        const rawMergedAFavor = baseAFavor + transferredAFavor;
+        netFavorAppliedToCxC = Math.min(rawMergedCxC, rawMergedAFavor);
+        liveMergedCxC = rawMergedCxC - netFavorAppliedToCxC;
+        liveMergedAFavor = rawMergedAFavor - netFavorAppliedToCxC;
+
+        const netCrossMovRef = netFavorAppliedToCxC > 0 ? doc(getColRef('movements')) : null;
 
         tx.update(primaryRef, {
           nombre: cleanName,
@@ -307,8 +314,34 @@ export default function MergeClientsModal({
           descuentoFijo,
           limiteCredito,
           saldoCxC: liveMergedCxC,
-          saldoAFavor: liveMergedAFavor
+          saldoAFavor: liveMergedAFavor,
+          ...(netCrossMovRef ? { ultimoAbonoMovimientoId: netCrossMovRef.id } : {})
         });
+
+        if (netFavorAppliedToCxC > 0 && netCrossMovRef) {
+          const split = calcularRepartoFinanciero(
+            netFavorAppliedToCxC,
+            Math.round(netFavorAppliedToCxC * 0.7),
+            config?.porcentajeOperativo
+          );
+          tx.set(netCrossMovRef, {
+            consecutivo: nextConsecutivo('MOV'),
+            tipo: 'ABONO_CLIENTE',
+            descripcion: `Cruce automático de Saldo a Favor contra crédito CxC al unificar cliente "${cleanName}"`,
+            monto: netFavorAppliedToCxC,
+            deltaEfectivo: 0,
+            deltaTransferencia: 0,
+            deltaDatafono: 0,
+            costoReposicion: split.costoReposicion,
+            montoOperativo: split.montoOperativo,
+            montoUtilidad: split.montoUtilidad,
+            medioPago: 'Saldo a Favor',
+            usuario: activeOperator?.nombre || 'Administrador',
+            rol: 'Administrador',
+            fecha: nowIso,
+            referenciaId: primaryClient.id
+          });
+        }
       });
 
       // 3. Delete any remaining duplicates whose balances were zeroed in Step 2 + write audit movement
@@ -320,7 +353,7 @@ export default function MergeClientsModal({
       finalBatch.set(auditRef, {
         consecutivo: nextConsecutivo('MOV'),
         tipo: 'FUSION_CLIENTES',
-        descripcion: `Unificación de ${duplicateIds.length + 1} registros en "${cleanName}". Eliminados: ${duplicateSummaryLabels.join(', ')}. Pedidos reasignados: ${mergeRefs.ordersToUpdate.length}, movimientos: ${mergeRefs.movementsToUpdate.length}, CxC transferida: ${formatCOP(transferredCxC)}, saldo a favor transferido: ${formatCOP(transferredAFavor)}.`.slice(
+        descripcion: `Unificación de ${duplicateIds.length + 1} registros en "${cleanName}". Eliminados: ${duplicateSummaryLabels.join(', ')}. Pedidos reasignados: ${mergeRefs.ordersToUpdate.length}, movimientos: ${mergeRefs.movementsToUpdate.length}, CxC transferida: ${formatCOP(transferredCxC)}, saldo a favor transferido: ${formatCOP(transferredAFavor)}${netFavorAppliedToCxC > 0 ? `, saldo a favor cruzado a CxC: ${formatCOP(netFavorAppliedToCxC)}` : ''}.`.slice(
           0,
           980
         ),
@@ -677,6 +710,13 @@ export default function MergeClientsModal({
                   <span className="text-slate-400 block">Saldo a favor unificado</span>
                   <strong className="text-emerald-300">{formatCOP(proposal.saldoAFavor)}</strong>
                 </div>
+                {proposal.saldoAFavorCruzado > 0 && (
+                  <div className="col-span-2 sm:col-span-3 text-[11px] text-indigo-200 bg-indigo-500/15 border border-indigo-400/35 rounded-lg px-2.5 py-1.5">
+                    Cruce automático: se abonarán{' '}
+                    <strong>{formatCOP(proposal.saldoAFavorCruzado)}</strong> del saldo a favor
+                    directamente a la cartera CxC del cliente unificado.
+                  </div>
+                )}
               </div>
             </div>
           </div>

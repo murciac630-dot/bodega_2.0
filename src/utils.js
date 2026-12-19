@@ -460,9 +460,15 @@ export const calculatePosTotals = ({
 
   const totalFinal = Math.max(0, baseTrasTarifa - descuentoUnico + safeDomicilio);
 
-  const rawSaldoAFavor =
-    usarSaldoAFavor && client ? Math.max(0, Math.round(Number(client.saldoAFavor) || 0)) : 0;
-  const saldoAFavorDisponible = Number.isFinite(rawSaldoAFavor) ? rawSaldoAFavor : 0;
+  const clientPendingCxC = client ? Math.max(0, Math.round(Number(client.saldoCxC) || 0)) : 0;
+  const rawClientSaldoAFavor = client
+    ? Math.max(0, Math.round(Number(client.saldoAFavor) || 0))
+    : 0;
+  const saldoAFavorBloqueadoPorCredito = rawClientSaldoAFavor > 0 && clientPendingCxC > 0;
+  const saldoAFavorDisponible =
+    usarSaldoAFavor && !saldoAFavorBloqueadoPorCredito && Number.isFinite(rawClientSaldoAFavor)
+      ? rawClientSaldoAFavor
+      : 0;
   const saldoAFavorAplicado = Math.min(totalFinal, saldoAFavorDisponible);
   const saldoAFavorRestante = Math.max(0, saldoAFavorDisponible - saldoAFavorAplicado);
   const totalACobrar = Math.max(0, totalFinal - saldoAFavorAplicado);
@@ -516,6 +522,7 @@ export const calculatePosTotals = ({
     saldoAFavorDisponible,
     saldoAFavorAplicado,
     saldoAFavorRestante,
+    saldoAFavorBloqueadoPorCredito,
     totalACobrar,
     montoPagadoHoy,
     saldoCredito,
@@ -2949,6 +2956,38 @@ export const allocateSurplusToClientAccounts = ({
   };
 };
 
+export const allocateClientPaymentWithCreditPriority = ({
+  paymentAmount = 0,
+  currentCxC = 0,
+  currentSaldoAFavor = 0,
+  applyExistingFavorFirst = true
+} = {}) => {
+  const cleanPayment = Math.max(0, Math.round(Number(paymentAmount) || 0));
+  const cleanCxC = Math.max(0, Math.round(Number(currentCxC) || 0));
+  const cleanFavor = Math.max(0, Math.round(Number(currentSaldoAFavor) || 0));
+
+  const existingFavorAppliedToCxC = applyExistingFavorFirst
+    ? Math.min(cleanCxC, cleanFavor)
+    : 0;
+  const cxcAfterExistingFavor = cleanCxC - existingFavorAppliedToCxC;
+  const favorAfterExistingCross = cleanFavor - existingFavorAppliedToCxC;
+
+  const paymentAppliedToCxC = Math.min(cxcAfterExistingFavor, cleanPayment);
+  const surplusToFavor = cleanPayment - paymentAppliedToCxC;
+
+  const nextCxC = cxcAfterExistingFavor - paymentAppliedToCxC;
+  const nextSaldoAFavor = favorAfterExistingCross + surplusToFavor;
+
+  return {
+    existingFavorAppliedToCxC,
+    paymentAppliedToCxC,
+    totalAppliedToCxC: existingFavorAppliedToCxC + paymentAppliedToCxC,
+    surplusToFavor,
+    nextCxC,
+    nextSaldoAFavor
+  };
+};
+
 export const buildSupplierSalesReport = ({
   suppliers = [],
   products = [],
@@ -3388,6 +3427,7 @@ export const buildMergedClientProposal = (primaryClient, duplicateClients = []) 
     (sum, c) => sum + Math.max(0, Math.round(Number(c.saldoAFavor) || 0)),
     0
   );
+  const saldoAFavorCruzado = Math.min(totalCxC, totalAFavor);
 
   return {
     nombre: pickBestText(primaryClient.nombre, (c) => c.nombre),
@@ -3397,8 +3437,9 @@ export const buildMergedClientProposal = (primaryClient, duplicateClients = []) 
     tarifaTipo: hasEspecial ? 'Especial' : 'Estándar',
     descuentoFijo: maxDiscount,
     limiteCredito: maxCreditLimit,
-    saldoCxC: totalCxC,
-    saldoAFavor: totalAFavor
+    saldoCxC: totalCxC - saldoAFavorCruzado,
+    saldoAFavor: totalAFavor - saldoAFavorCruzado,
+    saldoAFavorCruzado
   };
 };
 
