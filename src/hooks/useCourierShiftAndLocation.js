@@ -4,8 +4,8 @@ import { getColRef, getDocRef } from '../firebase';
 import { SHIFT_TYPES, formatFirestoreError, getBogotaDateKey } from '../utils';
 import { captureCurrentPosition, logSystemActivity } from '../utils/activityLog';
 
-const MIN_WRITE_INTERVAL_MS = 1000;
-const POLL_HEARTBEAT_MS = 5000;
+const MIN_WRITE_INTERVAL_MS = 10000;
+const POLL_HEARTBEAT_MS = 15000;
 const CACHED_GPS_MAX_AGE_MS = 90000;
 
 export function useCourierShiftAndLocation({
@@ -69,7 +69,7 @@ export function useCourierShiftAndLocation({
   }, [user?.uid, isDomiciliario, activeShift, hasActiveOrder]);
 
   const shouldTrackGps = Boolean(
-    isDomiciliario && user?.uid && (!pausedAfterShiftEnd || activeShift || hasActiveOrder)
+    isDomiciliario && user?.uid && !pausedAfterShiftEnd && (activeShift || hasActiveOrder)
   );
 
   const markLocationInactive = useCallback(async () => {
@@ -326,18 +326,62 @@ export function useCourierShiftAndLocation({
       );
     };
 
+    const startGeolocationWatch = () => {
+      if (cancelled || !navigator.geolocation) return;
+      if (watchIdRef.current !== null) {
+        try {
+          navigator.geolocation.clearWatch(watchIdRef.current);
+        } catch {
+          // Ignore clearWatch errors
+        }
+        watchIdRef.current = null;
+      }
+      watchIdRef.current = navigator.geolocation.watchPosition(
+        (position) => {
+          pushLocation(position.coords);
+        },
+        (err) => {
+          if (cancelled) return;
+          if (err.code === 1) {
+            setGpsStatus('denied');
+          } else {
+            // Intentar lectura de respaldo por red antes de marcar error
+            requestImmediateFix();
+          }
+        },
+        {
+          enableHighAccuracy: true,
+          maximumAge: 10000,
+          timeout: 15000
+        }
+      );
+    };
+
+    const rearmGpsAfterResume = () => {
+      if (cancelled) return;
+      requestWakeLock();
+      startGeolocationWatch();
+      requestImmediateFix();
+    };
+
     const handleVisibilityChange = () => {
       if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
-        requestWakeLock();
-        requestImmediateFix();
+        rearmGpsAfterResume();
+      }
+    };
+
+    const handleWindowFocusOrShow = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        rearmGpsAfterResume();
       }
     };
 
     const handleOnline = () => {
-      requestImmediateFix();
+      rearmGpsAfterResume();
     };
 
     requestWakeLock();
+    startGeolocationWatch();
     requestImmediateFix();
 
     if (typeof document !== 'undefined') {
@@ -345,30 +389,14 @@ export function useCourierShiftAndLocation({
     }
     if (typeof window !== 'undefined') {
       window.addEventListener('online', handleOnline);
+      window.addEventListener('focus', handleWindowFocusOrShow);
+      window.addEventListener('pageshow', handleWindowFocusOrShow);
     }
 
-    watchIdRef.current = navigator.geolocation.watchPosition(
-      (position) => {
-        pushLocation(position.coords);
-      },
-      (err) => {
-        if (cancelled) return;
-        if (err.code === 1) {
-          setGpsStatus('denied');
-        } else {
-          // Intentar lectura de respaldo por red antes de marcar error
-          requestImmediateFix();
-        }
-      },
-      {
-        enableHighAccuracy: true,
-        maximumAge: 5000,
-        timeout: 15000
-      }
-    );
-
     heartbeatIdRef.current = setInterval(() => {
-      if (cancelled || Date.now() - lastFixMsRef.current < POLL_HEARTBEAT_MS) return;
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      if (Date.now() - lastFixMsRef.current < POLL_HEARTBEAT_MS) return;
       requestImmediateFix();
     }, POLL_HEARTBEAT_MS);
 
@@ -379,6 +407,8 @@ export function useCourierShiftAndLocation({
       }
       if (typeof window !== 'undefined') {
         window.removeEventListener('online', handleOnline);
+        window.removeEventListener('focus', handleWindowFocusOrShow);
+        window.removeEventListener('pageshow', handleWindowFocusOrShow);
       }
       stopGpsWatch();
     };

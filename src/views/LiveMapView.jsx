@@ -83,6 +83,7 @@ export default function LiveMapView({
 }) {
   const mapContainerRef = useRef(null);
   const mapRef = useRef(null);
+  const centerLayerRef = useRef(null);
   const markersLayerRef = useRef(null);
   const markerByCourierRef = useRef(new Map());
   const hasAutoFittedRef = useRef(false);
@@ -161,10 +162,13 @@ export default function LiveMapView({
       const ageSec = Number.isFinite(updatedMs)
         ? Math.max(0, (nowMs - updatedMs) / 1000)
         : 99999;
+      const assignedOrders = activeOrdersByCourier.get(id) || [];
       const isShiftOpen =
-        Boolean(activeShift) || (Boolean(loc.active) && ageSec <= 1800);
-      const isLive = hasCoords && Boolean(loc.active) && ageSec <= 120;
-      const isStale = hasCoords && Boolean(loc.active) && ageSec > 120;
+        Boolean(activeShift) ||
+        assignedOrders.length > 0 ||
+        (Boolean(loc.active) && ageSec <= 1800);
+      const isLive = hasCoords && isShiftOpen && ageSec <= 300;
+      const isStale = hasCoords && isShiftOpen && ageSec > 300;
       const scheduleStatus = activeShift
         ? isShiftPastAssignedSchedule(activeShift, nowDate)
         : { isOverdue: false, expectedEndLabel: '' };
@@ -286,6 +290,7 @@ export default function LiveMapView({
     if (mapRef.current) {
       mapRef.current.remove();
       mapRef.current = null;
+      centerLayerRef.current = null;
       markersLayerRef.current = null;
       markerByCourierRef.current.clear();
     }
@@ -313,6 +318,7 @@ export default function LiveMapView({
         maxZoom: 19
       }).addTo(map);
 
+      centerLayerRef.current = L.layerGroup().addTo(map);
       markersLayerRef.current = L.layerGroup().addTo(map);
       mapRef.current = map;
       hasAutoFittedRef.current = false;
@@ -340,42 +346,19 @@ export default function LiveMapView({
         map.remove();
       }
       mapRef.current = null;
+      centerLayerRef.current = null;
       markersLayerRef.current = null;
       markerByCourierRef.current.clear();
       hasAutoFittedRef.current = false;
     };
   }, [dispatchCenter.lat, dispatchCenter.lng]);
 
-  // Compute a stable signature for map markers so we only redraw when locations/status actually change
-  const mapRenderSignature = useMemo(() => {
-    const activeMarkers = trackedCouriers
-      .filter((c) => c.active && c.hasCoords)
-      .map((c) => ({
-        id: c.id,
-        lat: c.lat,
-        lng: c.lng,
-        nombre: c.nombre,
-        tipoTurno: c.tipoTurno,
-        isOverdue: c.isOverdue,
-        isLive: c.isLive,
-        updatedAtIso: c.updatedAtIso,
-        ordersCount: c.assignedOrders.length,
-        nextOrderId: c.assignedOrders[0]?.id || ''
-      }));
-    return JSON.stringify({
-      center: dispatchCenter,
-      markers: activeMarkers
-    });
-  }, [trackedCouriers, dispatchCenter]);
-
+  // Draw dispatch center circle & pin independently so courier updates never redraw it
   useEffect(() => {
-    const map = mapRef.current;
-    const layer = markersLayerRef.current;
-    if (!map || !layer) return;
+    const centerLayer = centerLayerRef.current;
+    if (!centerLayer) return;
 
-    layer.clearLayers();
-    markerByCourierRef.current.clear();
-
+    centerLayer.clearLayers();
     L.circle([dispatchCenter.lat, dispatchCenter.lng], {
       radius: dispatchCenter.radioMetros,
       color: '#a855f7',
@@ -383,7 +366,7 @@ export default function LiveMapView({
       fillOpacity: 0.1,
       weight: 2,
       dashArray: '5 5'
-    }).addTo(layer);
+    }).addTo(centerLayer);
 
     const centerIcon = L.divIcon({
       className: 'ferco-center-marker',
@@ -394,7 +377,8 @@ export default function LiveMapView({
         <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid #f97316;"></div>
       </div>`,
       iconSize: [0, 0],
-      iconAnchor: [0, 0]
+      iconAnchor: [0, 0],
+      popupAnchor: [0, -34]
     });
 
     L.marker([dispatchCenter.lat, dispatchCenter.lng], { icon: centerIcon })
@@ -404,80 +388,114 @@ export default function LiveMapView({
           <span>${escapeHtml(dispatchCenter.direccion)}</span>
         </div>`
       )
-      .addTo(layer);
+      .addTo(centerLayer);
+  }, [dispatchCenter]);
 
-    const visibleCoords = [];
+  // Update courier markers IN PLACE so open popups never close or flicker when coordinates update
+  useEffect(() => {
+    const map = mapRef.current;
+    const layer = markersLayerRef.current;
+    if (!map || !layer) return;
 
-    for (const courier of trackedCouriers) {
-      if (!courier.active || !courier.hasCoords) continue;
+    const visibleCouriers = trackedCouriers.filter(
+      (c) => c.hasCoords && (c.isShiftOpen || c.id === selectedCourierId)
+    );
+    const visibleIds = new Set(visibleCouriers.map((c) => c.id));
+
+    for (const [existingId, marker] of markerByCourierRef.current.entries()) {
+      if (!visibleIds.has(existingId)) {
+        layer.removeLayer(marker);
+        markerByCourierRef.current.delete(existingId);
+      }
+    }
+
+    const activeCoords = [];
+
+    for (const courier of visibleCouriers) {
       const coords = [courier.lat, courier.lng];
-      visibleCoords.push(coords);
+      if (courier.isShiftOpen) {
+        activeCoords.push(coords);
+      }
 
-      const dotColor = courier.isOverdue
-        ? '#f43f5e'
-        : courier.isLive
-          ? '#10b981'
-          : '#f59e0b';
+      const dotColor = !courier.isShiftOpen
+        ? '#64748b'
+        : courier.isOverdue
+          ? '#f43f5e'
+          : courier.isLive
+            ? '#10b981'
+            : '#f59e0b';
+
       const icon = L.divIcon({
         className: 'ferco-courier-marker',
         html: `<div style="display:flex;flex-direction:column;align-items:center;transform:translate(-50%,-100%);">
-          <div style="background:#0f1229;color:#fff;border:2px solid ${dotColor};padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.45);display:flex;align-items:center;gap:5px;">
+          <div style="background:#0f1229;color:#fff;border:2px solid ${dotColor};padding:3px 8px;border-radius:999px;font-size:11px;font-weight:700;white-space:nowrap;box-shadow:0 4px 12px rgba(0,0,0,0.45);display:flex;align-items:center;gap:5px;${!courier.isShiftOpen ? 'opacity:0.85;' : ''}">
             <span style="width:8px;height:8px;border-radius:50%;background:${dotColor};display:inline-block;"></span>
             ${escapeHtml(courier.nombre)}
           </div>
           <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid ${dotColor};"></div>
         </div>`,
         iconSize: [0, 0],
-        iconAnchor: [0, 0]
+        iconAnchor: [0, 0],
+        popupAnchor: [0, -34]
       });
 
-      const shiftLabel = SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'En turno';
+      const shiftLabel = courier.isShiftOpen
+        ? SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'En turno'
+        : 'Fuera de turno (última ubicación)';
       const nextOrder = courier.assignedOrders[0] || null;
       const mapsLink = `https://www.google.com/maps?q=${courier.lat},${courier.lng}`;
       const popupHtml = `
         <div style="min-width:190px;font-family:sans-serif;color:#0f172a;font-size:12px;">
           <strong style="font-size:13px;">${escapeHtml(courier.nombre)}</strong><br/>
           <span>${escapeHtml(shiftLabel)}${courier.isOverdue ? ' (Horario vencido)' : ''}</span><br/>
-          <span>Actualizado: ${escapeHtml(formatElapsed(courier.updatedAtIso, Date.now()))}</span><br/>
+          <span>Actualizado: ${escapeHtml(formatElapsed(courier.updatedAtIso, nowMs))}</span><br/>
           <span>Pedidos activos: <strong>${courier.assignedOrders.length}</strong></span><br/>
           ${nextOrder ? `<span>Pr&oacute;xima entrega (#1): <strong>${escapeHtml(nextOrder.clienteNombre)}</strong> (${escapeHtml(nextOrder.consecutivo)})</span><br/>` : ''}
           <a href="${mapsLink}" target="_blank" rel="noopener noreferrer" style="color:#7c3aed;font-weight:700;display:inline-block;margin-top:4px;">Abrir en Google Maps &rarr;</a>
         </div>
       `;
 
-      const marker = L.marker(coords, { icon }).bindPopup(popupHtml);
-      marker.addTo(layer);
-      markerByCourierRef.current.set(courier.id, marker);
+      const existingMarker = markerByCourierRef.current.get(courier.id);
+      if (existingMarker) {
+        existingMarker.setLatLng(coords);
+        existingMarker.setIcon(icon);
+        existingMarker.setPopupContent(popupHtml);
+      } else {
+        const marker = L.marker(coords, { icon }).bindPopup(popupHtml);
+        marker.addTo(layer);
+        markerByCourierRef.current.set(courier.id, marker);
+      }
     }
 
-    if (visibleCoords.length === 0) {
+    if (activeCoords.length === 0) {
       hasAutoFittedRef.current = false;
     } else if (!selectedCourierId && !hasAutoFittedRef.current) {
       hasAutoFittedRef.current = true;
       try {
-        if (visibleCoords.length === 1) {
-          map.fitBounds([[dispatchCenter.lat, dispatchCenter.lng], visibleCoords[0]], {
+        if (activeCoords.length === 1) {
+          map.fitBounds([[dispatchCenter.lat, dispatchCenter.lng], activeCoords[0]], {
             padding: [40, 40],
             maxZoom: 16
           });
         } else {
-          map.fitBounds(visibleCoords, { padding: [40, 40], maxZoom: 16 });
+          map.fitBounds(activeCoords, { padding: [40, 40], maxZoom: 16 });
         }
       } catch (fitErr) {
         console.warn('No se pudo auto-ajustar vista del mapa:', fitErr);
       }
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mapRenderSignature]);
+  }, [trackedCouriers, dispatchCenter, selectedCourierId, nowMs]);
 
   const focusCourier = (courier) => {
     setSelectedCourierId(courier.id);
     if (mapRef.current && courier.hasCoords) {
       mapRef.current.flyTo([courier.lat, courier.lng], 16, { duration: 0.6 });
-      const marker = markerByCourierRef.current.get(courier.id);
-      if (marker) {
-        marker.openPopup();
-      }
+      window.setTimeout(() => {
+        const marker = markerByCourierRef.current.get(courier.id);
+        if (marker) {
+          marker.openPopup();
+        }
+      }, 60);
     }
   };
 

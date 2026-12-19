@@ -18,6 +18,7 @@ import {
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
   buildMergedClientProposal,
+  buildNavigationAppUrl,
   buildOrderReassignmentPatch,
   buildOrderStatusTransitionPatch,
   buildPayrollAdvanceMovementPayload,
@@ -43,6 +44,7 @@ import {
   evaluateDispatcherShift,
   filterClientSuggestions,
   findDuplicateClientGroups,
+  findMatchingExistingClients,
   findScheduledShiftForDate,
   formatCOP,
   formatDateTime,
@@ -53,11 +55,13 @@ import {
   formatScheduleWeekBanner,
   formatScheduleWeekOptionLabel,
   formatShiftDateWithWeekday,
+  getAvailableNavigationApps,
   getBlockingCourierOrder,
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
   getDefaultShiftType,
   getMondayOfWeek,
+  getNavigationAppLabel,
   getNextCourierRoutePosition,
   getOrderExpectedDeliveryCollection,
   getOrderPaymentBreakdown,
@@ -66,13 +70,16 @@ import {
   getScheduleDays,
   getScheduleWeekStart,
   getUserAssignedRoles,
+  isAppleMobileDevice,
   isDigitalPaymentMethod,
   isOrderAssignedToCourier,
   isPayrollAdvanceMovement,
   isReposicionExpense,
   isShiftPastAssignedSchedule,
+  isShortenedOpaqueMapUrlWithoutAddress,
   isWithinPeriod,
   nextConsecutivo,
+  normalizePreferredNavigationApp,
   normalizeStaffRolesSelection,
   normalizeWhatsAppPhone,
   parseExpenseDescription,
@@ -2933,7 +2940,159 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
       })
     ).toThrow();
   });
+
+  it('filtra apps de navegación según iOS vs Android y construye enlaces válidos para Google Maps, Waze y Apple Maps', () => {
+    expect(isAppleMobileDevice('Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)', 'iPhone', 5)).toBe(true);
+    expect(isAppleMobileDevice('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)', 'MacIntel', 5)).toBe(true);
+    expect(isAppleMobileDevice('Mozilla/5.0 (Linux; Android 14; Pixel 8)', 'Linux armv8l', 5)).toBe(false);
+    expect(isAppleMobileDevice('Mozilla/5.0 (Windows NT 10.0; Win64; x64)', 'Win32', 0)).toBe(false);
+
+    expect(getAvailableNavigationApps(false).map((a) => a.id)).toEqual(['google_maps', 'waze']);
+    expect(getAvailableNavigationApps(true).map((a) => a.id)).toEqual([
+      'google_maps',
+      'waze',
+      'apple_maps'
+    ]);
+
+    expect(normalizePreferredNavigationApp('waze', false)).toBe('waze');
+    expect(normalizePreferredNavigationApp('apple_maps', false)).toBeNull();
+    expect(normalizePreferredNavigationApp('apple_maps', true)).toBe('apple_maps');
+    expect(getNavigationAppLabel('waze')).toBe('Waze');
+    expect(getNavigationAppLabel('apple_maps')).toBe('Apple Maps');
+    expect(getNavigationAppLabel('google_maps')).toBe('Google Maps');
+
+    const mapsPinUrl = 'https://www.google.com/maps/@4.6512,-74.0835,17z';
+    const origin = { lat: 4.61, lng: -74.07 };
+
+    expect(
+      buildNavigationAppUrl({
+        appId: 'waze',
+        ubicacionUrl: mapsPinUrl,
+        direccion: 'Calle 50 # 10-20',
+        originCoords: origin
+      })
+    ).toBe('https://waze.com/ul?ll=4.6512,-74.0835&navigate=yes');
+
+    expect(
+      buildNavigationAppUrl({
+        appId: 'apple_maps',
+        ubicacionUrl: mapsPinUrl,
+        direccion: 'Calle 50 # 10-20',
+        originCoords: origin
+      })
+    ).toBe('https://maps.apple.com/?saddr=4.61,-74.07&daddr=4.6512,-74.0835&dirflg=d');
+
+    const shortUrl = 'https://maps.app.goo.gl/abc123XYZ';
+    expect(
+      buildNavigationAppUrl({
+        appId: 'waze',
+        ubicacionUrl: shortUrl,
+        direccion: 'Cra 15 # 85-10, Bogotá'
+      })
+    ).toBe('https://waze.com/ul?q=Cra%2015%20%23%2085-10%2C%20Bogot%C3%A1&navigate=yes');
+
+    expect(
+      buildNavigationAppUrl({
+        appId: 'apple_maps',
+        ubicacionUrl: shortUrl,
+        direccion: 'Cra 15 # 85-10, Bogotá'
+      })
+    ).toBe('https://maps.apple.com/?daddr=Cra%2015%20%23%2085-10%2C%20Bogot%C3%A1&dirflg=d');
+
+    expect(isShortenedOpaqueMapUrlWithoutAddress(shortUrl, 'Cra 15 # 85-10')).toBe(false);
+    expect(isShortenedOpaqueMapUrlWithoutAddress(shortUrl, '')).toBe(true);
+
+    expect(
+      buildNavigationAppUrl({
+        appId: 'waze',
+        ubicacionUrl: shortUrl,
+        direccion: ''
+      })
+    ).toBe(shortUrl);
+  });
 });
+
+describe('findMatchingExistingClients (detección de clientes duplicados al registrar)', () => {
+  const existingClients = [
+    {
+      id: 'c1',
+      nombre: 'María José Ramírez',
+      telefono: '+57 316 227-0432',
+      direccion: 'Calle 15 # 4-20, Granada'
+    },
+    {
+      id: 'c2',
+      nombre: 'Mateo Castilla López',
+      telefono: '3005551234',
+      direccion: 'Carrera 8 # 12-45'
+    },
+    {
+      id: 'c3',
+      nombre: 'Droguería Central',
+      telefono: '3119998877',
+      direccion: 'Av. Roosevelt # 25-10'
+    }
+  ];
+
+  it('detecta coincidencia exacta de teléfono sin importar formato ni prefijo +57', () => {
+    const matches = findMatchingExistingClients(
+      { nombre: 'Otro Nombre', telefono: '3162270432', direccion: '' },
+      existingClients
+    );
+    expect(matches).toHaveLength(1);
+    expect(matches[0].client.id).toBe('c1');
+    expect(matches[0].matchedPhone).toBe(true);
+    expect(matches[0].reasons).toContain('Mismo número telefónico');
+  });
+
+  it('detecta nombre exacto ignorando mayúsculas/tildes y prioriza coincidencia de teléfono sobre nombre', () => {
+    const matches = findMatchingExistingClients(
+      { nombre: 'maria jose ramirez', telefono: '300 555 1234', direccion: '' },
+      existingClients
+    );
+    expect(matches).toHaveLength(2);
+    expect(matches[0].client.id).toBe('c2');
+    expect(matches[0].matchedPhone).toBe(true);
+    expect(matches[1].client.id).toBe('c1');
+    expect(matches[1].matchedName).toBe(true);
+  });
+
+  it('detecta nombres muy similares por tokens y dirección exacta normalizada', () => {
+    const bySimilarName = findMatchingExistingClients(
+      { nombre: 'Mateo Castilla', telefono: '', direccion: '' },
+      existingClients
+    );
+    expect(bySimilarName).toHaveLength(1);
+    expect(bySimilarName[0].client.id).toBe('c2');
+    expect(bySimilarName[0].matchedSimilarName).toBe(true);
+
+    const byAddress = findMatchingExistingClients(
+      { nombre: 'Nuevo Contacto', telefono: '', direccion: 'Av Roosevelt 25-10' },
+      existingClients
+    );
+    expect(byAddress).toHaveLength(1);
+    expect(byAddress[0].client.id).toBe('c3');
+    expect(byAddress[0].matchedAddress).toBe(true);
+  });
+
+  it('no genera falsos positivos con teléfonos muy cortos, direcciones cortas ni clientes distintos y respeta excludeClientId', () => {
+    expect(
+      findMatchingExistingClients(
+        { nombre: 'Ana Pérez', telefono: '123', direccion: 'Cali' },
+        existingClients
+      )
+    ).toEqual([]);
+
+    expect(
+      findMatchingExistingClients(
+        { nombre: 'María José Ramírez', telefono: '3162270432', direccion: 'Calle 15 # 4-20, Granada' },
+        existingClients,
+        { excludeClientId: 'c1' }
+      )
+    ).toEqual([]);
+  });
+});
+
 
 
 

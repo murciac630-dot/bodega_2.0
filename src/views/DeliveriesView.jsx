@@ -37,16 +37,19 @@ import MixtoPaymentSelector, {
   parseMixtoSplit
 } from '../components/MixtoPaymentSelector';
 import MultiPaymentProofPicker from '../components/MultiPaymentProofPicker';
+import NavigationAppPickerModal from '../components/NavigationAppPickerModal';
 import PaymentProofModal from '../components/PaymentProofModal';
 import ReceiptModal from '../components/ReceiptModal';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
+  NAVIGATION_APP_PREF_KEY,
   SHIFT_TYPES,
   allocateClientPaymentWithCreditPriority,
   buildClientWhatsAppChatUrl,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
+  buildNavigationAppUrl,
   buildOrderReassignmentPatch,
   buildOrderStatusTransitionPatch,
   calcularRepartoFinanciero,
@@ -62,11 +65,15 @@ import {
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
   getDefaultShiftType,
+  getNavigationAppLabel,
   getOrderExpectedDeliveryCollection,
+  hasResolvableNavigationDestination,
   isActiveDeliveryOrder,
+  isAppleMobileDevice,
   isOrderAssignedToCourier,
   isWithinPeriod,
   nextConsecutivo,
+  normalizePreferredNavigationApp,
   roundQuantity,
   sanitizeLocationUrl,
   staffHasRole
@@ -184,6 +191,73 @@ export default function DeliveriesView({
   const [localAcceptedOrderIds, setLocalAcceptedOrderIds] = useState({});
   const [localWhatsappOrderIds, setLocalWhatsappOrderIds] = useState({});
   const [localArrivedOrderIds, setLocalArrivedOrderIds] = useState({});
+
+  const isAppleDevice = useMemo(() => isAppleMobileDevice(), []);
+  const [preferredNavApp, setPreferredNavApp] = useState(() => {
+    if (typeof window === 'undefined') return null;
+    try {
+      return normalizePreferredNavigationApp(
+        window.localStorage.getItem(NAVIGATION_APP_PREF_KEY),
+        isAppleMobileDevice()
+      );
+    } catch {
+      return null;
+    }
+  });
+  const [navPickerState, setNavPickerState] = useState(null);
+
+  const savePreferredNavApp = (appId) => {
+    const clean = normalizePreferredNavigationApp(appId, isAppleDevice);
+    setPreferredNavApp(clean);
+    if (typeof window === 'undefined') return;
+    try {
+      if (clean) {
+        window.localStorage.setItem(NAVIGATION_APP_PREF_KEY, clean);
+      } else {
+        window.localStorage.removeItem(NAVIGATION_APP_PREF_KEY);
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+  };
+
+  const launchNavigationWithApp = (appId, order, originCoords = null, toastPrefix = '') => {
+    if (!order) return false;
+    const url = buildNavigationAppUrl({
+      appId,
+      ubicacionUrl: order.ubicacionUrl,
+      direccion: order.clienteDireccion,
+      originCoords
+    });
+    if (!url) {
+      showToast('Este pedido no tiene dirección ni enlace de ubicación', 'warning');
+      return false;
+    }
+    triggerExternalNavigation(url);
+    const appLabel = getNavigationAppLabel(appId);
+    showToast(toastPrefix ? `${toastPrefix} · Abriendo ${appLabel}` : `Abriendo ${appLabel}`);
+    return true;
+  };
+
+  const openOrderNavigation = (
+    order,
+    { originCoords = null, forcePicker = false, toastPrefix = '' } = {}
+  ) => {
+    if (!order || !hasResolvableNavigationDestination(order.ubicacionUrl, order.clienteDireccion)) {
+      if (toastPrefix) showToast(toastPrefix);
+      return;
+    }
+    const effectiveOrigin =
+      originCoords || routeOriginCoords || shiftControls?.getCachedCoords?.() || null;
+    if (!forcePicker && preferredNavApp) {
+      launchNavigationWithApp(preferredNavApp, order, effectiveOrigin, toastPrefix);
+      return;
+    }
+    if (toastPrefix) {
+      showToast(`${toastPrefix} · Selecciona tu app de navegación`);
+    }
+    setNavPickerState({ order, originCoords: effectiveOrigin });
+  };
 
   const getOrderFlow = (order) =>
     getCourierOrderFlowState(order, {
@@ -834,14 +908,12 @@ export default function DeliveriesView({
       });
 
       if (newStatus === 'En Ruta' && openMapsOnSuccess) {
-        const routeUrl = buildMapsRouteFromOriginUrl(
-          order.ubicacionUrl,
-          order.clienteDireccion,
-          coords || shiftControls?.getCachedCoords?.() || null
-        );
-        if (routeUrl) {
-          triggerExternalNavigation(routeUrl);
-          showToast(`Pedido ${order.consecutivo} En Ruta · Abriendo Google Maps`);
+        const liveOrigin = coords || shiftControls?.getCachedCoords?.() || null;
+        if (hasResolvableNavigationDestination(order.ubicacionUrl, order.clienteDireccion)) {
+          openOrderNavigation(order, {
+            originCoords: liveOrigin,
+            toastPrefix: `Pedido ${order.consecutivo} En Ruta`
+          });
         } else {
           showToast(`Pedido ${order.consecutivo} marcado como En Ruta`);
         }
@@ -3174,6 +3246,16 @@ export default function DeliveriesView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isDom && (
+            <button
+              type="button"
+              onClick={() => setNavPickerState({ order: null, originCoords: null })}
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#0f1229] hover:bg-[#161a38] border border-cyan-500/35 rounded-xl text-xs font-bold text-cyan-200 transition"
+            >
+              <Navigation className="w-3.5 h-3.5 text-cyan-400" />
+              App GPS: {preferredNavApp ? getNavigationAppLabel(preferredNavApp) : 'Preguntar'}
+            </button>
+          )}
           {!isDom && (
             <select
               value={filterCourierId}
@@ -3730,15 +3812,15 @@ export default function DeliveriesView({
                       </a>
                     )}
                     {mapsUrl && (
-                      <a
-                        href={mapsUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
+                      <button
+                        type="button"
+                        onClick={() => openOrderNavigation(o)}
                         className="text-xs font-bold text-emerald-300 hover:text-emerald-200 inline-flex items-center gap-1 bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 rounded-lg"
                       >
-                        <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
+                        <Navigation className="w-3.5 h-3.5" /> Abrir ruta
+                        {preferredNavApp ? ` (${getNavigationAppLabel(preferredNavApp)})` : ''}{' '}
                         <ExternalLink className="w-3 h-3" />
-                      </a>
+                      </button>
                     )}
                     {o.tieneSoportePago && (() => {
                       const count = getOrderProofIds(o).length;
@@ -4082,15 +4164,15 @@ export default function DeliveriesView({
               return (
                 <div className="flex flex-wrap items-center gap-2">
                   {modalMapsUrl && (
-                    <a
-                      href={modalMapsUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => openOrderNavigation(deliverModalOrder)}
                       className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-300 hover:text-emerald-200 bg-emerald-500/15 border border-emerald-500/30 px-3 py-1.5 rounded-lg"
                     >
-                      <Navigation className="w-3.5 h-3.5" /> Abrir ruta en Maps{' '}
+                      <Navigation className="w-3.5 h-3.5" /> Abrir ruta
+                      {preferredNavApp ? ` (${getNavigationAppLabel(preferredNavApp)})` : ''}{' '}
                       <ExternalLink className="w-3 h-3" />
-                    </a>
+                    </button>
                   )}
                   {modalWhatsappUrl && (
                     <a
@@ -5326,18 +5408,18 @@ export default function DeliveriesView({
               {guidedOrder.estado === 'Pendiente' && !guidedBlocking && guidedFlow.hasSentWhatsapp && (
                 <div className="space-y-2.5 pt-1">
                   <p className="text-[11px] text-slate-300 text-center">
-                    Paso 3: ubicación habilitada. Pulsa <strong>Iniciar Ruta</strong> para registrar tu GPS y abrir la ruta directa en Google Maps.
+                    Paso 3: ubicación habilitada. Pulsa <strong>Iniciar Ruta</strong> para registrar tu GPS y abrir la ruta en tu app preferida.
                   </p>
                   {guidedMapsRouteUrl && (
-                    <a
-                      href={guidedMapsRouteUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
+                    <button
+                      type="button"
+                      onClick={() => openOrderNavigation(guidedOrder)}
                       className="w-full py-2.5 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-500/40 text-cyan-200 font-bold inline-flex items-center justify-center gap-2"
                     >
-                      <MapPin className="w-4 h-4" /> Ver ubicación en Google Maps
+                      <MapPin className="w-4 h-4" /> Ver ubicación
+                      {preferredNavApp ? ` (${getNavigationAppLabel(preferredNavApp)})` : ''}
                       <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
+                    </button>
                   )}
                   <button
                     type="button"
@@ -5350,23 +5432,49 @@ export default function DeliveriesView({
                     <Navigation className="w-4 h-4" />
                     {busyOrderId === guidedOrder.id
                       ? 'Registrando GPS y abriendo ruta...'
-                      : 'Iniciar Ruta (Abrir Google Maps)'}
+                      : preferredNavApp
+                        ? `Iniciar Ruta (Abrir ${getNavigationAppLabel(preferredNavApp)})`
+                        : 'Iniciar Ruta (Elegir app GPS)'}
                   </button>
+                  <div className="flex items-center justify-center">
+                    <button
+                      type="button"
+                      onClick={() => openOrderNavigation(guidedOrder, { forcePicker: true })}
+                      className="text-[11px] font-semibold text-cyan-300 hover:text-cyan-200 underline"
+                    >
+                      {preferredNavApp
+                        ? `App predeterminada: ${getNavigationAppLabel(preferredNavApp)} · Cambiar`
+                        : 'Configurar app de rutas predeterminada'}
+                    </button>
+                  </div>
                 </div>
               )}
 
               {guidedOrder.estado === 'En Ruta' && (
                 <div className="space-y-3 pt-1">
                   {guidedMapsRouteUrl && (
-                    <a
-                      href={guidedMapsRouteUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="w-full py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 font-bold inline-flex items-center justify-center gap-2"
-                    >
-                      <Navigation className="w-4 h-4" /> Abrir Ruta en Google Maps
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openOrderNavigation(guidedOrder)}
+                        className="w-full py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/40 text-emerald-200 font-bold inline-flex items-center justify-center gap-2"
+                      >
+                        <Navigation className="w-4 h-4" /> Abrir Ruta
+                        {preferredNavApp ? ` en ${getNavigationAppLabel(preferredNavApp)}` : ''}
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                      <div className="flex items-center justify-center">
+                        <button
+                          type="button"
+                          onClick={() => openOrderNavigation(guidedOrder, { forcePicker: true })}
+                          className="text-[11px] font-semibold text-slate-400 hover:text-cyan-200 underline"
+                        >
+                          {preferredNavApp
+                            ? `Usando ${getNavigationAppLabel(preferredNavApp)} · Cambiar app GPS`
+                            : 'Elegir otra app o guardar predeterminada'}
+                        </button>
+                      </div>
+                    </div>
                   )}
 
                   {!guidedFlow.hasArrived ? (
@@ -5940,6 +6048,38 @@ export default function DeliveriesView({
           )}
         </Modal>
       )}
+
+      <NavigationAppPickerModal
+        isOpen={Boolean(navPickerState)}
+        onClose={() => setNavPickerState(null)}
+        isAppleDevice={isAppleDevice}
+        preferredApp={preferredNavApp}
+        order={navPickerState?.order || null}
+        onSelectOnce={(appId) => {
+          const targetOrder = navPickerState?.order;
+          const targetOrigin = navPickerState?.originCoords || null;
+          setNavPickerState(null);
+          if (targetOrder) {
+            launchNavigationWithApp(appId, targetOrder, targetOrigin);
+          }
+        }}
+        onSelectAlways={(appId) => {
+          const targetOrder = navPickerState?.order;
+          const targetOrigin = navPickerState?.originCoords || null;
+          savePreferredNavApp(appId);
+          setNavPickerState(null);
+          if (targetOrder) {
+            launchNavigationWithApp(appId, targetOrder, targetOrigin);
+          } else {
+            showToast(`${getNavigationAppLabel(appId)} guardada como app predeterminada de rutas`);
+          }
+        }}
+        onClearPreference={() => {
+          savePreferredNavApp(null);
+          setNavPickerState(null);
+          showToast('Preferencia reiniciada: el sistema preguntará la app de rutas en cada pedido');
+        }}
+      />
     </div>
   );
 }

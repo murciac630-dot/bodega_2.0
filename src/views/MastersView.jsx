@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { addDoc, doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
 import BulkImportModal from '../components/BulkImportModal';
+import DuplicateClientAlertModal from '../components/DuplicateClientAlertModal';
 import MergeClientsModal from '../components/MergeClientsModal';
 import { ConfirmModal, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
@@ -20,6 +21,7 @@ import {
   compareClientsByNameDesc,
   compareProductsBySkuAsc,
   findDuplicateClientGroups,
+  findMatchingExistingClients,
   formatCOP,
   formatFirestoreError,
   nextConsecutivo,
@@ -47,10 +49,18 @@ export default function MastersView({
   const [saving, setSaving] = useState(false);
   const [busyId, setBusyId] = useState(null);
   const [confirmDeleteRecord, setConfirmDeleteRecord] = useState(null);
+  const [duplicateClientPrompt, setDuplicateClientPrompt] = useState(null);
   const [mergeModalOpen, setMergeModalOpen] = useState(false);
   const [mergeInitialIds, setMergeInitialIds] = useState([]);
 
   const queryText = searchTerm.trim().toLowerCase();
+
+  const clientFormMatches = useMemo(() => {
+    if (!modalOpen || tab !== 'clients') return [];
+    return findMatchingExistingClients(form, clients, {
+      excludeClientId: form.id || null
+    });
+  }, [modalOpen, tab, form, clients]);
 
   const duplicateClientGroups = useMemo(() => findDuplicateClientGroups(clients), [clients]);
   const duplicateGroupByClientId = useMemo(() => {
@@ -293,59 +303,7 @@ export default function MastersView({
     }
   };
 
-  const handleSave = async (event) => {
-    event.preventDefault();
-    if (form.id && !isAdmin) {
-      return showToast('Solo el administrador puede editar registros existentes', 'warning');
-    }
-    if (!form.nombre?.trim()) return showToast('El nombre es obligatorio', 'warning');
-
-    const payload = { ...form, nombre: form.nombre.trim() };
-    if (tab === 'products') {
-      payload.sku = (payload.sku || '').trim();
-      payload.costo = isAdmin ? Math.round(Number(payload.costo)) : 0;
-      payload.precio = Math.round(Number(payload.precio));
-      payload.stock = parseQuantityInput(payload.stock, { allowZero: true });
-      payload.minStock = parseQuantityInput(payload.minStock, { allowZero: true });
-      payload.activo = isAdmin ? payload.activo !== false : true;
-      if (
-        ![payload.costo, payload.precio, payload.stock, payload.minStock].every(Number.isFinite) ||
-        payload.costo < 0 ||
-        payload.precio < 0 ||
-        payload.stock < 0 ||
-        payload.minStock < 0
-      ) {
-        return showToast('Costo, precio y existencias deben ser valores válidos no negativos', 'warning');
-      }
-    }
-
-    if (tab === 'clients') {
-      const cleanUrl = sanitizeLocationUrl(form.ubicacionUrl);
-      if (cleanUrl === null) {
-        return showToast('La URL de ubicación debe iniciar con http:// o https://', 'warning');
-      }
-      payload.ubicacionUrl = cleanUrl;
-      payload.tarifaTipo = payload.tarifaTipo === 'Especial' ? 'Especial' : 'Estándar';
-      payload.descuentoFijo =
-        payload.tarifaTipo === 'Especial' ? Number(payload.descuentoFijo) || 0 : 0;
-      payload.limiteCredito = Number(payload.limiteCredito) || 0;
-      if (payload.descuentoFijo < 0 || payload.descuentoFijo > 100 || payload.limiteCredito < 0) {
-        return showToast('Descuento o cupo de crédito inválido', 'warning');
-      }
-      if (!form.id) {
-        payload.saldoCxC = 0;
-        payload.saldoAFavor = 0;
-      } else {
-        delete payload.saldoCxC;
-        delete payload.saldoAFavor;
-      }
-    }
-
-    if (tab === 'suppliers') {
-      if (!form.id) payload.saldoCxP = 0;
-      else delete payload.saldoCxP;
-    }
-
+  const persistRecord = async (payload) => {
     setSaving(true);
     try {
       if (form.id) {
@@ -441,6 +399,7 @@ export default function MastersView({
         config
       });
 
+      setDuplicateClientPrompt(null);
       setModalOpen(false);
       showToast('Registro guardado');
     } catch (err) {
@@ -449,6 +408,70 @@ export default function MastersView({
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async (event) => {
+    event.preventDefault();
+    if (form.id && !isAdmin) {
+      return showToast('Solo el administrador puede editar registros existentes', 'warning');
+    }
+    if (!form.nombre?.trim()) return showToast('El nombre es obligatorio', 'warning');
+
+    const payload = { ...form, nombre: form.nombre.trim() };
+    if (tab === 'products') {
+      payload.sku = (payload.sku || '').trim();
+      payload.costo = isAdmin ? Math.round(Number(payload.costo)) : 0;
+      payload.precio = Math.round(Number(payload.precio));
+      payload.stock = parseQuantityInput(payload.stock, { allowZero: true });
+      payload.minStock = parseQuantityInput(payload.minStock, { allowZero: true });
+      payload.activo = isAdmin ? payload.activo !== false : true;
+      if (
+        ![payload.costo, payload.precio, payload.stock, payload.minStock].every(Number.isFinite) ||
+        payload.costo < 0 ||
+        payload.precio < 0 ||
+        payload.stock < 0 ||
+        payload.minStock < 0
+      ) {
+        return showToast('Costo, precio y existencias deben ser valores válidos no negativos', 'warning');
+      }
+    }
+
+    if (tab === 'clients') {
+      const cleanUrl = sanitizeLocationUrl(form.ubicacionUrl);
+      if (cleanUrl === null) {
+        return showToast('La URL de ubicación debe iniciar con http:// o https://', 'warning');
+      }
+      payload.ubicacionUrl = cleanUrl;
+      payload.tarifaTipo = payload.tarifaTipo === 'Especial' ? 'Especial' : 'Estándar';
+      payload.descuentoFijo =
+        payload.tarifaTipo === 'Especial' ? Number(payload.descuentoFijo) || 0 : 0;
+      payload.limiteCredito = Number(payload.limiteCredito) || 0;
+      if (payload.descuentoFijo < 0 || payload.descuentoFijo > 100 || payload.limiteCredito < 0) {
+        return showToast('Descuento o cupo de crédito inválido', 'warning');
+      }
+      if (!form.id) {
+        payload.saldoCxC = 0;
+        payload.saldoAFavor = 0;
+      } else {
+        delete payload.saldoCxC;
+        delete payload.saldoAFavor;
+      }
+
+      if (!form.id) {
+        const matches = findMatchingExistingClients(payload, clients);
+        if (matches.length > 0) {
+          setDuplicateClientPrompt({ payload, matches });
+          return;
+        }
+      }
+    }
+
+    if (tab === 'suppliers') {
+      if (!form.id) payload.saldoCxP = 0;
+      else delete payload.saldoCxP;
+    }
+
+    await persistRecord(payload);
   };
 
   const newButtonLabel =
@@ -907,6 +930,27 @@ export default function MastersView({
 
           {tab === 'clients' && (
             <>
+              {clientFormMatches.length > 0 && (
+                <div
+                  role="alert"
+                  className="bg-amber-500/15 border border-amber-400/45 rounded-xl p-3 text-xs space-y-1"
+                >
+                  <p className="font-bold text-amber-200 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    Coincidencia detectada con cliente existente
+                  </p>
+                  <p className="text-amber-100/90">
+                    <strong>{clientFormMatches[0].client.nombre}</strong>
+                    {clientFormMatches[0].client.telefono
+                      ? ` · ${clientFormMatches[0].client.telefono}`
+                      : ''}{' '}
+                    ({clientFormMatches[0].reasons.join(', ')})
+                    {clientFormMatches.length > 1
+                      ? ` y ${clientFormMatches.length - 1} más`
+                      : ''}
+                  </p>
+                </div>
+              )}
               <input
                 placeholder="Nombre del cliente / negocio"
                 value={form.nombre ?? ''}
@@ -1043,6 +1087,27 @@ export default function MastersView({
         activeOperator={activeOperator}
         config={config}
         showToast={showToast}
+      />
+      <DuplicateClientAlertModal
+        isOpen={!!duplicateClientPrompt}
+        onClose={() => setDuplicateClientPrompt(null)}
+        candidate={duplicateClientPrompt?.payload}
+        matches={duplicateClientPrompt?.matches || []}
+        onSelectExisting={(existingClient) => {
+          setDuplicateClientPrompt(null);
+          setModalOpen(false);
+          setSearchTerm(existingClient?.nombre || existingClient?.telefono || '');
+          showToast(
+            `Registro evitado: "${existingClient?.nombre || 'Cliente'}" ya existe en el directorio.`
+          );
+        }}
+        onConfirmCreateNew={() => {
+          if (duplicateClientPrompt?.payload) {
+            persistRecord(duplicateClientPrompt.payload);
+          }
+        }}
+        busy={saving}
+        existingActionLabel="Sí, es el mismo (no duplicar)"
       />
     </div>
   );

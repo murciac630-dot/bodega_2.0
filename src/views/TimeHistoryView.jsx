@@ -294,7 +294,8 @@ export default function TimeHistoryView({
         <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid #f97316;"></div>
       </div>`,
       iconSize: [0, 0],
-      iconAnchor: [0, 0]
+      iconAnchor: [0, 0],
+      popupAnchor: [0, -34]
     });
 
     L.marker([dispatchCenter.lat, dispatchCenter.lng], { icon: centerIcon })
@@ -324,7 +325,8 @@ export default function TimeHistoryView({
           <div style="width:0;height:0;border-left:5px solid transparent;border-right:5px solid transparent;border-top:6px solid ${pinColor};"></div>
         </div>`,
         iconSize: [0, 0],
-        iconAnchor: [0, 0]
+        iconAnchor: [0, 0],
+        popupAnchor: [0, -34]
       });
 
       const mapsUrl = `https://www.google.com/maps?q=${log.lat},${log.lng}`;

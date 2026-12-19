@@ -1066,6 +1066,68 @@ export const sanitizeLocationUrl = (rawUrl) => {
   }
 };
 
+export const NAVIGATION_APP_PREF_KEY = 'ferco_preferred_nav_app';
+
+export const isAppleMobileDevice = (
+  userAgent = typeof navigator !== 'undefined' ? navigator.userAgent : '',
+  platform = typeof navigator !== 'undefined' ? navigator.platform : '',
+  maxTouchPoints = typeof navigator !== 'undefined' ? navigator.maxTouchPoints || 0 : 0
+) => {
+  const ua = String(userAgent || '');
+  const plat = String(platform || '');
+  if (/iPhone|iPad|iPod/i.test(ua)) return true;
+  if (/MacIntel|Macintosh/i.test(plat || ua) && Number(maxTouchPoints) > 1) return true;
+  return false;
+};
+
+export const getAvailableNavigationApps = (isAppleDevice = false) => {
+  const apps = [
+    {
+      id: 'google_maps',
+      label: 'Google Maps',
+      description: 'Abrir ruta directa en Google Maps'
+    },
+    {
+      id: 'waze',
+      label: 'Waze',
+      description: 'Navegar con alertas de tráfico en Waze'
+    }
+  ];
+  if (isAppleDevice) {
+    apps.push({
+      id: 'apple_maps',
+      label: 'Apple Maps',
+      description: 'Abrir ruta en Mapas nativo de iPhone'
+    });
+  }
+  return apps;
+};
+
+export const getNavigationAppLabel = (appId) => {
+  if (appId === 'waze') return 'Waze';
+  if (appId === 'apple_maps') return 'Apple Maps';
+  return 'Google Maps';
+};
+
+export const normalizePreferredNavigationApp = (appId, isAppleDevice = false) => {
+  const clean = String(appId || '').trim();
+  if (clean === 'google_maps' || clean === 'waze') return clean;
+  if (clean === 'apple_maps' && isAppleDevice) return clean;
+  return null;
+};
+
+const parseLatLngPair = (value) => {
+  const match = String(value || '')
+    .trim()
+    .match(/^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/);
+  if (!match) return null;
+  const lat = Number(match[1]);
+  const lng = Number(match[2]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (lat < -90 || lat > 90 || lng < -180 || lng > 180) return null;
+  return { lat, lng };
+};
+
 export const buildMapsDirectionsUrl = (ubicacionUrl, direccion) => {
   const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
   if (cleanUrl) return cleanUrl;
@@ -1103,6 +1165,13 @@ const extractDestinationFromMapsUrl = (cleanUrl) => {
   return null;
 };
 
+export const hasResolvableNavigationDestination = (ubicacionUrl, direccion) => {
+  const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
+  if (cleanUrl) return true;
+  const cleanAddress = String(direccion ?? '').trim();
+  return Boolean(cleanAddress && cleanAddress.toLowerCase() !== 'retiro en bodega');
+};
+
 export const buildMapsRouteFromOriginUrl = (ubicacionUrl, direccion, originCoords = null) => {
   const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
   const cleanAddress = String(direccion ?? '').trim();
@@ -1131,6 +1200,87 @@ export const buildMapsRouteFromOriginUrl = (ubicacionUrl, direccion, originCoord
   }
 
   return null;
+};
+
+export const buildNavigationAppUrl = ({
+  appId = 'google_maps',
+  ubicacionUrl = '',
+  direccion = '',
+  originCoords = null
+} = {}) => {
+  const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
+  const cleanAddress = String(direccion ?? '').trim();
+  const validAddress =
+    cleanAddress && cleanAddress.toLowerCase() !== 'retiro en bodega' ? cleanAddress : '';
+
+  if (appId === 'google_maps') {
+    return buildMapsRouteFromOriginUrl(cleanUrl, validAddress, originCoords);
+  }
+
+  const extractedDest = extractDestinationFromMapsUrl(cleanUrl);
+  const coordsDest = parseLatLngPair(extractedDest);
+  const textDest = extractedDest || validAddress;
+
+  const hasOrigin =
+    originCoords &&
+    typeof originCoords.lat === 'number' &&
+    Number.isFinite(originCoords.lat) &&
+    typeof originCoords.lng === 'number' &&
+    Number.isFinite(originCoords.lng);
+
+  let parsedHostname = '';
+  if (cleanUrl) {
+    try {
+      parsedHostname = new URL(cleanUrl).hostname.toLowerCase();
+    } catch {
+      parsedHostname = '';
+    }
+  }
+
+  if (appId === 'waze') {
+    if (coordsDest) {
+      return `https://waze.com/ul?ll=${coordsDest.lat},${coordsDest.lng}&navigate=yes`;
+    }
+    if (cleanUrl && parsedHostname.includes('waze.com')) {
+      return cleanUrl;
+    }
+    if (textDest) {
+      return `https://waze.com/ul?q=${encodeURIComponent(textDest)}&navigate=yes`;
+    }
+    return cleanUrl || null;
+  }
+
+  if (appId === 'apple_maps') {
+    const saddr = hasOrigin ? `saddr=${originCoords.lat},${originCoords.lng}&` : '';
+    if (coordsDest) {
+      return `https://maps.apple.com/?${saddr}daddr=${coordsDest.lat},${coordsDest.lng}&dirflg=d`;
+    }
+    if (cleanUrl && parsedHostname.includes('maps.apple.com')) {
+      return cleanUrl;
+    }
+    if (textDest) {
+      return `https://maps.apple.com/?${saddr}daddr=${encodeURIComponent(textDest)}&dirflg=d`;
+    }
+    return cleanUrl || null;
+  }
+
+  return buildMapsRouteFromOriginUrl(cleanUrl, validAddress, originCoords);
+};
+
+export const isShortenedOpaqueMapUrlWithoutAddress = (ubicacionUrl, direccion) => {
+  const cleanUrl = sanitizeLocationUrl(ubicacionUrl);
+  if (!cleanUrl) return false;
+  const cleanAddress = String(direccion ?? '').trim();
+  const validAddress =
+    cleanAddress && cleanAddress.toLowerCase() !== 'retiro en bodega' ? cleanAddress : '';
+  if (validAddress) return false;
+  if (extractDestinationFromMapsUrl(cleanUrl)) return false;
+  try {
+    const host = new URL(cleanUrl).hostname.toLowerCase();
+    return host.includes('goo.gl') || host.includes('google.');
+  } catch {
+    return false;
+  }
 };
 
 export const getBogotaDateKey = (date = new Date()) => {
@@ -3261,6 +3411,113 @@ export const normalizeClientMatchPhone = (phone) => {
     return digits.slice(2);
   }
   return digits.length > 10 ? digits.slice(-10) : digits;
+};
+
+export const normalizeClientMatchAddress = (address) =>
+  String(address || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+const extractClientNameTokens = (normalizedName) =>
+  normalizedName.split(' ').filter((token) => token.length >= 3);
+
+/**
+ * Checks whether a candidate client (being created or entered manually) matches
+ * one or more existing clients in the directory by phone number, exact/similar
+ * name, or address.
+ *
+ * Returns an array of `{ client, reasons, matchedPhone, matchedName, matchedSimilarName, matchedAddress, priority }`
+ * ordered from strongest match to weakest.
+ */
+export const findMatchingExistingClients = (
+  candidate = {},
+  clients = [],
+  { excludeClientId = null } = {}
+) => {
+  const list = Array.isArray(clients) ? clients : [];
+  if (list.length === 0) return [];
+
+  const candidatePhone = normalizeClientMatchPhone(candidate?.telefono);
+  const candidateName = normalizeClientMatchName(candidate?.nombre);
+  const candidateTokens = extractClientNameTokens(candidateName);
+  const candidateAddr = normalizeClientMatchAddress(candidate?.direccion);
+
+  if (!candidatePhone && candidateName.length < 2 && candidateAddr.length < 8) {
+    return [];
+  }
+
+  const matches = [];
+
+  for (const client of list) {
+    if (!client || !client.id) continue;
+    if (excludeClientId && client.id === excludeClientId) continue;
+
+    const reasons = [];
+    let priority = 0;
+
+    const clientPhone = normalizeClientMatchPhone(client.telefono);
+    const matchedPhone = Boolean(candidatePhone && clientPhone && candidatePhone === clientPhone);
+    if (matchedPhone) {
+      reasons.push('Mismo número telefónico');
+      priority += 100;
+    }
+
+    const clientName = normalizeClientMatchName(client.nombre);
+    const matchedName = Boolean(
+      candidateName.length >= 2 && clientName.length >= 2 && clientName === candidateName
+    );
+    let matchedSimilarName = false;
+    if (matchedName) {
+      reasons.push('Mismo nombre registrado');
+      priority += 60;
+    } else if (candidateTokens.length >= 2) {
+      const clientTokens = extractClientNameTokens(clientName);
+      if (clientTokens.length >= 2) {
+        const candidateSet = new Set(candidateTokens);
+        const clientSet = new Set(clientTokens);
+        const allCandidateInClient = candidateTokens.every((t) => clientSet.has(t));
+        const allClientInCandidate = clientTokens.every((t) => candidateSet.has(t));
+        if (allCandidateInClient || allClientInCandidate) {
+          matchedSimilarName = true;
+          reasons.push('Nombre muy similar');
+          priority += 30;
+        }
+      }
+    }
+
+    const clientAddr = normalizeClientMatchAddress(client.direccion);
+    const matchedAddress = Boolean(
+      candidateAddr.length >= 8 && clientAddr.length >= 8 && clientAddr === candidateAddr
+    );
+    if (matchedAddress) {
+      reasons.push('Misma dirección registrada');
+      priority += 25;
+    }
+
+    if (reasons.length > 0) {
+      matches.push({
+        client,
+        reasons,
+        matchedPhone,
+        matchedName,
+        matchedSimilarName,
+        matchedAddress,
+        priority
+      });
+    }
+  }
+
+  return matches.sort(
+    (a, b) =>
+      b.priority - a.priority ||
+      String(a.client?.nombre || '').localeCompare(String(b.client?.nombre || ''), 'es', {
+        sensitivity: 'base'
+      })
+  );
 };
 
 export const findDuplicateClientGroups = (clients = []) => {

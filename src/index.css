@@ -5,3 +5,17 @@
 html, body, #root { min-height: 100%; }
 body { margin: 0; background: #070812; }
 button, input, select, textarea { font: inherit; }
+
+.leaflet-container img,
+.leaflet-container img.leaflet-tile,
+.leaflet-container img.leaflet-marker-icon,
+.leaflet-container img.leaflet-marker-shadow {
+  max-width: none !important;
+  max-height: none !important;
+}
+
+.leaflet-tile-pane img.leaflet-tile {
+  outline: 1px solid transparent;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+}

@@ -16,6 +16,7 @@ import {
 import { addDoc, doc, runTransaction } from 'firebase/firestore';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import DecimalQtyInput from '../components/DecimalQtyInput';
+import DuplicateClientAlertModal from '../components/DuplicateClientAlertModal';
 import MultiPaymentProofPicker from '../components/MultiPaymentProofPicker';
 import ReceiptModal from '../components/ReceiptModal';
 import MixtoPaymentSelector, {
@@ -29,12 +30,12 @@ import {
   calculatePosTotals,
   compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
+  findMatchingExistingClients,
   formatCOP,
   formatFirestoreError,
   formatQuantity,
   isActiveDeliveryOrder,
   nextConsecutivo,
-  normalizeSearchText,
   parseQuantityInput,
   resolveInitialDispatchStatus,
   roundQuantity,
@@ -84,6 +85,7 @@ export default function DispatchPOSView({
   const [searchProd, setSearchProd] = useState('');
   const [saving, setSaving] = useState(false);
   const [savingManualClient, setSavingManualClient] = useState(false);
+  const [duplicateClientPrompt, setDuplicateClientPrompt] = useState(null);
   const [applyingFavorToCxC, setApplyingFavorToCxC] = useState(false);
   const [lastCreatedOrder, setLastCreatedOrder] = useState(null);
   const [receiptOrder, setReceiptOrder] = useState(null);
@@ -190,19 +192,70 @@ export default function DispatchPOSView({
     }
   };
 
+  const manualClientMatches = useMemo(() => {
+    if (selectedClient) return [];
+    return findMatchingExistingClients(
+      {
+        nombre: manualClientNombre,
+        telefono: manualClientTelefono,
+        direccion: manualClientDireccion
+      },
+      clients
+    );
+  }, [selectedClient, manualClientNombre, manualClientTelefono, manualClientDireccion, clients]);
+
+  const handleSelectExistingMatchedClient = (existingClient) => {
+    if (!existingClient?.id) return;
+    const preservedLocation = existingClient.ubicacionUrl || ubicacionUrl;
+    setSelectedClientId(existingClient.id);
+    setUbicacionUrl(preservedLocation);
+    setUsarSaldoAFavor(true);
+    setManualClientNombre('');
+    setManualClientTelefono('');
+    setManualClientDireccion('');
+    setDuplicateClientPrompt(null);
+    const pendingDebt = Math.max(0, Math.round(Number(existingClient.saldoCxC) || 0));
+    if (pendingDebt > 0) {
+      showToast(
+        `Cliente "${existingClient.nombre}" seleccionado. ⚠️ Tiene un saldo pendiente de ${formatCOP(pendingDebt)}`,
+        'warning'
+      );
+    } else {
+      showToast(`Cliente existente "${existingClient.nombre}" seleccionado`);
+    }
+  };
+
+  const persistManualClient = async (payload) => {
+    setSavingManualClient(true);
+    try {
+      const createdRef = await addDoc(getColRef('clients'), payload);
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'CLIENTE_CREADO',
+        categoria: 'MAESTROS',
+        descripcion: `Cliente "${payload.nombre}" registrado desde Despachos`,
+        referenciaId: createdRef.id,
+        config
+      });
+      setSelectedClientId(createdRef.id);
+      setManualClientNombre('');
+      setManualClientTelefono('');
+      setManualClientDireccion('');
+      setUbicacionUrl(payload.ubicacionUrl || '');
+      setUsarSaldoAFavor(true);
+      setDuplicateClientPrompt(null);
+      showToast(`Cliente "${payload.nombre}" guardado y seleccionado`);
+    } catch (err) {
+      showToast(formatFirestoreError(err), 'error');
+    } finally {
+      setSavingManualClient(false);
+    }
+  };
+
   const handleSaveManualClient = async () => {
     const cleanName = manualClientNombre.trim().slice(0, 200);
     if (!cleanName) {
       return showToast('Ingresa al menos el nombre del cliente para guardarlo', 'warning');
-    }
-
-    const normName = normalizeSearchText(cleanName);
-    const duplicate = clients.find((c) => normalizeSearchText(c.nombre) === normName);
-    if (duplicate) {
-      return showToast(
-        `Ya existe el cliente "${duplicate.nombre}". Búscalo arriba para seleccionarlo.`,
-        'warning'
-      );
     }
 
     const rawLoc = ubicacionUrl.trim();
@@ -223,29 +276,13 @@ export default function DispatchPOSView({
       saldoAFavor: 0
     };
 
-    setSavingManualClient(true);
-    try {
-      const createdRef = await addDoc(getColRef('clients'), payload);
-      logSystemActivity({
-        modulo: 'DESPACHOS',
-        accion: 'CLIENTE_CREADO',
-        descripcion: `Cliente "${cleanName}" registrado desde Despachos`,
-        operador: activeOperator,
-        entidadId: createdRef.id,
-        entidadNombre: cleanName
-      });
-      setSelectedClientId(createdRef.id);
-      setManualClientNombre('');
-      setManualClientTelefono('');
-      setManualClientDireccion('');
-      setUbicacionUrl(cleanLocationUrl);
-      setUsarSaldoAFavor(true);
-      showToast(`Cliente "${cleanName}" guardado y seleccionado`);
-    } catch (err) {
-      showToast(formatFirestoreError(err), 'error');
-    } finally {
-      setSavingManualClient(false);
+    const matches = findMatchingExistingClients(payload, clients);
+    if (matches.length > 0) {
+      setDuplicateClientPrompt({ payload, matches });
+      return;
     }
+
+    await persistManualClient(payload);
   };
 
   const handleCourierSelectChange = (nextId) => {
@@ -1143,6 +1180,39 @@ export default function DispatchPOSView({
                     className="sm:col-span-2 p-2 bg-[#0f1229] border border-purple-500/20 rounded-lg text-xs text-white placeholder-slate-500"
                   />
                 </div>
+                {manualClientMatches.length > 0 && (
+                  <div
+                    role="alert"
+                    className="bg-amber-500/15 border border-amber-400/45 rounded-lg p-2.5 text-[11px] space-y-1.5"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="font-bold text-amber-200 flex items-center gap-1">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                          Posible cliente ya registrado ({manualClientMatches[0].reasons[0]})
+                        </p>
+                        <p className="text-amber-100/90 mt-0.5 truncate">
+                          <strong>{manualClientMatches[0].client.nombre}</strong>
+                          {manualClientMatches[0].client.telefono
+                            ? ` · ${manualClientMatches[0].client.telefono}`
+                            : ''}
+                          {manualClientMatches.length > 1
+                            ? ` (+${manualClientMatches.length - 1} más)`
+                            : ''}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleSelectExistingMatchedClient(manualClientMatches[0].client)
+                        }
+                        className="shrink-0 px-2.5 py-1 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white font-bold transition"
+                      >
+                        Usar existente
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="flex items-center justify-between gap-2 pt-1 border-t border-purple-500/15">
                   <span className="text-[11px] text-slate-400">
                     ¿Cliente nuevo? Guárdalo en el directorio sin salir.
@@ -1800,6 +1870,21 @@ export default function DispatchPOSView({
         order={receiptOrder}
         config={config}
         showToast={showToast}
+      />
+
+      <DuplicateClientAlertModal
+        isOpen={!!duplicateClientPrompt}
+        onClose={() => setDuplicateClientPrompt(null)}
+        candidate={duplicateClientPrompt?.payload}
+        matches={duplicateClientPrompt?.matches || []}
+        onSelectExisting={handleSelectExistingMatchedClient}
+        onConfirmCreateNew={() => {
+          if (duplicateClientPrompt?.payload) {
+            persistManualClient(duplicateClientPrompt.payload);
+          }
+        }}
+        busy={savingManualClient}
+        existingActionLabel="Sí, usar este cliente"
       />
     </div>
   );
