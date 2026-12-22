@@ -24,6 +24,7 @@ import {
   Settings,
   ShoppingCart,
   Square,
+  StickyNote,
   Truck,
   Users,
   Wallet,
@@ -32,13 +33,16 @@ import {
 import { auth, ensureMemoryAuthPersistence, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
 import {
   APP_VERSION,
+  DEFAULT_DAILY_SALES_GOAL,
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
   buildCsvContent,
   compareByDateDesc,
   compareProductsBySkuAsc,
+  computeDailyGoalIncomeBreakdown,
   computeFinancialKpis,
+  convertQuickNotesToBulkRows,
   formatCOP,
   formatDateTime,
   formatFirestoreError,
@@ -51,6 +55,7 @@ import {
   getNotificationStatus,
   notifyCourierOrderEvent,
   notifyCourierShiftEvent,
+  notifyDailySalesGoalReached,
   notifyNewOrderAssigned,
   notifyScheduleUpdated,
   notifyStaffOrderUpdate,
@@ -62,6 +67,8 @@ import { useCourierShiftAndLocation } from './hooks/useCourierShiftAndLocation';
 import { useDispatcherShift } from './hooks/useDispatcherShift';
 import { useInactivityLogout } from './hooks/useInactivityLogout';
 import { FercoLogo, Toast, ViewErrorBoundary } from './components/ui';
+import QuickNotesModal from './components/QuickNotesModal';
+import BulkDispatchImportModal from './components/BulkDispatchImportModal';
 import LoginScreen from './views/LoginScreen';
 import DispatchPOSView from './views/DispatchPOSView';
 import DeliveriesView from './views/DeliveriesView';
@@ -98,6 +105,7 @@ export default function App() {
     tarifaTurnoNoche: 50000,
     tarifaTurnoMadrugada: 70000,
     tarifaHoraDespachador: DEFAULT_DISPATCHER_HOURLY_RATE,
+    metaVentasDiaria: DEFAULT_DAILY_SALES_GOAL,
     bodegaLat: DEFAULT_DISPATCH_CENTER.lat,
     bodegaLng: DEFAULT_DISPATCH_CENTER.lng,
     radioCentroDespachoMetros: DEFAULT_DISPATCH_CENTER.radioMetros,
@@ -117,6 +125,15 @@ export default function App() {
   const [shifts, setShifts] = useState([]);
   const [settlements, setSettlements] = useState([]);
   const [schedules, setSchedules] = useState([]);
+  const [quickNotes, setQuickNotes] = useState([]);
+  const [quickNotesOpen, setQuickNotesOpen] = useState(false);
+  const [bulkBridgeState, setBulkBridgeState] = useState({
+    isOpen: false,
+    rows: [],
+    sourceLabel: '',
+    noteIds: []
+  });
+  const [goalClockTick, setGoalClockTick] = useState(() => Date.now());
   const [activityLogs, setActivityLogs] = useState([]);
   const [activityLogsPermissionDenied, setActivityLogsPermissionDenied] = useState(false);
   const [activityLogsRetryTick, setActivityLogsRetryTick] = useState(0);
@@ -742,6 +759,109 @@ export default function App() {
     return () => unsubscribe();
   }, [user, activeOperator, isAdmin, activityLogsRetryTick, showToast]);
 
+  // 3c. Suscripción independiente para Notas Rápidas de operación (resiliente si aún no se publican las nuevas firestore.rules)
+  useEffect(() => {
+    if (!user || !activeOperator || !isFirebaseConfigured) {
+      setQuickNotes([]);
+      return undefined;
+    }
+
+    const qNotes = isDomiciliario
+      ? query(getColRef('quickNotes'), where('creadoPorId', '==', user.uid))
+      : getColRef('quickNotes');
+
+    const unsubscribe = onSnapshot(
+      qNotes,
+      (snap) => {
+        setQuickNotes(
+          snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+        );
+      },
+      (err) => {
+        if (err?.code === 'permission-denied') {
+          setQuickNotes([]);
+          return;
+        }
+        console.error('Error leyendo notas rápidas:', err);
+      }
+    );
+
+    return () => unsubscribe();
+  }, [user, activeOperator, isDomiciliario]);
+
+  // 3d. Reloj + Notificación automática al Administrador cuando la jornada 24h (8:00 a.m.) supera la meta mínima diaria
+  useEffect(() => {
+    if (!isAdmin) return undefined;
+    const id = setInterval(() => setGoalClockTick(Date.now()), 60000);
+    return () => clearInterval(id);
+  }, [isAdmin]);
+
+  useEffect(() => {
+    if (!isAdmin || !activeOperator) return;
+    const goalState = computeDailyGoalIncomeBreakdown({
+      movements,
+      orders,
+      referenceDate: new Date(goalClockTick),
+      goalAmount: config?.metaVentasDiaria ?? DEFAULT_DAILY_SALES_GOAL
+    });
+    if (!goalState.reachedGoal || !goalState.window?.windowKey) return;
+
+    const STORAGE_KEY = 'ferco_daily_goal_notified_window';
+    try {
+      if (typeof window !== 'undefined' && window.localStorage.getItem(STORAGE_KEY) === goalState.window.windowKey) {
+        return;
+      }
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(STORAGE_KEY, goalState.window.windowKey);
+      }
+    } catch {
+      // Ignore storage access restrictions
+    }
+
+    notifyDailySalesGoalReached({
+      totalIngresos: goalState.totalIngresos,
+      goalAmount: goalState.goalAmount,
+      breakdown: goalState.breakdown,
+      windowKey: goalState.window.windowKey
+    });
+    showToast(
+      `🎯 ¡Meta diaria alcanzada! Ingresos jornada: ${formatCOP(goalState.totalIngresos)} (meta ${formatCOP(goalState.goalAmount)})`
+    );
+  }, [isAdmin, activeOperator, movements, orders, goalClockTick, config?.metaVentasDiaria, showToast]);
+
+  const pendingQuickNotesCount = useMemo(
+    () => quickNotes.filter((n) => n.estado !== 'PROCESADA').length,
+    [quickNotes]
+  );
+
+  const handleSendQuickNotesToBulk = useCallback((selectedNotes) => {
+    const list = Array.isArray(selectedNotes) ? selectedNotes : [];
+    if (list.length === 0) return;
+    const rows = convertQuickNotesToBulkRows(list);
+    setQuickNotesOpen(false);
+    setBulkBridgeState({
+      isOpen: true,
+      rows,
+      sourceLabel: `Notas Rápidas (${list.length} ${list.length === 1 ? 'registro' : 'registros'})`,
+      noteIds: list.map((n) => n.id).filter(Boolean)
+    });
+  }, []);
+
+  const handleBulkBridgeComplete = useCallback(async () => {
+    const ids = bulkBridgeState.noteIds || [];
+    if (!activeOperator || ids.length === 0) return;
+    const nowIso = new Date().toISOString();
+    await Promise.all(
+      ids.map((id) =>
+        updateDoc(getDocRef('quickNotes', id), {
+          estado: 'PROCESADA',
+          procesadaAt: nowIso,
+          procesadaPor: activeOperator.nombre
+        }).catch((err) => console.warn('No se pudo marcar nota rápida procesada:', id, err))
+      )
+    );
+  }, [bulkBridgeState.noteIds, activeOperator]);
+
   const shiftControls = useCourierShiftAndLocation({
     user,
     activeOperator,
@@ -1064,6 +1184,20 @@ export default function App() {
         </nav>
 
         <div className="p-4 border-t border-purple-500/15 text-xs text-slate-400 space-y-2">
+          <button
+            type="button"
+            onClick={() => setQuickNotesOpen(true)}
+            className="w-full py-2 px-3 rounded-xl bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/35 text-amber-200 text-xs font-extrabold flex items-center justify-between gap-2 transition"
+          >
+            <span className="inline-flex items-center gap-1.5">
+              <StickyNote className="w-4 h-4 text-amber-400 shrink-0" /> Notas Rápidas
+            </span>
+            {pendingQuickNotesCount > 0 && (
+              <span className="px-2 py-0.5 text-[10px] font-black rounded-full bg-amber-500 text-slate-950">
+                {pendingQuickNotesCount}
+              </span>
+            )}
+          </button>
           {notificationState === 'granted' && (
             <button
               type="button"
@@ -1095,6 +1229,20 @@ export default function App() {
           </span>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setQuickNotesOpen(true)}
+            title="Notas Rápidas de Operación"
+            aria-label="Notas Rápidas"
+            className="relative p-2 rounded-lg bg-amber-500/15 text-amber-300 border border-amber-500/35"
+          >
+            <StickyNote className="w-4 h-4" />
+            {pendingQuickNotesCount > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-black flex items-center justify-center">
+                {pendingQuickNotesCount}
+              </span>
+            )}
+          </button>
           {notificationState === 'granted' ? (
             <button
               type="button"
@@ -1511,6 +1659,37 @@ export default function App() {
           <SettingsView config={config} activeOperator={activeOperator} showToast={showToast} />
         )}
       </main>
+
+      <QuickNotesModal
+        isOpen={quickNotesOpen}
+        onClose={() => setQuickNotesOpen(false)}
+        notes={quickNotes}
+        products={products}
+        clients={clients}
+        staff={effectiveStaff}
+        activeOperator={activeOperator}
+        showToast={showToast}
+        onSendToBulkImport={isAdmin || isDespachador ? handleSendQuickNotesToBulk : null}
+      />
+
+      {(isAdmin || isDespachador) && (
+        <BulkDispatchImportModal
+          isOpen={bulkBridgeState.isOpen}
+          onClose={() =>
+            setBulkBridgeState({ isOpen: false, rows: [], sourceLabel: '', noteIds: [] })
+          }
+          products={products}
+          clients={clients}
+          staff={effectiveStaff}
+          orders={orders}
+          config={config}
+          activeOperator={activeOperator}
+          showToast={showToast}
+          initialRawRows={bulkBridgeState.rows}
+          initialSourceLabel={bulkBridgeState.sourceLabel}
+          onImportComplete={handleBulkBridgeComplete}
+        />
+      )}
 
       <nav className="md:hidden fixed bottom-0 left-0 right-0 bg-[#0b0d21]/95 backdrop-blur-md border-t border-purple-500/20 px-2 py-1.5 flex justify-around items-center z-30">
         {navItems.slice(0, 5).map((item) => {

@@ -324,3 +324,37 @@ export const notifyScheduleUpdated = async (schedule) => {
     renotify: true
   });
 };
+
+export const notifyDailySalesGoalReached = async ({
+  totalIngresos = 0,
+  goalAmount = 1000000,
+  breakdown = {},
+  windowKey = ''
+} = {}) => {
+  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    try {
+      navigator.vibrate([220, 100, 220, 100, 260]);
+    } catch {
+      // Ignore vibration failures
+    }
+  }
+  playUrgentAlertSound();
+  const parts = [];
+  if (Number(breakdown.efectivo) > 0) parts.push(`Efec ${formatCOP(breakdown.efectivo)}`);
+  if (Number(breakdown.transferencia) > 0) parts.push(`Transf ${formatCOP(breakdown.transferencia)}`);
+  if (Number(breakdown.datafono) > 0) parts.push(`Datáfono ${formatCOP(breakdown.datafono)}`);
+  if (Number(breakdown.credito) > 0) parts.push(`Crédito ${formatCOP(breakdown.credito)}`);
+  const detail = parts.length > 0 ? ` (${parts.join(' · ')})` : '';
+
+  await showBrowserNotification('🎯 Meta mínima diaria alcanzada', {
+    body: `Superaste ${formatCOP(goalAmount)} en la jornada actual de 24 h. Total acumulado: ${formatCOP(totalIngresos)}${detail}.`,
+    tag: `daily-goal-${windowKey || 'today'}`,
+    vibrate: [220, 100, 220, 100, 260],
+    renotify: true,
+    data: {
+      tab: 'dashboard',
+      url: './?tab=dashboard'
+    }
+  });
+};
+

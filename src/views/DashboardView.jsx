@@ -1,11 +1,14 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   Building2,
+  CheckCircle2,
+  Clock,
   CreditCard,
   DollarSign,
   Download,
   Package,
+  Target,
   TrendingUp,
   Wallet
 } from 'lucide-react';
@@ -23,7 +26,15 @@ import {
 } from 'recharts';
 import SupplierSalesReportSection from '../components/SupplierSalesReportSection';
 import { KpiCard } from '../components/ui';
-import { compareProductsBySkuAsc, formatCOP, isReposicionExpense, isWithinPeriod } from '../utils';
+import {
+  DEFAULT_DAILY_SALES_GOAL,
+  compareProductsBySkuAsc,
+  computeDailyGoalIncomeBreakdown,
+  formatCOP,
+  formatDateTime,
+  isReposicionExpense,
+  isWithinPeriod
+} from '../utils';
 
 export default function DashboardView({
   kpis,
@@ -39,6 +50,24 @@ export default function DashboardView({
   activeOperator,
   showToast
 }) {
+  const [clockTick, setClockTick] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setClockTick(Date.now()), 60000);
+    return () => clearInterval(id);
+  }, []);
+
+  const dailyGoal = useMemo(
+    () =>
+      computeDailyGoalIncomeBreakdown({
+        movements,
+        orders: allOrders || orders,
+        referenceDate: new Date(clockTick),
+        goalAmount: config?.metaVentasDiaria ?? DEFAULT_DAILY_SALES_GOAL
+      }),
+    [movements, allOrders, orders, clockTick, config?.metaVentasDiaria]
+  );
+
   const lowStockProducts = useMemo(
     () =>
       products
@@ -123,6 +152,148 @@ export default function DashboardView({
           >
             <Download className="w-4 h-4 text-orange-400" /> Exportar CSV
           </button>
+        </div>
+      </div>
+
+      {/* Daily Minimum Sales Goal Card (24h window from 8:00 a.m. Bogotá, starting 22/12/2026) */}
+      <div
+        className={`rounded-2xl border p-5 space-y-4 ${
+          dailyGoal.reachedGoal
+            ? 'bg-emerald-500/10 border-emerald-500/40'
+            : 'bg-[#0f1229] border-purple-500/25'
+        }`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Target
+                className={`w-5 h-5 shrink-0 ${
+                  dailyGoal.reachedGoal ? 'text-emerald-400' : 'text-orange-400'
+                }`}
+              />
+              <h3 className="font-extrabold text-white text-base">
+                Meta Mínima Diaria de Ingresos (24 h · 8:00 a. m. → 8:00 a. m.)
+              </h3>
+              {dailyGoal.reachedGoal ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-black bg-emerald-500/25 text-emerald-200 border border-emerald-400/40">
+                  <CheckCircle2 className="w-3.5 h-3.5" /> Meta cumplida
+                </span>
+              ) : dailyGoal.window.active ? (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-500/20 text-amber-200 border border-amber-400/35">
+                  Faltan {formatCOP(dailyGoal.remainingAmount)}
+                </span>
+              ) : (
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-purple-500/20 text-purple-200 border border-purple-400/35">
+                  <Clock className="w-3 h-3" /> Inicia 22/12/2026 · 08:00 a. m.
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400">
+              Ventana vigente:{' '}
+              <strong className="text-slate-200">
+                {formatDateTime(dailyGoal.window.windowStartIso)}
+              </strong>{' '}
+              →{' '}
+              <strong className="text-slate-200">
+                {formatDateTime(dailyGoal.window.windowEndIso)}
+              </strong>{' '}
+              · {dailyGoal.ordersCount} pedidos · {dailyGoal.movementsCount} movimientos de ingreso
+            </p>
+          </div>
+
+          <div className="text-left lg:text-right shrink-0">
+            <p className="text-[11px] text-slate-400 uppercase font-semibold">
+              Total Ingresos Jornada / Meta
+            </p>
+            <p className="text-2xl font-black text-white tabular-nums">
+              <span className={dailyGoal.reachedGoal ? 'text-emerald-300' : 'text-orange-400'}>
+                {formatCOP(dailyGoal.totalIngresos)}
+              </span>{' '}
+              <span className="text-sm font-semibold text-slate-400">
+                / {formatCOP(dailyGoal.goalAmount)}
+              </span>
+            </p>
+            {dailyGoal.excessAmount > 0 && (
+              <p className="text-[11px] text-emerald-300 font-bold">
+                Superávit sobre meta: +{formatCOP(dailyGoal.excessAmount)}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Progress Bar */}
+        <div className="space-y-1">
+          <div className="w-full h-3 rounded-full bg-[#161a38] border border-purple-500/20 overflow-hidden">
+            <div
+              className={`h-full transition-all duration-500 ${
+                dailyGoal.reachedGoal
+                  ? 'bg-gradient-to-r from-emerald-500 to-teal-400'
+                  : 'bg-gradient-to-r from-purple-600 via-orange-500 to-amber-400'
+              }`}
+              style={{ width: `${dailyGoal.progressPct}%` }}
+            />
+          </div>
+          <div className="flex justify-between text-[11px] text-slate-400 font-semibold">
+            <span>{dailyGoal.progressPct}% de la meta diaria</span>
+            <span>
+              Recaudado en caja: {formatCOP(dailyGoal.totalRecaudadoCaja)} · En crédito:{' '}
+              {formatCOP(dailyGoal.breakdown.credito)}
+            </span>
+          </div>
+        </div>
+
+        {/* Discrimination by Payment Method */}
+        <div className="space-y-2">
+          <p className="text-[11px] font-bold uppercase tracking-wider text-purple-300">
+            Discriminación de Ingresos por Medio de Pago (Jornada Actual)
+          </p>
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
+            <div className="bg-[#161a38] border border-emerald-500/25 rounded-xl p-3">
+              <p className="text-slate-400 text-[11px]">Efectivo</p>
+              <p className="font-black text-emerald-300 text-base mt-0.5 tabular-nums">
+                {formatCOP(dailyGoal.breakdown.efectivo)}
+              </p>
+            </div>
+            <div className="bg-[#161a38] border border-cyan-500/25 rounded-xl p-3">
+              <p className="text-slate-400 text-[11px]">Transferencia</p>
+              <p className="font-black text-cyan-300 text-base mt-0.5 tabular-nums">
+                {formatCOP(dailyGoal.breakdown.transferencia)}
+              </p>
+            </div>
+            <div className="bg-[#161a38] border border-purple-500/25 rounded-xl p-3">
+              <p className="text-slate-400 text-[11px]">Datáfono</p>
+              <p className="font-black text-purple-300 text-base mt-0.5 tabular-nums">
+                {formatCOP(dailyGoal.breakdown.datafono)}
+              </p>
+            </div>
+            <div className="bg-[#161a38] border border-amber-500/25 rounded-xl p-3">
+              <p className="text-slate-400 text-[11px]">Crédito (CxC)</p>
+              <p className="font-black text-amber-300 text-base mt-0.5 tabular-nums">
+                {formatCOP(dailyGoal.breakdown.credito)}
+              </p>
+            </div>
+            <div className="bg-[#161a38] border border-slate-600/40 rounded-xl p-3">
+              <p className="text-slate-400 text-[11px]">
+                {dailyGoal.breakdown.otros > 0 ? 'Otros Medios' : 'Saldo a Favor (Ref.)'}
+              </p>
+              <p className="font-black text-slate-200 text-base mt-0.5 tabular-nums">
+                {formatCOP(
+                  dailyGoal.breakdown.otros > 0
+                    ? dailyGoal.breakdown.otros
+                    : dailyGoal.breakdown.saldoAFavorAplicado
+                )}
+              </p>
+            </div>
+          </div>
+          {dailyGoal.breakdown.otros > 0 && dailyGoal.breakdown.saldoAFavorAplicado > 0 && (
+            <p className="text-[11px] text-slate-400">
+              Nota: además se aplicaron{' '}
+              <strong className="text-slate-200">
+                {formatCOP(dailyGoal.breakdown.saldoAFavorAplicado)}
+              </strong>{' '}
+              de saldo a favor previo de clientes (ya contado al momento del anticipo).
+            </p>
+          )}
         </div>
       </div>
 

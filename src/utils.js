@@ -4466,6 +4466,563 @@ export const validateBulkDispatchRows = (
   return { validOrders, errors, summary };
 };
 
+export const DEFAULT_DAILY_SALES_GOAL = 1000000;
+export const DAILY_SALES_GOAL_START_ISO = '2026-12-22T08:00:00-05:00';
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+export const getDailyGoalWindow = (
+  referenceDate = new Date(),
+  { startIso = DAILY_SALES_GOAL_START_ISO } = {}
+) => {
+  const refMs =
+    referenceDate instanceof Date
+      ? referenceDate.getTime()
+      : new Date(referenceDate || Date.now()).getTime();
+  const anchorMs = new Date(startIso || DAILY_SALES_GOAL_START_ISO).getTime();
+  const safeRefMs = Number.isFinite(refMs) ? refMs : Date.now();
+  const safeAnchorMs = Number.isFinite(anchorMs)
+    ? anchorMs
+    : new Date(DAILY_SALES_GOAL_START_ISO).getTime();
+
+  if (safeRefMs < safeAnchorMs) {
+    return {
+      active: false,
+      windowKey: null,
+      windowStartMs: safeAnchorMs,
+      windowEndMs: safeAnchorMs + DAY_MS,
+      windowStartIso: new Date(safeAnchorMs).toISOString(),
+      windowEndIso: new Date(safeAnchorMs + DAY_MS).toISOString(),
+      cycleIndex: -1
+    };
+  }
+
+  const cycleIndex = Math.floor((safeRefMs - safeAnchorMs) / DAY_MS);
+  const windowStartMs = safeAnchorMs + cycleIndex * DAY_MS;
+  const windowEndMs = windowStartMs + DAY_MS;
+  const startDateKey = getBogotaDateKey(new Date(windowStartMs));
+
+  return {
+    active: true,
+    windowKey: `${startDateKey}_0800`,
+    windowStartMs,
+    windowEndMs,
+    windowStartIso: new Date(windowStartMs).toISOString(),
+    windowEndIso: new Date(windowEndMs).toISOString(),
+    cycleIndex
+  };
+};
+
+export const computeDailyGoalIncomeBreakdown = ({
+  movements = [],
+  orders = [],
+  referenceDate = new Date(),
+  goalAmount = DEFAULT_DAILY_SALES_GOAL,
+  startIso = DAILY_SALES_GOAL_START_ISO
+} = {}) => {
+  const safeGoal =
+    Number.isFinite(Number(goalAmount)) && Number(goalAmount) > 0
+      ? Math.round(Number(goalAmount))
+      : DEFAULT_DAILY_SALES_GOAL;
+  const window = getDailyGoalWindow(referenceDate, { startIso });
+
+  let efectivo = 0;
+  let transferencia = 0;
+  let datafono = 0;
+  let otros = 0;
+  let credito = 0;
+  let saldoAFavorAplicado = 0;
+  let movementsCount = 0;
+  let ordersCount = 0;
+
+  if (window.active) {
+    const hasExplicitDeltas = (m) =>
+      Number.isFinite(Number(m?.deltaEfectivo)) ||
+      Number.isFinite(Number(m?.deltaTransferencia)) ||
+      Number.isFinite(Number(m?.deltaDatafono));
+
+    const applyMovementAmount = (m, sign) => {
+      const monto = Math.round(Number(m?.monto) || 0);
+      if (hasExplicitDeltas(m)) {
+        const dEf = Math.round(Number(m.deltaEfectivo) || 0);
+        const dTr = Math.round(Number(m.deltaTransferencia) || 0);
+        const dDa = Math.round(Number(m.deltaDatafono) || 0);
+        const sumD = dEf + dTr + dDa;
+        efectivo += sign * dEf;
+        transferencia += sign * dTr;
+        datafono += sign * dDa;
+        if (Math.abs(monto - sumD) > 0) {
+          otros += sign * (monto - sumD);
+        }
+        return;
+      }
+
+      const method = String(m?.medioPago || '').trim();
+      if (method === 'Efectivo') {
+        efectivo += sign * monto;
+      } else if (
+        method === 'Transferencia' ||
+        method === 'Nequi / Daviplata' ||
+        method === 'Otro medio digital'
+      ) {
+        transferencia += sign * monto;
+      } else if (method === 'Datáfono') {
+        datafono += sign * monto;
+      } else if (monto !== 0) {
+        otros += sign * monto;
+      }
+    };
+
+    for (const m of Array.isArray(movements) ? movements : []) {
+      if (!m?.fecha) continue;
+      const ms = new Date(m.fecha).getTime();
+      if (!Number.isFinite(ms) || ms < window.windowStartMs || ms >= window.windowEndMs) {
+        continue;
+      }
+
+      if (m.tipo === 'VENTA' || m.tipo === 'ABONO_CLIENTE') {
+        const isFavorTransfer = m.tipo === 'ABONO_CLIENTE' && m.medioPago === 'Saldo a Favor';
+        if (!isFavorTransfer) {
+          applyMovementAmount(m, 1);
+          movementsCount += 1;
+        }
+      } else if (m.tipo === 'SALDO_A_FAVOR' || m.tipo === 'AJUSTE_PEDIDO') {
+        applyMovementAmount(m, 1);
+        movementsCount += 1;
+      } else if (m.tipo === 'ANULACION') {
+        applyMovementAmount(m, -1);
+      }
+    }
+
+    for (const o of Array.isArray(orders) ? orders : []) {
+      if (!o?.fecha || o.estado === 'Anulado') continue;
+      const ms = new Date(o.fecha).getTime();
+      if (!Number.isFinite(ms) || ms < window.windowStartMs || ms >= window.windowEndMs) {
+        continue;
+      }
+      ordersCount += 1;
+      const pendingCredit = Math.max(0, Math.round(Number(o.saldoPendiente) || 0));
+      const appliedFavor = Math.max(0, Math.round(Number(o.saldoAFavorAplicado) || 0));
+      credito += pendingCredit;
+      saldoAFavorAplicado += appliedFavor;
+    }
+  }
+
+  const totalRecaudadoCaja = Math.max(0, efectivo + transferencia + datafono + otros);
+  const totalIngresos = Math.max(0, totalRecaudadoCaja + credito);
+  const reachedGoal = window.active && totalIngresos >= safeGoal;
+  const progressPct =
+    safeGoal > 0 ? Math.min(100, Math.round((totalIngresos / safeGoal) * 100)) : 0;
+
+  return {
+    window,
+    goalAmount: safeGoal,
+    totalIngresos,
+    totalRecaudadoCaja,
+    reachedGoal,
+    progressPct,
+    remainingAmount: Math.max(0, safeGoal - totalIngresos),
+    excessAmount: Math.max(0, totalIngresos - safeGoal),
+    breakdown: {
+      efectivo,
+      transferencia,
+      datafono,
+      credito,
+      otros,
+      saldoAFavorAplicado
+    },
+    ordersCount,
+    movementsCount
+  };
+};
+
+export const isDateKeyInRange = (dateKey, fromDate = '', toDate = '') => {
+  if (!dateKey || !/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return false;
+  if (fromDate && /^\d{4}-\d{2}-\d{2}$/.test(fromDate) && dateKey < fromDate) return false;
+  if (toDate && /^\d{4}-\d{2}-\d{2}$/.test(toDate) && dateKey > toDate) return false;
+  return true;
+};
+
+export const isIsoInDateRange = (isoString, fromDate = '', toDate = '') => {
+  if (!fromDate && !toDate) return true;
+  if (!isoString) return false;
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) return false;
+  return isDateKeyInRange(getBogotaDateKey(dt), fromDate, toDate);
+};
+
+const enumerateDateKeysBetween = (fromDate, toDate, maxDays = 93) => {
+  if (
+    !/^\d{4}-\d{2}-\d{2}$/.test(String(fromDate || '')) ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(String(toDate || '')) ||
+    fromDate > toDate
+  ) {
+    return [];
+  }
+  const keys = [];
+  let cur = fromDate;
+  while (cur <= toDate && keys.length < maxDays) {
+    keys.push(cur);
+    cur = addDaysToDateKey(cur, 1);
+  }
+  return keys;
+};
+
+export const resolveCourierRateFromSchedule = (parsedSchedule, config = {}) => {
+  const nightRate = Math.max(0, Math.round(Number(config?.tarifaTurnoNoche ?? 50000) || 0));
+  const dawnRate = Math.max(0, Math.round(Number(config?.tarifaTurnoMadrugada ?? 70000) || 0));
+  if (!parsedSchedule) return nightRate;
+  const startMinutes = Number(parsedSchedule.startMinutes) || 0;
+  if (startMinutes >= 0 && startMinutes < 360) {
+    return dawnRate;
+  }
+  return nightRate;
+};
+
+/**
+ * Compares scheduled shifts in `schedules` against actual started/ended shifts
+ * in `shifts` for a single collaborator (Domiciliario or Despachador) across a
+ * date range `[fromDate, toDate]`, returning estimated scheduled pay vs actual
+ * compliant pay and day-by-day audit entries.
+ */
+export const evaluateEmployeeScheduleVsActual = ({
+  employee,
+  role = 'DOMICILIARIO',
+  schedules = [],
+  shifts = [],
+  fromDate = '',
+  toDate = '',
+  config = {},
+  nowDate = new Date()
+} = {}) => {
+  if (!employee?.id) return null;
+  const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.now();
+  const todayKey = getBogotaDateKey(new Date(nowMs));
+  const defaultWeekStart = getScheduleWeekStart(new Date(nowMs));
+  const effectiveFrom = /^\d{4}-\d{2}-\d{2}$/.test(fromDate) ? fromDate : defaultWeekStart;
+  const effectiveTo = /^\d{4}-\d{2}-\d{2}$/.test(toDate)
+    ? toDate
+    : addDaysToDateKey(defaultWeekStart, 6);
+
+  const isDispatcher = role === 'DESPACHADOR';
+  const hourlyRate = Number.isFinite(Number(config?.tarifaHoraDespachador))
+    ? Number(config.tarifaHoraDespachador)
+    : DEFAULT_DISPATCHER_HOURLY_RATE;
+
+  const employeeShifts = (Array.isArray(shifts) ? shifts : []).filter((s) => {
+    if (!s || s.domiciliarioId !== employee.id) return false;
+    if (isDispatcher) return s.tipoTurno === DISPATCHER_SHIFT_TYPE;
+    return s.tipoTurno !== DISPATCHER_SHIFT_TYPE;
+  });
+
+  const shiftsByDateKey = new Map();
+  for (const s of employeeShifts) {
+    const dk =
+      s.fechaClave ||
+      (s.inicioAt ? getBogotaDateKey(new Date(s.inicioAt)) : '');
+    if (!dk) continue;
+    if (!isDateKeyInRange(dk, effectiveFrom, effectiveTo)) continue;
+    if (!shiftsByDateKey.has(dk)) shiftsByDateKey.set(dk, []);
+    shiftsByDateKey.get(dk).push(s);
+  }
+
+  const dateKeys = enumerateDateKeysBetween(effectiveFrom, effectiveTo);
+  const days = [];
+
+  let estimadoMallaTotal = 0;
+  let estimadoRealTotal = 0;
+  let horasProgramadasTotal = 0;
+  let horasPagablesTotal = 0;
+  let horasTrabajadasTotal = 0;
+  let diasProgramados = 0;
+  let cumplidosCount = 0;
+  let incompletosCount = 0;
+  let inasistenciasCount = 0;
+  let sinMallaCount = 0;
+  let enCursoCount = 0;
+  let activeShiftAudit = null;
+
+  for (const dateKey of dateKeys) {
+    const scheduleCell = findScheduledShiftForDate({
+      schedules,
+      uid: employee.id,
+      fechaClave: dateKey
+    });
+    const hasSchedule = Boolean(scheduleCell?.parsed);
+    const dayShifts = (shiftsByDateKey.get(dateKey) || []).sort(
+      (a, b) => new Date(a.inicioAt || 0) - new Date(b.inicioAt || 0)
+    );
+
+    if (!hasSchedule && dayShifts.length === 0) continue;
+
+    const scheduledHours = hasSchedule ? scheduleCell.parsed.durationHours : 0;
+    const scheduledPay = hasSchedule
+      ? isDispatcher
+        ? Math.round(scheduledHours * hourlyRate)
+        : resolveCourierRateFromSchedule(scheduleCell.parsed, config)
+      : 0;
+
+    if (hasSchedule) {
+      diasProgramados += 1;
+      estimadoMallaTotal += scheduledPay;
+      horasProgramadasTotal += scheduledHours;
+    }
+
+    if (dayShifts.length === 0) {
+      const isFuture = dateKey > todayKey || (scheduleCell.windowStartMs && nowMs < scheduleCell.windowStartMs);
+      const status = isFuture ? 'PROGRAMADO' : 'INASISTENCIA';
+      if (!isFuture) inasistenciasCount += 1;
+      days.push({
+        dateKey,
+        horarioProgramado: scheduleCell.rawValue || '',
+        windowStartMs: scheduleCell.windowStartMs ?? null,
+        windowEndMs: scheduleCell.windowEndMs ?? null,
+        shift: null,
+        estimadoMalla: scheduledPay,
+        estimadoReal: 0,
+        horasProgramadas: Math.round(scheduledHours * 100) / 100,
+        horasTrabajadas: 0,
+        horasPagables: 0,
+        minutosTarde: 0,
+        minutosSalidaAnticipada: 0,
+        estado: status
+      });
+      continue;
+    }
+
+    for (const shift of dayShifts) {
+      if (isDispatcher) {
+        const evalRes = evaluateDispatcherShift({
+          shift,
+          schedules,
+          hourlyRate,
+          nowDate
+        });
+        const realVal = evalRes.valorCalculado;
+        estimadoRealTotal += realVal;
+        horasTrabajadasTotal += evalRes.horasTrabajadas;
+        horasPagablesTotal += evalRes.horasPagables;
+
+        if (evalRes.cumplimiento === 'CUMPLIDO') cumplidosCount += 1;
+        else if (evalRes.cumplimiento === 'INCOMPLETO') incompletosCount += 1;
+        else if (evalRes.cumplimiento === 'EN_CURSO') {
+          enCursoCount += 1;
+          activeShiftAudit = {
+            shift,
+            windowEndMs: evalRes.windowEndMs,
+            horarioProgramado: evalRes.horarioProgramado
+          };
+        } else {
+          sinMallaCount += 1;
+        }
+
+        days.push({
+          dateKey,
+          horarioProgramado: evalRes.horarioProgramado || scheduleCell.rawValue || '',
+          windowStartMs: evalRes.windowStartMs ?? scheduleCell.windowStartMs ?? null,
+          windowEndMs: evalRes.windowEndMs ?? scheduleCell.windowEndMs ?? null,
+          shift,
+          estimadoMalla: hasSchedule ? scheduledPay : 0,
+          estimadoReal: realVal,
+          horasProgramadas: evalRes.horasProgramadas,
+          horasTrabajadas: evalRes.horasTrabajadas,
+          horasPagables: evalRes.horasPagables,
+          minutosTarde: evalRes.minutosTarde,
+          minutosSalidaAnticipada: evalRes.minutosSalidaAnticipada,
+          estado: evalRes.cumplimiento
+        });
+      } else {
+        const inicioMs = shift.inicioAt ? new Date(shift.inicioAt).getTime() : NaN;
+        const isActive = shift.estado === 'ACTIVO' || !shift.finAt;
+        const finMs = isActive ? nowMs : new Date(shift.finAt).getTime();
+        const workedMs =
+          Number.isFinite(inicioMs) && Number.isFinite(finMs) && finMs > inicioMs
+            ? finMs - inicioMs
+            : 0;
+        const horasTrabajadas = workedMs / 3600000;
+        const baseRate = Math.max(
+          0,
+          Math.round(Number(shift.valorTurno) || scheduledPay || 0)
+        );
+
+        let horasPagables = horasTrabajadas;
+        let minutosTarde = 0;
+        let minutosSalidaAnticipada = 0;
+        let estado = 'SIN_MALLA';
+        let estimadoReal = baseRate;
+
+        if (hasSchedule && scheduleCell.windowStartMs && scheduleCell.windowEndMs) {
+          const schedMs = Math.max(1, scheduleCell.windowEndMs - scheduleCell.windowStartMs);
+          const overlapStart = Math.max(inicioMs, scheduleCell.windowStartMs);
+          const overlapEnd = Math.min(finMs, scheduleCell.windowEndMs);
+          const overlapMs =
+            Number.isFinite(overlapStart) && Number.isFinite(overlapEnd) && overlapEnd > overlapStart
+              ? overlapEnd - overlapStart
+              : 0;
+          horasPagables = overlapMs / 3600000;
+          minutosTarde =
+            Number.isFinite(inicioMs) && inicioMs > scheduleCell.windowStartMs
+              ? Math.round((inicioMs - scheduleCell.windowStartMs) / 60000)
+              : 0;
+          minutosSalidaAnticipada =
+            !isActive && Number.isFinite(finMs) && finMs < scheduleCell.windowEndMs
+              ? Math.round((scheduleCell.windowEndMs - finMs) / 60000)
+              : 0;
+
+          if (isActive) {
+            estado = 'EN_CURSO';
+            enCursoCount += 1;
+            estimadoReal = Math.round(baseRate * Math.min(1, overlapMs / schedMs));
+            activeShiftAudit = {
+              shift,
+              windowEndMs: scheduleCell.windowEndMs,
+              horarioProgramado: scheduleCell.rawValue || ''
+            };
+          } else if (minutosTarde <= 5 && minutosSalidaAnticipada <= 5 && overlapMs / schedMs >= 0.97) {
+            estado = 'CUMPLIDO';
+            cumplidosCount += 1;
+            horasPagables = scheduledHours;
+            estimadoReal = baseRate;
+          } else {
+            estado = 'INCOMPLETO';
+            incompletosCount += 1;
+            estimadoReal = Math.round(baseRate * Math.min(1, overlapMs / schedMs));
+          }
+        } else if (isActive) {
+          estado = 'EN_CURSO';
+          enCursoCount += 1;
+          activeShiftAudit = {
+            shift,
+            windowEndMs: null,
+            horarioProgramado: ''
+          };
+        } else {
+          sinMallaCount += 1;
+        }
+
+        estimadoRealTotal += estimadoReal;
+        horasTrabajadasTotal += horasTrabajadas;
+        horasPagablesTotal += horasPagables;
+
+        days.push({
+          dateKey,
+          horarioProgramado: scheduleCell.rawValue || '',
+          windowStartMs: scheduleCell.windowStartMs ?? null,
+          windowEndMs: scheduleCell.windowEndMs ?? null,
+          shift,
+          estimadoMalla: hasSchedule ? scheduledPay : 0,
+          estimadoReal,
+          horasProgramadas: Math.round(scheduledHours * 100) / 100,
+          horasTrabajadas: Math.round(horasTrabajadas * 100) / 100,
+          horasPagables: Math.round(horasPagables * 100) / 100,
+          minutosTarde,
+          minutosSalidaAnticipada,
+          estado
+        });
+      }
+    }
+  }
+
+  const porcentajeCumplimiento =
+    estimadoMallaTotal > 0
+      ? Math.min(100, Math.round((estimadoRealTotal / estimadoMallaTotal) * 100))
+      : days.length > 0
+        ? 100
+        : 0;
+
+  return {
+    employee,
+    role,
+    fromDate: effectiveFrom,
+    toDate: effectiveTo,
+    estimadoMallaTotal,
+    estimadoRealTotal,
+    diferenciaTotal: estimadoRealTotal - estimadoMallaTotal,
+    porcentajeCumplimiento,
+    horasProgramadasTotal: Math.round(horasProgramadasTotal * 100) / 100,
+    horasPagablesTotal: Math.round(horasPagablesTotal * 100) / 100,
+    horasTrabajadasTotal: Math.round(horasTrabajadasTotal * 100) / 100,
+    diasProgramados,
+    cumplidosCount,
+    incompletosCount,
+    inasistenciasCount,
+    sinMallaCount,
+    enCursoCount,
+    activeShiftAudit,
+    days
+  };
+};
+
+export const QUICK_NOTE_TYPES = [
+  { id: 'DESPACHO', label: 'Despacho / Entrega' },
+  { id: 'INGRESO', label: 'Ingreso / Abono' },
+  { id: 'GASTO', label: 'Gasto / Salida' },
+  { id: 'COMPRA', label: 'Compra / Inventario' }
+];
+
+export const BULK_DISPATCH_TEMPLATE_HEADERS = [
+  'grupo',
+  'cliente',
+  'telefono',
+  'direccion',
+  'ubicacionUrl',
+  'producto',
+  'cantidad',
+  'precioUnitario',
+  'domiciliario',
+  'domicilioCosto',
+  'medioPago',
+  'descuento',
+  'motivoDescuento',
+  'estado',
+  'fecha',
+  'observaciones'
+];
+
+/**
+ * Converts Quick Notes into objects matching `BULK_DISPATCH_TEMPLATE_HEADERS`,
+ * ready both for downloading as Excel/CSV and for direct preloading inside
+ * BulkDispatchImportModal.
+ */
+export const convertQuickNotesToBulkRows = (notes = []) => {
+  return (Array.isArray(notes) ? notes : [])
+    .filter((n) => n && typeof n === 'object')
+    .map((n) => {
+      const dateKey = n.fecha ? getBogotaDateKey(new Date(n.fecha)) : getBogotaDateKey();
+      const typeTag = n.tipo && n.tipo !== 'DESPACHO' ? `[${n.tipo}] ` : '';
+      const obsParts = [
+        typeTag ? `${typeTag}${n.texto || ''}`.trim() : String(n.texto || '').trim(),
+        n.observaciones ? String(n.observaciones).trim() : '',
+        n.creadoPor ? `Nota de ${n.creadoPor}` : ''
+      ].filter(Boolean);
+
+      return {
+        grupo: '',
+        cliente: String(n.cliente || '').trim(),
+        telefono: String(n.telefono || '').trim(),
+        direccion: String(n.direccion || '').trim(),
+        ubicacionUrl: String(n.ubicacionUrl || '').trim(),
+        producto: String(n.producto || '').trim(),
+        cantidad: n.cantidad !== undefined && n.cantidad !== null && n.cantidad !== '' ? n.cantidad : 1,
+        precioUnitario:
+          n.precioUnitario !== undefined && n.precioUnitario !== null && n.precioUnitario !== ''
+            ? n.precioUnitario
+            : '',
+        domiciliario: String(n.domiciliario || '').trim(),
+        domicilioCosto:
+          n.domicilioCosto !== undefined && n.domicilioCosto !== null && n.domicilioCosto !== ''
+            ? n.domicilioCosto
+            : 0,
+        medioPago: String(n.medioPago || 'Efectivo').trim() || 'Efectivo',
+        descuento: 0,
+        motivoDescuento: '',
+        estado: String(n.estadoPedido || 'Pendiente').trim() || 'Pendiente',
+        fecha: dateKey,
+        observaciones: obsParts.join(' · ').slice(0, 500)
+      };
+    });
+};
+
+
 
 
 

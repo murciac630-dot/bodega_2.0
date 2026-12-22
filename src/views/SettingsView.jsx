@@ -3,6 +3,7 @@ import { Clock, Crosshair, MapPin, ShieldCheck } from 'lucide-react';
 import { setDoc } from 'firebase/firestore';
 import { getDocRef } from '../firebase';
 import {
+  DEFAULT_DAILY_SALES_GOAL,
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
@@ -24,6 +25,9 @@ export default function SettingsView({ config, activeOperator, showToast }) {
   );
   const [tarifaHoraDespachador, setTarifaHoraDespachador] = useState(
     config.tarifaHoraDespachador ?? DEFAULT_DISPATCHER_HOURLY_RATE
+  );
+  const [metaVentasDiaria, setMetaVentasDiaria] = useState(
+    config.metaVentasDiaria ?? DEFAULT_DAILY_SALES_GOAL
   );
   const [nitBodega, setNitBodega] = useState(config.nitBodega || '');
   const [telefonoBodega, setTelefonoBodega] = useState(config.telefonoBodega || '');
@@ -49,6 +53,7 @@ export default function SettingsView({ config, activeOperator, showToast }) {
     setTarifaTurnoNoche(config.tarifaTurnoNoche ?? 50000);
     setTarifaTurnoMadrugada(config.tarifaTurnoMadrugada ?? 70000);
     setTarifaHoraDespachador(config.tarifaHoraDespachador ?? DEFAULT_DISPATCHER_HOURLY_RATE);
+    setMetaVentasDiaria(config.metaVentasDiaria ?? DEFAULT_DAILY_SALES_GOAL);
     setNitBodega(config.nitBodega || '');
     setTelefonoBodega(config.telefonoBodega || '');
     setDireccionBodega(config.direccionBodega || DEFAULT_DISPATCH_CENTER.direccion);
@@ -96,6 +101,10 @@ export default function SettingsView({ config, activeOperator, showToast }) {
     const noche = Math.max(0, Math.round(Number(tarifaTurnoNoche) || 0));
     const madrugada = Math.max(0, Math.round(Number(tarifaTurnoMadrugada) || 0));
     const horaDespachador = Math.max(0, Math.round(Number(tarifaHoraDespachador) || 0));
+    const metaDiaria = Math.max(
+      0,
+      Math.round(Number(metaVentasDiaria) || DEFAULT_DAILY_SALES_GOAL)
+    );
     const radio = Math.round(
       Math.min(5000, Math.max(20, Number(radioCentroDespachoMetros) || DEFAULT_DISPATCH_CENTER.radioMetros))
     );
@@ -113,6 +122,7 @@ export default function SettingsView({ config, activeOperator, showToast }) {
         tarifaTurnoNoche: noche,
         tarifaTurnoMadrugada: madrugada,
         tarifaHoraDespachador: horaDespachador,
+        metaVentasDiaria: metaDiaria,
         nitBodega: nitBodega.trim(),
         telefonoBodega: telefonoBodega.trim(),
         direccionBodega: cleanDir,
@@ -184,6 +194,23 @@ export default function SettingsView({ config, activeOperator, showToast }) {
               onChange={(e) => setPctOp(Number(e.target.value))}
               className="w-full accent-orange-500"
             />
+          </div>
+          <div>
+            <label className="text-xs font-semibold text-emerald-300 block mb-1">
+              Meta mínima diaria de ventas / ingresos (COP · jornada 24 h desde 8:00 a. m.)
+            </label>
+            <input
+              type="number"
+              inputMode="numeric"
+              min="0"
+              step="10000"
+              value={metaVentasDiaria}
+              onChange={(e) => setMetaVentasDiaria(e.target.value)}
+              className="w-full p-2.5 bg-[#161a38] border border-emerald-500/35 rounded-xl text-sm text-white"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Activa desde el 22/12/2026 a las 8:00 a. m. Al superar este valor en una jornada de 24 horas (sumando todos los medios de pago), se notifica al Administrador.
+            </p>
           </div>
         </div>
 

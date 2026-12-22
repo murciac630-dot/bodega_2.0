@@ -8,6 +8,7 @@ import {
   MapPin,
   Percent,
   Plus,
+  RotateCcw,
   Search,
   Trash2,
   UserPlus,
@@ -102,6 +103,95 @@ export default function DispatchPOSView({
     () => clients.find((c) => c.id === selectedClientId) || null,
     [clients, selectedClientId]
   );
+
+  const lastClientOrder = useMemo(() => {
+    if (!selectedClient?.id) return null;
+    const clientOrders = (Array.isArray(orders) ? orders : [])
+      .filter(
+        (o) =>
+          o &&
+          o.clienteId === selectedClient.id &&
+          o.estado !== 'Anulado' &&
+          Array.isArray(o.items) &&
+          o.items.length > 0
+      )
+      .sort((a, b) => new Date(b.fecha || 0) - new Date(a.fecha || 0));
+    return clientOrders[0] || null;
+  }, [selectedClient, orders]);
+
+  const handleRepeatLastOrder = () => {
+    if (!lastClientOrder || !Array.isArray(lastClientOrder.items)) return;
+    const loadedItems = [];
+    const skippedNames = [];
+    const adjustedNames = [];
+
+    for (const oldItem of lastClientOrder.items) {
+      if (!oldItem) continue;
+      const desiredQty = roundQuantity(Number(oldItem.cantidad) || 0);
+      if (desiredQty <= 0) continue;
+
+      if (oldItem.esManual) {
+        loadedItems.push({
+          productId: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          sku: 'MANUAL',
+          nombre: oldItem.nombre || 'Producto manual',
+          precio: Math.max(0, Math.round(Number(oldItem.precio) || 0)),
+          costo: Math.max(0, Math.round(Number(oldItem.costo) || 0)),
+          cantidad: desiredQty,
+          stockMax: 999999,
+          esManual: true
+        });
+        continue;
+      }
+
+      const liveProd = productsById.get(oldItem.productId);
+      if (!liveProd || liveProd.activo === false) {
+        skippedNames.push(oldItem.nombre || oldItem.sku || 'Producto');
+        continue;
+      }
+      const liveStock = roundQuantity(Number(liveProd.stock) || 0);
+      if (liveStock <= 0) {
+        skippedNames.push(`${liveProd.nombre} (sin stock)`);
+        continue;
+      }
+      const qtyToUse = Math.min(desiredQty, liveStock);
+      if (qtyToUse < desiredQty) {
+        adjustedNames.push(`${liveProd.nombre} (${formatQuantity(qtyToUse)}/${formatQuantity(desiredQty)})`);
+      }
+      loadedItems.push({
+        productId: liveProd.id,
+        sku: liveProd.sku || '',
+        nombre: liveProd.nombre,
+        precio: Math.max(0, Math.round(Number(liveProd.precio) || 0)),
+        costo: Math.max(0, Math.round(Number(liveProd.costo) || 0)),
+        cantidad: qtyToUse,
+        stockMax: liveStock,
+        esManual: false
+      });
+    }
+
+    if (loadedItems.length === 0) {
+      return showToast(
+        'Ningún producto del último pedido tiene stock disponible actualmente.',
+        'warning'
+      );
+    }
+
+    setCart(loadedItems);
+    if (Number(lastClientOrder.domicilioCosto) > 0 && Number(domicilioCosto) === 0) {
+      setDomicilioCosto(Number(lastClientOrder.domicilioCosto));
+    }
+
+    const notes = [];
+    if (adjustedNames.length > 0) notes.push(`ajustados por stock: ${adjustedNames.join(', ')}`);
+    if (skippedNames.length > 0) notes.push(`omitidos: ${skippedNames.join(', ')}`);
+    showToast(
+      notes.length > 0
+        ? `Pedido ${lastClientOrder.consecutivo} cargado (${notes.join(' · ')})`
+        : `Último pedido ${lastClientOrder.consecutivo} cargado (${loadedItems.length} ${loadedItems.length === 1 ? 'ítem' : 'ítems'})`,
+      notes.length > 0 ? 'warning' : 'success'
+    );
+  };
 
   const domiciliariosList = useMemo(
     () =>
@@ -1246,6 +1336,26 @@ export default function DispatchPOSView({
                     {savingManualClient ? 'Guardando...' : 'Guardar cliente'}
                   </button>
                 </div>
+              </div>
+            )}
+            {selectedClient && lastClientOrder && (
+              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 bg-purple-500/10 border border-purple-500/30 rounded-xl px-3 py-2 text-xs">
+                <span className="text-purple-100 truncate">
+                  Último pedido:{' '}
+                  <strong className="font-mono text-purple-300">
+                    {lastClientOrder.consecutivo}
+                  </strong>{' '}
+                  ({lastClientOrder.items.length}{' '}
+                  {lastClientOrder.items.length === 1 ? 'producto' : 'productos'} ·{' '}
+                  {formatCOP(lastClientOrder.total)})
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRepeatLastOrder}
+                  className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold transition"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" /> Repetir último pedido
+                </button>
               </div>
             )}
             {selectedClient && (Number(selectedClient.saldoCxC) || 0) > 0 && (() => {

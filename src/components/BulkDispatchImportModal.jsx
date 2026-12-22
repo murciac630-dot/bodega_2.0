@@ -53,7 +53,10 @@ export default function BulkDispatchImportModal({
   orders = [],
   config = {},
   activeOperator,
-  showToast
+  showToast,
+  initialRawRows = null,
+  initialSourceLabel = '',
+  onImportComplete = null
 }) {
   const isAdmin = activeOperator?.rol === 'Administrador';
   const [fileName, setFileName] = useState('');
@@ -66,14 +69,19 @@ export default function BulkDispatchImportModal({
 
   useEffect(() => {
     if (!isOpen) return;
-    setFileName('');
-    setRawRows([]);
+    if (Array.isArray(initialRawRows) && initialRawRows.length > 0) {
+      setFileName(initialSourceLabel || `Notas Rápidas (${initialRawRows.length} filas)`);
+      setRawRows(initialRawRows);
+    } else {
+      setFileName('');
+      setRawRows([]);
+    }
     setDefaultStatusMode('AUTO');
     setUsarSaldoAFavor(false);
     setImporting(false);
     setProgress({ current: 0, total: 0 });
     setImportResult(null);
-  }, [isOpen]);
+  }, [isOpen, initialRawRows, initialSourceLabel]);
 
   const sampleTemplateRows = useMemo(() => {
     const activeProds = products.filter((p) => p && p.activo !== false && (Number(p.stock) || 0) > 0);
@@ -491,6 +499,13 @@ export default function BulkDispatchImportModal({
       }
 
       if (runtimeFailures.length === 0) {
+        if (typeof onImportComplete === 'function' && createdCount > 0) {
+          try {
+            await onImportComplete({ createdCount, totalImportedAmount, runtimeFailures });
+          } catch (cbErr) {
+            console.error('Error en onImportComplete:', cbErr);
+          }
+        }
         showToast(
           `Carga masiva completada: ${createdCount} ${createdCount === 1 ? 'despacho registrado' : 'despachos registrados'} (${formatCOP(totalImportedAmount)})`
         );

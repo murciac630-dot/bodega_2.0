@@ -1,10 +1,12 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Calendar,
   CheckCircle2,
   ClipboardList,
   Clock,
   Download,
+  Filter,
   HandCoins,
   Plus,
   Power,
@@ -15,11 +17,13 @@ import {
 } from 'lucide-react';
 import { addDoc, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/firestore';
 import PayrollAdvanceModal from '../components/PayrollAdvanceModal';
+import PayrollCompliancePanel from '../components/PayrollCompliancePanel';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   DEFAULT_DISPATCHER_HOURLY_RATE,
   SHIFT_TYPES,
+  addDaysToDateKey,
   buildCsvContent,
   calculateCourierSettlement,
   calculateDispatcherSettlement,
@@ -31,6 +35,8 @@ import {
   getBogotaDateKey,
   getPayrollAdvancePendingBalance,
   getPendingPayrollAdvances,
+  getScheduleWeekStart,
+  isIsoInDateRange,
   isPayrollAdvanceMovement,
   isShiftPastAssignedSchedule,
   nextConsecutivo,
@@ -74,9 +80,47 @@ export default function CourierPayrollView({
   const [confirmExcludeOrder, setConfirmExcludeOrder] = useState(null);
   const [busy, setBusy] = useState(false);
 
+  // Unified Date Range & Employee History Filter
+  const [filterFromDate, setFilterFromDate] = useState('');
+  const [filterToDate, setFilterToDate] = useState('');
+  const [filterEmployeeId, setFilterEmployeeId] = useState('');
+
+  const applyDatePreset = (preset) => {
+    const today = getBogotaDateKey();
+    if (preset === 'HOY') {
+      setFilterFromDate(today);
+      setFilterToDate(today);
+    } else if (preset === 'SEMANA') {
+      const start = getScheduleWeekStart(new Date());
+      setFilterFromDate(start);
+      setFilterToDate(addDaysToDateKey(start, 6));
+    } else if (preset === '15D') {
+      setFilterFromDate(addDaysToDateKey(today, -14));
+      setFilterToDate(today);
+    } else if (preset === 'MES') {
+      setFilterFromDate(`${today.slice(0, 7)}-01`);
+      setFilterToDate(today);
+    } else {
+      setFilterFromDate('');
+      setFilterToDate('');
+    }
+  };
+
+  const hasDateFilter = Boolean(filterFromDate || filterToDate);
+
   const courierSettlements = useMemo(
     () => settlements.filter((s) => s.tipoLiquidacion !== 'DESPACHADOR'),
     [settlements]
+  );
+
+  const filteredCourierSettlements = useMemo(
+    () =>
+      courierSettlements.filter((s) => {
+        if (filterEmployeeId && s.domiciliarioId !== filterEmployeeId) return false;
+        if (!isIsoInDateRange(s.fecha, filterFromDate, filterToDate)) return false;
+        return true;
+      }),
+    [courierSettlements, filterEmployeeId, filterFromDate, filterToDate]
   );
 
   const payrollAdvances = useMemo(
@@ -87,9 +131,36 @@ export default function CourierPayrollView({
     [movements]
   );
 
+  const filteredPayrollAdvances = useMemo(
+    () =>
+      payrollAdvances.filter((adv) => {
+        if (filterEmployeeId && adv.empleadoId !== filterEmployeeId) return false;
+        if (!isIsoInDateRange(adv.fecha, filterFromDate, filterToDate)) return false;
+        return true;
+      }),
+    [payrollAdvances, filterEmployeeId, filterFromDate, filterToDate]
+  );
+
+  const allPayrollEmployees = useMemo(
+    () =>
+      staff
+        .filter(
+          (m) =>
+            m.uid === m.id &&
+            (staffHasRole(m, 'Domiciliario') || staffHasRole(m, 'Despachador'))
+        )
+        .sort((a, b) => String(a.nombre || '').localeCompare(String(b.nombre || ''), 'es')),
+    [staff]
+  );
+
   const couriers = useMemo(
     () => staff.filter((member) => staffHasRole(member, 'Domiciliario') && member.uid === member.id),
     [staff]
+  );
+
+  const visibleCouriers = useMemo(
+    () => (filterEmployeeId ? couriers.filter((c) => c.id === filterEmployeeId) : couriers),
+    [couriers, filterEmployeeId]
   );
 
   const courierSummaries = useMemo(() => {
@@ -168,7 +239,7 @@ export default function CourierPayrollView({
       totalDomiciliosPendientes += item.totalDomiciliosRegulares;
       totalDomisExtraPendientes += item.totalDomisExtra;
     }
-    const totalLiquidadoHistorico = courierSettlements.reduce(
+    const totalLiquidadoHistorico = filteredCourierSettlements.reduce(
       (sum, s) => sum + (Number(s.totalPagar) || 0) + (Number(s.totalAdelantos) || 0),
       0
     );
@@ -181,7 +252,56 @@ export default function CourierPayrollView({
       totalDomisExtraPendientes,
       totalLiquidadoHistorico
     };
-  }, [courierSummaries, courierSettlements]);
+  }, [courierSummaries, filteredCourierSettlements]);
+
+  const visibleCourierSummaries = useMemo(
+    () =>
+      filterEmployeeId
+        ? courierSummaries.filter((s) => s.courier.id === filterEmployeeId)
+        : courierSummaries,
+    [courierSummaries, filterEmployeeId]
+  );
+
+  const handleQuickCloseShiftToSchedule = async (shift, windowEndMs, horarioProgramado) => {
+    if (!shift?.id || !windowEndMs) return;
+    setBusy(true);
+    try {
+      const endIso = new Date(windowEndMs).toISOString();
+      await updateDoc(getDocRef('shifts', shift.id), {
+        estado: 'FINALIZADO',
+        finAt: endIso,
+        finalizadoPorAdmin: true,
+        finalizadoPor: activeOperator.nombre
+      });
+      if (shift.domiciliarioId && shift.tipoTurno !== 'DESPACHADOR_HORAS') {
+        try {
+          await updateDoc(getDocRef('courierLocations', shift.domiciliarioId), {
+            active: false,
+            shiftId: null,
+            updatedAt: new Date().toISOString()
+          });
+        } catch (locErr) {
+          if (locErr?.code !== 'not-found') {
+            console.warn('No se pudo desactivar GPS tras cerrar turno según malla:', locErr);
+          }
+        }
+      }
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'FIN_TURNO_ADMIN',
+        categoria: 'NOMINA',
+        descripcion: `Turno de ${shift.domiciliarioNombre} cerrado según malla (${horarioProgramado || formatDateTime(endIso)})`,
+        referenciaId: shift.id,
+        config
+      });
+      showToast(`Turno de ${shift.domiciliarioNombre} cerrado según fin de malla`);
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'No fue posible cerrar el turno según malla'), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const openAdvanceModal = (employeeId = '', rolNomina = '') => {
     const defaultRole =
@@ -687,7 +807,7 @@ export default function CourierPayrollView({
       'Notas',
       'Liquidado Por'
     ];
-    const rows = courierSettlements.map((s) => [
+    const rows = filteredCourierSettlements.map((s) => [
       s.consecutivo || s.id,
       s.tipoLiquidacion === 'DOMI_EXTRA' ? 'Domi Extra (Diario)' : 'Semanal (Turnos + Domis)',
       formatDateTime(s.fecha),
@@ -765,6 +885,74 @@ export default function CourierPayrollView({
         </div>
       </div>
 
+      {/* Unified Date Range & Employee Filter Bar */}
+      <div className="bg-[#0f1229] rounded-2xl border border-purple-500/25 p-4 space-y-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs font-bold text-purple-200">
+            <Filter className="w-4 h-4 text-orange-400 shrink-0" />
+            <span>Filtro de Fechas y Colaborador (Historial, Abonos y Auditoría Malla)</span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {[
+              { id: 'HOY', label: 'Hoy' },
+              { id: 'SEMANA', label: 'Esta semana' },
+              { id: '15D', label: 'Últimos 15 días' },
+              { id: 'MES', label: 'Este mes' },
+              { id: 'TODO', label: 'Todo' }
+            ].map((p) => (
+              <button
+                key={p.id}
+                type="button"
+                onClick={() => applyDatePreset(p.id)}
+                className="px-2.5 py-1 rounded-lg bg-[#161a38] hover:bg-purple-600/30 border border-purple-500/25 text-[11px] font-bold text-slate-200 transition"
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1 flex items-center gap-1">
+              <Calendar className="w-3 h-3" /> Desde
+            </label>
+            <input
+              type="date"
+              value={filterFromDate}
+              onChange={(e) => setFilterFromDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-[#161a38] border border-purple-500/25 text-white outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1 flex items-center gap-1">
+              <Calendar className="w-3 h-3" /> Hasta
+            </label>
+            <input
+              type="date"
+              value={filterToDate}
+              onChange={(e) => setFilterToDate(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-[#161a38] border border-purple-500/25 text-white outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-[11px] text-slate-400 mb-1">Colaborador</label>
+            <select
+              value={filterEmployeeId}
+              onChange={(e) => setFilterEmployeeId(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl bg-[#161a38] border border-purple-500/25 text-white outline-none"
+            >
+              <option value="">Todos los colaboradores</option>
+              {allPayrollEmployees.map((emp) => (
+                <option key={emp.id} value={emp.id}>
+                  {emp.nombre}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+      </div>
+
       {payrollTab === 'despachadores' ? (
         <DispatcherPayrollSection
           staff={staff}
@@ -777,6 +965,10 @@ export default function CourierPayrollView({
           showToast={showToast}
           onOpenAdvanceModal={openAdvanceModal}
           onRequestDeleteAdvance={setConfirmDeleteAdvance}
+          fromDate={filterFromDate}
+          toDate={filterToDate}
+          filterEmployeeId={filterEmployeeId}
+          onQuickCloseShiftToSchedule={handleQuickCloseShiftToSchedule}
         />
       ) : (
         <>
@@ -807,21 +999,33 @@ export default function CourierPayrollView({
               accent="indigo"
             />
             <KpiCard
-              title="Total Liquidado Histórico"
+              title={hasDateFilter ? 'Liquidado en Período' : 'Total Liquidado Histórico'}
               value={formatCOP(totals.totalLiquidadoHistorico)}
-              subtitle={`${courierSettlements.length} liquidaciones registradas`}
+              subtitle={`${filteredCourierSettlements.length} liquidaciones${hasDateFilter ? ' en rango' : ' registradas'}`}
               icon={CheckCircle2}
               accent="emerald"
             />
           </div>
 
+          <PayrollCompliancePanel
+            role="DOMICILIARIO"
+            employees={visibleCouriers}
+            schedules={schedules}
+            shifts={shifts}
+            fromDate={filterFromDate}
+            toDate={filterToDate}
+            config={config}
+            onQuickCloseShiftToSchedule={handleQuickCloseShiftToSchedule}
+            busy={busy}
+          />
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {courierSummaries.length === 0 ? (
+        {visibleCourierSummaries.length === 0 ? (
           <div className="lg:col-span-2 bg-[#0f1229] p-8 rounded-2xl border border-purple-500/20 text-center text-sm text-slate-400">
-            No hay usuarios con rol Domiciliario registrados.
+            No hay usuarios con rol Domiciliario para este filtro.
           </div>
         ) : (
-          courierSummaries.map((summary) => {
+          visibleCourierSummaries.map((summary) => {
             const {
               courier,
               activeShift,
@@ -1228,9 +1432,10 @@ export default function CourierPayrollView({
       <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-bold text-white">
-            Historial de Liquidaciones · Domiciliarios ({courierSettlements.length})
+            Historial de Liquidaciones · Domiciliarios ({filteredCourierSettlements.length}
+            {hasDateFilter || filterEmployeeId ? ` de ${courierSettlements.length}` : ''})
           </h3>
-          {courierSettlements.length > 0 && (
+          {filteredCourierSettlements.length > 0 && (
             <button
               type="button"
               onClick={handleExportSettlementsCSV}
@@ -1253,14 +1458,16 @@ export default function CourierPayrollView({
               </tr>
             </thead>
             <tbody className="divide-y divide-purple-500/10">
-              {courierSettlements.length === 0 ? (
+              {filteredCourierSettlements.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-6 text-center text-slate-500">
-                    Aún no hay liquidaciones registradas.
+                    {hasDateFilter || filterEmployeeId
+                      ? 'No hay liquidaciones para el filtro seleccionado.'
+                      : 'Aún no hay liquidaciones registradas.'}
                   </td>
                 </tr>
               ) : (
-                courierSettlements.map((s) => (
+                filteredCourierSettlements.map((s) => (
                   <tr key={s.id} className="hover:bg-[#161a38]/50">
                     <td className="p-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
@@ -1317,7 +1524,8 @@ export default function CourierPayrollView({
           <div>
             <h3 className="font-bold text-white flex items-center gap-2">
               <HandCoins className="w-4 h-4 text-emerald-400" />
-              Abonos y Adelantos de Nómina ({payrollAdvances.length})
+              Abonos y Adelantos de Nómina ({filteredPayrollAdvances.length}
+              {hasDateFilter || filterEmployeeId ? ` de ${payrollAdvances.length}` : ''})
             </h3>
             <p className="text-xs text-slate-400">
               Todos los abonos o adelantos entregados a empleados (se descuentan automáticamente en su liquidación).
@@ -1346,14 +1554,16 @@ export default function CourierPayrollView({
               </tr>
             </thead>
             <tbody className="divide-y divide-purple-500/10">
-              {payrollAdvances.length === 0 ? (
+              {filteredPayrollAdvances.length === 0 ? (
                 <tr>
                   <td colSpan={7} className="p-6 text-center text-slate-500">
-                    Aún no hay abonos ni adelantos de nómina registrados.
+                    {hasDateFilter || filterEmployeeId
+                      ? 'No hay abonos ni adelantos para el filtro seleccionado.'
+                      : 'Aún no hay abonos ni adelantos de nómina registrados.'}
                   </td>
                 </tr>
               ) : (
-                payrollAdvances.map((adv) => {
+                filteredPayrollAdvances.map((adv) => {
                   const pendingVal = getPayrollAdvancePendingBalance(adv);
                   const originalVal = Math.max(0, Math.round(Number(adv.monto) || 0));
                   const appliedVal = Math.max(0, originalVal - pendingVal);

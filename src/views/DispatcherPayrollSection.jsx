@@ -13,6 +13,7 @@ import {
   Wallet
 } from 'lucide-react';
 import { addDoc, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/firestore';
+import PayrollCompliancePanel from '../components/PayrollCompliancePanel';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
@@ -31,6 +32,7 @@ import {
   getBogotaDateKey,
   getPayrollAdvancePendingBalance,
   getPendingPayrollAdvances,
+  isIsoInDateRange,
   nextConsecutivo,
   staffHasRole
 } from '../utils';
@@ -105,7 +107,11 @@ export default function DispatcherPayrollSection({
   activeOperator,
   showToast,
   onOpenAdvanceModal,
-  onRequestDeleteAdvance
+  onRequestDeleteAdvance,
+  fromDate = '',
+  toDate = '',
+  filterEmployeeId = '',
+  onQuickCloseShiftToSchedule
 }) {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [manualModalDispatcher, setManualModalDispatcher] = useState(null);
@@ -140,9 +146,26 @@ export default function DispatcherPayrollSection({
     [staff]
   );
 
+  const visibleDispatchers = useMemo(
+    () => (filterEmployeeId ? dispatchers.filter((d) => d.id === filterEmployeeId) : dispatchers),
+    [dispatchers, filterEmployeeId]
+  );
+
+  const hasDateFilter = Boolean(fromDate || toDate);
+
   const dispatcherSettlements = useMemo(
     () => settlements.filter((s) => s.tipoLiquidacion === 'DESPACHADOR'),
     [settlements]
+  );
+
+  const filteredDispatcherSettlements = useMemo(
+    () =>
+      dispatcherSettlements.filter((s) => {
+        if (filterEmployeeId && s.domiciliarioId !== filterEmployeeId) return false;
+        if (!isIsoInDateRange(s.fecha, fromDate, toDate)) return false;
+        return true;
+      }),
+    [dispatcherSettlements, filterEmployeeId, fromDate, toDate]
   );
 
   const dispatcherSummaries = useMemo(() => {
@@ -205,7 +228,7 @@ export default function DispatcherPayrollSection({
       totalSinMalla += item.sinMallaCount;
       totalEnCurso += item.enCursoCount;
     }
-    const totalLiquidadoHistorico = dispatcherSettlements.reduce(
+    const totalLiquidadoHistorico = filteredDispatcherSettlements.reduce(
       (sum, s) => sum + (Number(s.totalPagar) || 0) + (Number(s.totalAdelantos) || 0),
       0
     );
@@ -222,7 +245,15 @@ export default function DispatcherPayrollSection({
       totalEnCurso,
       totalLiquidadoHistorico
     };
-  }, [dispatcherSummaries, dispatcherSettlements]);
+  }, [dispatcherSummaries, filteredDispatcherSettlements]);
+
+  const visibleDispatcherSummaries = useMemo(
+    () =>
+      filterEmployeeId
+        ? dispatcherSummaries.filter((s) => s.dispatcher.id === filterEmployeeId)
+        : dispatcherSummaries,
+    [dispatcherSummaries, filterEmployeeId]
+  );
 
   const applyScheduleDefaultsForManual = (dispatcher, dateKey) => {
     const match = findScheduledShiftForDate({
@@ -602,7 +633,7 @@ export default function DispatcherPayrollSection({
       'Notas',
       'Liquidado Por'
     ];
-    const rows = dispatcherSettlements.map((s) => [
+    const rows = filteredDispatcherSettlements.map((s) => [
       s.consecutivo || s.id,
       formatDateTime(s.fecha),
       s.domiciliarioNombre || '',
@@ -672,21 +703,33 @@ export default function DispatcherPayrollSection({
           accent="indigo"
         />
         <KpiCard
-          title="Total Liquidado Histórico"
+          title={hasDateFilter ? 'Liquidado en Período' : 'Total Liquidado Histórico'}
           value={formatCOP(totals.totalLiquidadoHistorico)}
-          subtitle={`${dispatcherSettlements.length} liquidaciones registradas`}
+          subtitle={`${filteredDispatcherSettlements.length} liquidaciones${hasDateFilter ? ' en rango' : ' registradas'}`}
           icon={CheckCircle2}
           accent="emerald"
         />
       </div>
 
+      <PayrollCompliancePanel
+        role="DESPACHADOR"
+        employees={visibleDispatchers}
+        schedules={schedules}
+        shifts={shifts}
+        fromDate={fromDate}
+        toDate={toDate}
+        config={config}
+        onQuickCloseShiftToSchedule={onQuickCloseShiftToSchedule}
+        busy={busy}
+      />
+
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-        {dispatcherSummaries.length === 0 ? (
+        {visibleDispatcherSummaries.length === 0 ? (
           <div className="lg:col-span-2 bg-[#0f1229] p-8 rounded-2xl border border-purple-500/20 text-center text-sm text-slate-400">
-            No hay usuarios con rol Despachador registrados.
+            No hay usuarios con rol Despachador para este filtro.
           </div>
         ) : (
-          dispatcherSummaries.map((summary) => {
+          visibleDispatcherSummaries.map((summary) => {
             const {
               dispatcher,
               activeEval,
@@ -973,9 +1016,10 @@ export default function DispatcherPayrollSection({
       <div className="bg-[#0f1229] rounded-2xl border border-purple-500/20 p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h3 className="font-bold text-white">
-            Historial de Liquidaciones · Despachadores ({dispatcherSettlements.length})
+            Historial de Liquidaciones · Despachadores ({filteredDispatcherSettlements.length}
+            {hasDateFilter || filterEmployeeId ? ` de ${dispatcherSettlements.length}` : ''})
           </h3>
-          {dispatcherSettlements.length > 0 && (
+          {filteredDispatcherSettlements.length > 0 && (
             <button
               type="button"
               onClick={handleExportCSV}
@@ -998,14 +1042,16 @@ export default function DispatcherPayrollSection({
               </tr>
             </thead>
             <tbody className="divide-y divide-purple-500/10">
-              {dispatcherSettlements.length === 0 ? (
+              {filteredDispatcherSettlements.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="p-6 text-center text-slate-500">
-                    Aún no hay liquidaciones de despachadores registradas.
+                    {hasDateFilter || filterEmployeeId
+                      ? 'No hay liquidaciones para el filtro seleccionado.'
+                      : 'Aún no hay liquidaciones de despachadores registradas.'}
                   </td>
                 </tr>
               ) : (
-                dispatcherSettlements.map((s) => (
+                filteredDispatcherSettlements.map((s) => (
                   <tr key={s.id} className="hover:bg-[#161a38]/50">
                     <td className="p-3 whitespace-nowrap">
                       <div className="flex items-center gap-1.5">

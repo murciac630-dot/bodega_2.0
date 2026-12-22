@@ -128,6 +128,7 @@ service cloud.firestore {
           && d.get('porcentajeUtilidad', -1) == 100 - d.porcentajeOperativo
           && validStringLength(d.get('nombreBodega', ''), 1, 120)
           && (!('tarifaTurnoNoche' in d) || d.tarifaTurnoNoche == null || (d.tarifaTurnoNoche is number && d.tarifaTurnoNoche >= 0))
+          && (!('metaVentasDiaria' in d) || d.metaVentasDiaria == null || (d.metaVentasDiaria is number && d.metaVentasDiaria >= 0))
           && (!('tarifaTurnoMadrugada' in d) || d.tarifaTurnoMadrugada == null || (d.tarifaTurnoMadrugada is number && d.tarifaTurnoMadrugada >= 0))
           && (!('tarifaHoraDespachador' in d) || d.tarifaHoraDespachador == null || (d.tarifaHoraDespachador is number && d.tarifaHoraDespachador >= 0))
           && (!('bodegaLat' in d) || d.bodegaLat == null || (d.bodegaLat is number && d.bodegaLat >= -90 && d.bodegaLat <= 90))
@@ -874,6 +875,52 @@ service cloud.firestore {
       allow read: if callerRole() == 'Administrador';
       allow create: if canCreateActivityLog();
       allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 14. Operational Quick Notes (Rapid Capture -> Bulk Import Bridge)
+    // =========================================================================
+    match /quickNotes/{noteId} {
+      function isValidQuickNotePayload() {
+        let d = request.resource.data;
+        return d.keys().size() <= 22
+          && d.get('tipo', '') in ['DESPACHO', 'INGRESO', 'GASTO', 'COMPRA']
+          && d.get('estado', '') in ['PENDIENTE', 'PROCESADA']
+          && validStringLength(d.get('texto', ''), 1, 1000)
+          && validStringLength(d.get('creadoPor', ''), 1, 120)
+          && validStringLength(d.get('creadoPorId', ''), 1, 128)
+          && d.get('rol', '') in ['Administrador', 'Despachador', 'Domiciliario']
+          && validStringLength(d.get('fecha', ''), 10, 40)
+          && isValidOptionalString(d.get('cliente', null), 200)
+          && isValidOptionalString(d.get('telefono', null), 40)
+          && isValidOptionalString(d.get('direccion', null), 250)
+          && isValidOptionalUrl(d.get('ubicacionUrl', null))
+          && isValidOptionalString(d.get('producto', null), 200)
+          && isValidOptionalString(d.get('domiciliario', null), 120)
+          && isValidOptionalString(d.get('medioPago', null), 40)
+          && isValidOptionalString(d.get('estadoPedido', null), 30)
+          && isValidOptionalString(d.get('observaciones', null), 500)
+          && (!('cantidad' in d) || d.cantidad == null || (d.cantidad is number && d.cantidad >= 0))
+          && (!('precioUnitario' in d) || d.precioUnitario == null || (d.precioUnitario is number && d.precioUnitario >= 0))
+          && (!('domicilioCosto' in d) || d.domicilioCosto == null || (d.domicilioCosto is number && d.domicilioCosto >= 0));
+      }
+
+      allow get, list: if callerRole() in ['Administrador', 'Despachador']
+        || (callerRole() == 'Domiciliario' && resource.data.creadoPorId == request.auth.uid);
+      allow create: if callerRole() in ['Administrador', 'Despachador', 'Domiciliario']
+        && isValidQuickNotePayload()
+        && request.resource.data.get('creadoPorId', '') == request.auth.uid
+        && request.resource.data.get('rol', '') == callerRole()
+        && request.resource.data.get('estado', '') == 'PENDIENTE';
+      allow update: if isValidQuickNotePayload()
+        && request.resource.data.creadoPorId == resource.data.creadoPorId
+        && (callerRole() in ['Administrador', 'Despachador']
+          || (callerRole() == 'Domiciliario'
+            && resource.data.creadoPorId == request.auth.uid
+            && resource.data.get('estado', '') == 'PENDIENTE'));
+      allow delete: if callerRole() == 'Administrador'
+        || (callerRole() in ['Despachador', 'Domiciliario']
+          && resource.data.creadoPorId == request.auth.uid);
     }
 
     // Deny all undeclared paths by default.

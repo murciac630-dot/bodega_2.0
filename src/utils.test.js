@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   APP_VERSION,
+  BULK_DISPATCH_TEMPLATE_HEADERS,
   CREDIT_ABONO_PAYMENT_METHODS,
+  DAILY_SALES_GOAL_START_ISO,
+  DEFAULT_DAILY_SALES_GOAL,
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
@@ -37,11 +40,14 @@ import {
   compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
   computeCourierRouteMap,
+  computeDailyGoalIncomeBreakdown,
   computeFinancialKpis,
   computePayrollAdvanceDeduction,
+  convertQuickNotesToBulkRows,
   doesDeliveryConfirmationRequireProof,
   escapeHtml,
   evaluateDispatcherShift,
+  evaluateEmployeeScheduleVsActual,
   filterClientSuggestions,
   findDuplicateClientGroups,
   findMatchingExistingClients,
@@ -59,6 +65,7 @@ import {
   getBlockingCourierOrder,
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
+  getDailyGoalWindow,
   getDefaultShiftType,
   getMondayOfWeek,
   getNavigationAppLabel,
@@ -71,7 +78,9 @@ import {
   getScheduleWeekStart,
   getUserAssignedRoles,
   isAppleMobileDevice,
+  isDateKeyInRange,
   isDigitalPaymentMethod,
+  isIsoInDateRange,
   isOrderAssignedToCourier,
   isPayrollAdvanceMovement,
   isReposicionExpense,
@@ -3214,6 +3223,261 @@ describe('validateBulkDispatchRows (carga masiva de despachos y entregas)', () =
     expect(res.errors[0].message).toContain('stock acumulado insuficiente');
     expect(res.errors[1].message).toContain('requieren un cliente registrado');
     expect(res.errors[2].message).toContain('solo puede cargar estados');
+  });
+});
+
+describe('Meta mínima diaria 24h (desde 22/12/2026 08:00 a.m.) y discriminación por medio de pago', () => {
+  it('calcula correctamente la ventana 24h antes, durante el día 1 y en el corte de las 8:00 a.m. del día siguiente', () => {
+    const beforeStart = getDailyGoalWindow(new Date('2026-12-22T07:59:00-05:00'));
+    expect(beforeStart.active).toBe(false);
+    expect(beforeStart.windowKey).toBeNull();
+
+    const day1 = getDailyGoalWindow(new Date('2026-12-22T20:30:00-05:00'));
+    expect(day1.active).toBe(true);
+    expect(day1.windowKey).toBe('2026-12-22_0800');
+    expect(day1.cycleIndex).toBe(0);
+
+    // 7:59 a.m. del 23 de dic todavía pertenece a la jornada del 22
+    const stillDay1 = getDailyGoalWindow(new Date('2026-12-23T07:59:59-05:00'));
+    expect(stillDay1.windowKey).toBe('2026-12-22_0800');
+
+    // 8:00 a.m. del 23 de dic reinicia automáticamente a la jornada del 23
+    const day2 = getDailyGoalWindow(new Date('2026-12-23T08:00:00-05:00'));
+    expect(day2.windowKey).toBe('2026-12-23_0800');
+    expect(day2.cycleIndex).toBe(1);
+  });
+
+  it('suma todos los ingresos independientemente del medio de pago, discrimina por medio y dispara meta >= $1.000.000', () => {
+    const refDate = new Date('2026-12-22T21:00:00-05:00');
+    const movements = [
+      // Fuera de ventana (antes de 8am) -> no cuenta
+      { tipo: 'VENTA', monto: 500000, medioPago: 'Efectivo', fecha: '2026-12-22T07:30:00-05:00' },
+      // Venta Mixta dentro de ventana
+      {
+        tipo: 'VENTA',
+        monto: 450000,
+        deltaEfectivo: 300000,
+        deltaTransferencia: 150000,
+        deltaDatafono: 0,
+        medioPago: 'Mixto',
+        fecha: '2026-12-22T10:00:00-05:00'
+      },
+      // Abono cliente por Datáfono
+      {
+        tipo: 'ABONO_CLIENTE',
+        monto: 250000,
+        medioPago: 'Datáfono',
+        fecha: '2026-12-22T14:00:00-05:00'
+      },
+      // Cruce interno de Saldo a Favor -> no debe duplicar ingreso
+      {
+        tipo: 'ABONO_CLIENTE',
+        monto: 80000,
+        medioPago: 'Saldo a Favor',
+        fecha: '2026-12-22T15:00:00-05:00'
+      },
+      // Anulación parcial en efectivo
+      {
+        tipo: 'ANULACION',
+        monto: 50000,
+        deltaEfectivo: 50000,
+        deltaTransferencia: 0,
+        deltaDatafono: 0,
+        medioPago: 'Efectivo',
+        fecha: '2026-12-22T16:00:00-05:00'
+      },
+      // Gasto operativo -> no es ingreso
+      {
+        tipo: 'GASTO_OPERATIVO',
+        monto: 100000,
+        medioPago: 'Efectivo',
+        fecha: '2026-12-22T17:00:00-05:00'
+      }
+    ];
+    const orders = [
+      // Pedido con saldo a crédito vigente dentro de la jornada
+      {
+        id: 'o1',
+        estado: 'Entregado',
+        saldoPendiente: 400000,
+        saldoAFavorAplicado: 50000,
+        fecha: '2026-12-22T18:00:00-05:00'
+      },
+      // Pedido anulado -> no cuenta
+      {
+        id: 'o2',
+        estado: 'Anulado',
+        saldoPendiente: 900000,
+        fecha: '2026-12-22T19:00:00-05:00'
+      }
+    ];
+
+    const res = computeDailyGoalIncomeBreakdown({
+      movements,
+      orders,
+      referenceDate: refDate,
+      goalAmount: DEFAULT_DAILY_SALES_GOAL,
+      startIso: DAILY_SALES_GOAL_START_ISO
+    });
+
+    expect(res.window.active).toBe(true);
+    expect(res.breakdown.efectivo).toBe(250000); // 300k - 50k anulación
+    expect(res.breakdown.transferencia).toBe(150000);
+    expect(res.breakdown.datafono).toBe(250000);
+    expect(res.breakdown.credito).toBe(400000);
+    expect(res.breakdown.saldoAFavorAplicado).toBe(50000);
+    expect(res.totalRecaudadoCaja).toBe(650000);
+    expect(res.totalIngresos).toBe(1050000);
+    expect(res.reachedGoal).toBe(true);
+    expect(res.excessAmount).toBe(50000);
+    expect(res.progressPct).toBe(100);
+  });
+});
+
+describe('Auditoría Nómina (Malla vs. Real), filtro de fechas y Notas Rápidas -> Carga Masiva', () => {
+  it('compara Estimado Malla vs Estimado Real por colaborador (Domiciliario y Despachador) detectando cumplidos, incompletos e inasistencias', () => {
+    const schedules = [
+      {
+        id: 'sch-dom',
+        uid: 'dom1',
+        weekStart: '2026-12-16',
+        dias: {
+          miercoles: '18:00 - 23:59',
+          jueves: '18:00 - 23:59',
+          viernes: '00:00 - 06:00'
+        }
+      },
+      {
+        id: 'sch-desp',
+        uid: 'desp1',
+        weekStart: '2026-12-16',
+        dias: {
+          miercoles: '14:00 - 22:00'
+        }
+      }
+    ];
+
+    const shifts = [
+      // Miércoles cumplido al 100% (Domi noche = $50.000)
+      {
+        id: 'sh1',
+        domiciliarioId: 'dom1',
+        tipoTurno: 'NOCHE_18_24',
+        valorTurno: 50000,
+        estado: 'FINALIZADO',
+        fechaClave: '2026-12-16',
+        inicioAt: '2026-12-16T18:00:00-05:00',
+        finAt: '2026-12-16T23:59:00-05:00'
+      },
+      // Jueves incompleto (solo trabajó 3 horas de ~6h -> ~50%)
+      {
+        id: 'sh2',
+        domiciliarioId: 'dom1',
+        tipoTurno: 'NOCHE_18_24',
+        valorTurno: 50000,
+        estado: 'FINALIZADO',
+        fechaClave: '2026-12-17',
+        inicioAt: '2026-12-17T19:00:00-05:00',
+        finAt: '2026-12-17T22:00:00-05:00'
+      },
+      // Viernes: sin shift -> INASISTENCIA (malla $70.000, real $0)
+      // Despachador miércoles: 8h programadas ($80.000), llegó 1h tarde (7h pagables = $70.000)
+      {
+        id: 'sh3',
+        domiciliarioId: 'desp1',
+        tipoTurno: DISPATCHER_SHIFT_TYPE,
+        tarifaHora: 10000,
+        valorTurno: 0,
+        estado: 'FINALIZADO',
+        fechaClave: '2026-12-16',
+        inicioAt: '2026-12-16T15:00:00-05:00',
+        finAt: '2026-12-16T22:00:00-05:00'
+      }
+    ];
+
+    const config = {
+      tarifaTurnoNoche: 50000,
+      tarifaTurnoMadrugada: 70000,
+      tarifaHoraDespachador: 10000
+    };
+    const nowDate = new Date('2026-12-20T12:00:00-05:00');
+
+    const domAudit = evaluateEmployeeScheduleVsActual({
+      employee: { id: 'dom1', nombre: 'Carlos Domi' },
+      role: 'DOMICILIARIO',
+      schedules,
+      shifts,
+      fromDate: '2026-12-16',
+      toDate: '2026-12-18',
+      config,
+      nowDate
+    });
+
+    expect(domAudit.estimadoMallaTotal).toBe(170000); // 50k + 50k + 70k
+    expect(domAudit.cumplidosCount).toBe(1);
+    expect(domAudit.incompletosCount).toBe(1);
+    expect(domAudit.inasistenciasCount).toBe(1);
+    expect(domAudit.estimadoRealTotal).toBeGreaterThan(70000);
+    expect(domAudit.estimadoRealTotal).toBeLessThan(80000);
+    expect(domAudit.diferenciaTotal).toBeLessThan(0);
+
+    const despAudit = evaluateEmployeeScheduleVsActual({
+      employee: { id: 'desp1', nombre: 'Laura Desp' },
+      role: 'DESPACHADOR',
+      schedules,
+      shifts,
+      fromDate: '2026-12-16',
+      toDate: '2026-12-16',
+      config,
+      nowDate
+    });
+
+    expect(despAudit.estimadoMallaTotal).toBe(80000);
+    expect(despAudit.estimadoRealTotal).toBe(70000);
+    expect(despAudit.diferenciaTotal).toBe(-10000);
+    expect(despAudit.incompletosCount).toBe(1);
+
+    // Date range helpers
+    expect(isDateKeyInRange('2026-12-17', '2026-12-16', '2026-12-18')).toBe(true);
+    expect(isDateKeyInRange('2026-12-15', '2026-12-16', '2026-12-18')).toBe(false);
+    expect(isIsoInDateRange('2026-12-17T23:30:00-05:00', '2026-12-17', '2026-12-17')).toBe(true);
+  });
+
+  it('convierte Notas Rápidas en filas con las 16 columnas oficiales listas para Carga Masiva', () => {
+    const rows = convertQuickNotesToBulkRows([
+      {
+        tipo: 'DESPACHO',
+        texto: 'Entregar rápido en portería',
+        cliente: 'Farmacia Norte',
+        telefono: '3162270432',
+        direccion: 'Calle 10 # 5-20',
+        producto: 'FER-001',
+        cantidad: 2,
+        precioUnitario: 20000,
+        domiciliario: 'Jhon F.',
+        domicilioCosto: 5000,
+        medioPago: 'Transferencia',
+        estadoPedido: 'Pendiente',
+        creadoPor: 'Laura',
+        fecha: '2026-12-22T14:00:00-05:00'
+      }
+    ]);
+
+    expect(rows).toHaveLength(1);
+    expect(Object.keys(rows[0])).toEqual(BULK_DISPATCH_TEMPLATE_HEADERS);
+    expect(rows[0]).toMatchObject({
+      cliente: 'Farmacia Norte',
+      producto: 'FER-001',
+      cantidad: 2,
+      precioUnitario: 20000,
+      domiciliario: 'Jhon F.',
+      domicilioCosto: 5000,
+      medioPago: 'Transferencia',
+      estado: 'Pendiente',
+      fecha: '2026-12-22'
+    });
+    expect(rows[0].observaciones).toContain('Entregar rápido en portería');
+    expect(rows[0].observaciones).toContain('Nota de Laura');
   });
 });
 
