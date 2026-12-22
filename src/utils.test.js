@@ -92,6 +92,7 @@ import {
   roundQuantity,
   sanitizeLocationUrl,
   staffHasRole,
+  validateBulkDispatchRows,
   validateBulkImportRows
 } from './utils';
 import { buildActivityLogPayload, getDispatchCenter } from './utils/activityLog';
@@ -3090,6 +3091,129 @@ describe('findMatchingExistingClients (detección de clientes duplicados al regi
         { excludeClientId: 'c1' }
       )
     ).toEqual([]);
+  });
+});
+
+describe('validateBulkDispatchRows (carga masiva de despachos y entregas)', () => {
+  const products = [
+    { id: 'p1', sku: 'FER-001', nombre: 'Vitamina C', precio: 20000, costo: 12000, stock: 5, activo: true },
+    { id: 'p2', sku: 'FER-002', nombre: 'Colágeno', precio: 50000, costo: 30000, stock: 3, activo: true }
+  ];
+  const clients = [
+    {
+      id: 'c1',
+      nombre: 'Farmacia Norte',
+      telefono: '3162270432',
+      direccion: 'Calle 10 # 5-20',
+      ubicacionUrl: 'https://maps.app.goo.gl/norte',
+      tarifaTipo: 'Especial',
+      descuentoFijo: 10,
+      limiteCredito: 100000,
+      saldoCxC: 20000,
+      saldoAFavor: 0
+    }
+  ];
+  const staff = [
+    { id: 'dom1', uid: 'dom1', nombre: 'Jhon F.', rol: 'Domiciliario', activo: true }
+  ];
+
+  it('agrupa filas con el mismo grupo en un solo pedido, aplica tarifa especial y permite productos manuales', () => {
+    const res = validateBulkDispatchRows(
+      [
+        {
+          grupo: 'PED-1',
+          cliente: 'Farmacia Norte',
+          producto: 'FER-001',
+          cantidad: 2,
+          domiciliario: 'Jhon',
+          domicilioCosto: 5000,
+          medioPago: 'Efectivo',
+          estado: 'Pendiente',
+          fecha: '2026-12-20'
+        },
+        {
+          grupo: 'PED-1',
+          producto: 'Producto Especial Manual',
+          cantidad: 1,
+          precioUnitario: '$15.000'
+        },
+        {
+          cliente: 'Cliente Walk-in',
+          producto: 'FER-002',
+          cantidad: 1,
+          medioPago: 'Efectivo',
+          estado: 'Entregado'
+        }
+      ],
+      { existingProducts: products, existingClients: clients, staff, isAdmin: false }
+    );
+
+    expect(res.errors).toEqual([]);
+    expect(res.validOrders).toHaveLength(2);
+
+    const grouped = res.validOrders[0];
+    expect(grouped.clienteId).toBe('c1');
+    expect(grouped.items).toHaveLength(2);
+    expect(grouped.items[1].esManual).toBe(true);
+    expect(grouped.items[1].precioUnitario).toBe(15000);
+    expect(grouped.assignedCourier?.id).toBe('dom1');
+    // Subtotal: 2*20000 + 15000 = 55000; 10% tarifa especial = 5500; + 5000 domi = 54500
+    expect(grouped.totals.totalFinal).toBe(54500);
+    expect(grouped.estado).toBe('Pendiente');
+
+    const delivered = res.validOrders[1];
+    expect(delivered.clienteRegistrado).toBe(false);
+    expect(delivered.domiciliarioNombre).toBe('Retiro en Bodega');
+    expect(delivered.estado).toBe('Entregado');
+    expect(res.summary.deliveredCount).toBe(1);
+    expect(res.summary.pendingCount).toBe(1);
+    expect(res.summary.manualItemsCount).toBe(1);
+  });
+
+  it('valida stock acumulado entre filas, cupo de crédito acumulado y bloquea estado En Ruta para despachador', () => {
+    const res = validateBulkDispatchRows(
+      [
+        {
+          cliente: '3162270432',
+          producto: 'FER-001',
+          cantidad: 4,
+          medioPago: 'Crédito'
+        },
+        {
+          cliente: 'Farmacia Norte',
+          producto: 'FER-001',
+          cantidad: 2,
+          medioPago: 'Efectivo'
+        },
+        {
+          cliente: 'Cliente Desconocido',
+          producto: 'FER-002',
+          cantidad: 1,
+          medioPago: 'Crédito'
+        },
+        {
+          cliente: 'Cliente Normal',
+          producto: 'FER-002',
+          cantidad: 1,
+          domiciliario: 'Jhon F.',
+          estado: 'En Ruta'
+        }
+      ],
+      { existingProducts: products, existingClients: clients, staff, isAdmin: false }
+    );
+
+    // Row 1 succeeds: 4*20000 = 80000 - 10% = 72000 <= 80000 available credit (100000 - 20000); leaves 1 stock
+    expect(res.validOrders).toHaveLength(1);
+    expect(res.validOrders[0].clienteId).toBe('c1');
+    expect(res.validOrders[0].totals.saldoCredito).toBe(72000);
+
+    // Row 2 fails cumulative stock (only 1 remaining, requested 2)
+    // Row 3 fails credit without registered client
+    // Row 4 fails En Ruta for Despachador
+    expect(res.errors).toHaveLength(3);
+    expect(res.errors[0].message).toContain('stock acumulado insuficiente');
+    expect(res.errors[1].message).toContain('requieren un cliente registrado');
+    expect(res.errors[2].message).toContain('solo puede cargar estados');
   });
 });
 

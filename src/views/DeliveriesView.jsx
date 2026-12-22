@@ -12,6 +12,7 @@ import {
   Edit3,
   ExternalLink,
   Eye,
+  FileSpreadsheet,
   FileText,
   Image as ImageIcon,
   Lock,
@@ -30,6 +31,7 @@ import {
   X
 } from 'lucide-react';
 import { doc, getDocs, increment, query, runTransaction, where, writeBatch } from 'firebase/firestore';
+import BulkDispatchImportModal from '../components/BulkDispatchImportModal';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import EditOrderModal from '../components/EditOrderModal';
 import MixtoPaymentSelector, {
@@ -122,6 +124,7 @@ export default function DeliveriesView({
 
   const [filterStatus, setFilterStatus] = useState(() => (isDom ? 'ACTIVOS' : 'ALL'));
   const [filterCourierId, setFilterCourierId] = useState('ALL');
+  const [bulkImportOpen, setBulkImportOpen] = useState(false);
   const [confirmCancelOrder, setConfirmCancelOrder] = useState(null);
   const [confirmDeleteAnnulledOrder, setConfirmDeleteAnnulledOrder] = useState(null);
   const [editAnnulledOrder, setEditAnnulledOrder] = useState(null);
@@ -3257,19 +3260,28 @@ export default function DeliveriesView({
             </button>
           )}
           {!isDom && (
-            <select
-              value={filterCourierId}
-              onChange={(e) => setFilterCourierId(e.target.value)}
-              className="px-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs font-semibold text-white"
-            >
-              <option value="ALL">Todos los repartidores</option>
-              <option value="__DELIVERY_APP__">Solo Delivery App</option>
-              {couriersList.map((c) => (
-                <option key={c.id} value={c.id}>
-                  Ruta: {c.nombre}
-                </option>
-              ))}
-            </select>
+            <>
+              <button
+                type="button"
+                onClick={() => setBulkImportOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 rounded-xl text-xs font-bold text-emerald-200 whitespace-nowrap transition"
+              >
+                <FileSpreadsheet className="w-4 h-4" /> Carga Masiva
+              </button>
+              <select
+                value={filterCourierId}
+                onChange={(e) => setFilterCourierId(e.target.value)}
+                className="px-3 py-2 bg-[#0f1229] border border-purple-500/25 rounded-xl text-xs font-semibold text-white"
+              >
+                <option value="ALL">Todos los repartidores</option>
+                <option value="__DELIVERY_APP__">Solo Delivery App</option>
+                {couriersList.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    Ruta: {c.nombre}
+                  </option>
+                ))}
+              </select>
+            </>
           )}
 
           <div className="flex gap-1 bg-[#0f1229] p-1 rounded-xl border border-purple-500/25 text-xs font-semibold overflow-x-auto">
@@ -6080,6 +6092,20 @@ export default function DeliveriesView({
           showToast('Preferencia reiniciada: el sistema preguntará la app de rutas en cada pedido');
         }}
       />
+
+      {!isDom && (
+        <BulkDispatchImportModal
+          isOpen={bulkImportOpen}
+          onClose={() => setBulkImportOpen(false)}
+          products={products}
+          clients={clients}
+          staff={staff}
+          orders={orders}
+          config={config}
+          activeOperator={activeOperator}
+          showToast={showToast}
+        />
+      )}
     </div>
   );
 }

@@ -3884,6 +3884,588 @@ export const buildPayrollAdvanceMovementPayload = ({
   };
 };
 
+const parseBulkDispatchMoney = (raw, fallback = 0) => {
+  if (raw === '' || raw === null || raw === undefined) return fallback;
+  if (typeof raw === 'number') {
+    if (!Number.isFinite(raw) || raw < 0) return NaN;
+    return Math.round(raw);
+  }
+  const cleaned = String(raw).trim().replace(/[$\s]/g, '');
+  if (!cleaned) return fallback;
+  const normalized = /^\d{1,3}(\.\d{3})+$/.test(cleaned)
+    ? cleaned.replace(/\./g, '')
+    : /^\d{1,3}(,\d{3})+$/.test(cleaned)
+      ? cleaned.replace(/,/g, '')
+      : cleaned.replace(/,/g, '.');
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) return NaN;
+  return Math.round(num);
+};
+
+const parseBulkDispatchBoolean = (raw) => {
+  if (typeof raw === 'boolean') return raw;
+  const key = normalizeTextKey(raw);
+  return ['si', 'yes', 'true', '1', 'x'].includes(key);
+};
+
+const parseBulkDispatchDate = (raw) => {
+  if (raw === '' || raw === null || raw === undefined) return null;
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw > 20000 && raw < 90000) {
+    const dt = new Date(Math.round((raw - 25569) * 86400 * 1000));
+    return Number.isNaN(dt.getTime()) ? 'INVALID' : dt.toISOString();
+  }
+  const str = String(raw).trim();
+  if (!str) return null;
+
+  const isoDateOnly = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+  if (isoDateOnly) {
+    const dt = new Date(
+      Number(isoDateOnly[1]),
+      Number(isoDateOnly[2]) - 1,
+      Number(isoDateOnly[3]),
+      12,
+      0,
+      0
+    );
+    return Number.isNaN(dt.getTime()) ? 'INVALID' : dt.toISOString();
+  }
+
+  const dmyMatch = str.match(
+    /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:[\sT]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/
+  );
+  if (dmyMatch) {
+    const dt = new Date(
+      Number(dmyMatch[3]),
+      Number(dmyMatch[2]) - 1,
+      Number(dmyMatch[1]),
+      dmyMatch[4] !== undefined ? Number(dmyMatch[4]) : 12,
+      dmyMatch[5] !== undefined ? Number(dmyMatch[5]) : 0,
+      dmyMatch[6] !== undefined ? Number(dmyMatch[6]) : 0
+    );
+    return Number.isNaN(dt.getTime()) ? 'INVALID' : dt.toISOString();
+  }
+
+  const parsed = new Date(str);
+  return Number.isNaN(parsed.getTime()) ? 'INVALID' : parsed.toISOString();
+};
+
+const normalizeBulkDispatchPaymentMethod = (raw) => {
+  const key = normalizeTextKey(raw);
+  if (!key || key === 'efectivo' || key === 'efec' || key === 'cash') return 'Efectivo';
+  if (
+    key === 'transferencia' ||
+    key === 'transf' ||
+    key === 'nequi' ||
+    key === 'daviplata' ||
+    key === 'bancolombia'
+  ) {
+    return 'Transferencia';
+  }
+  if (key === 'credito' || key === 'fiado' || key === 'cxc') return 'Crédito';
+  if (key === 'datafono' || key === 'tarjeta') return 'Datáfono';
+  return null;
+};
+
+const normalizeBulkDispatchStatus = (raw, { isAdmin = false } = {}) => {
+  const key = normalizeTextKey(raw);
+  if (!key) return { status: null, error: null };
+  if (key === 'pendiente') return { status: 'Pendiente', error: null };
+  if (key === 'entregado' || key === 'entregada' || key === 'completado' || key === 'completada') {
+    return { status: 'Entregado', error: null };
+  }
+  if (key === 'en ruta' || key === 'enruta') {
+    if (!isAdmin) {
+      return {
+        status: null,
+        error: 'El despachador solo puede cargar estados "Pendiente" o "Entregado".'
+      };
+    }
+    return { status: 'En Ruta', error: null };
+  }
+  return {
+    status: null,
+    error: `Estado "${String(raw).trim()}" no reconocido (usa Pendiente o Entregado).`
+  };
+};
+
+/**
+ * Validates and groups raw Excel/CSV rows for bulk uploading dispatches and/or
+ * deliveries. Rows sharing the same non-empty `grupo` value are merged into a
+ * single multi-item order; rows with an empty `grupo` become individual orders.
+ */
+export const validateBulkDispatchRows = (
+  rawRows = [],
+  {
+    existingProducts = [],
+    existingClients = [],
+    staff = [],
+    isAdmin = false,
+    defaultStatusMode = 'AUTO',
+    usarSaldoAFavor = false
+  } = {}
+) => {
+  const errors = [];
+  const validOrders = [];
+
+  const productBySku = new Map();
+  const productByName = new Map();
+  for (const p of Array.isArray(existingProducts) ? existingProducts : []) {
+    if (!p?.id) continue;
+    if (p.sku) productBySku.set(normalizeTextKey(p.sku), p);
+    if (p.nombre) productByName.set(normalizeTextKey(p.nombre), p);
+  }
+
+  const clientByName = new Map();
+  const clientByPhone = new Map();
+  for (const c of Array.isArray(existingClients) ? existingClients : []) {
+    if (!c?.id) continue;
+    if (c.nombre) clientByName.set(normalizeClientMatchName(c.nombre), c);
+    const normPhone = normalizeClientMatchPhone(c.telefono);
+    if (normPhone && !clientByPhone.has(normPhone)) {
+      clientByPhone.set(normPhone, c);
+    }
+  }
+
+  const activeCouriers = (Array.isArray(staff) ? staff : []).filter(
+    (s) => s && staffHasRole(s, 'Domiciliario') && s.activo !== false && s.uid === s.id
+  );
+  const courierByName = new Map(
+    activeCouriers.map((c) => [normalizeTextKey(c.nombre), c])
+  );
+
+  const groupedDrafts = [];
+  const draftByGroupKey = new Map();
+
+  (Array.isArray(rawRows) ? rawRows : []).forEach((rawRow, idx) => {
+    const rowNumber = idx + 2;
+    const row = normalizeRowMap(rawRow);
+    if (Object.values(row).every((val) => val === '' || val === null || val === undefined)) {
+      return;
+    }
+
+    const rawGroup = String(
+      pickField(row, ['grupo', 'pedido', 'lote', 'orden', 'referencia'])
+    ).trim();
+    const rawProduct = String(
+      pickField(row, ['producto', 'sku', 'codigo', 'item', 'articulo'])
+    ).trim();
+    const rawQty = pickField(row, ['cantidad', 'qty', 'cant', 'unidades']);
+    const rawUnitPrice = pickField(row, [
+      'preciounitario',
+      'precio',
+      'valorunitario',
+      'valor'
+    ]);
+
+    if (!rawProduct) {
+      errors.push({ rowNumber, message: 'Falta el SKU o nombre del producto.' });
+      return;
+    }
+
+    const qty = parseOptionalQuantity(rawQty, 1);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      errors.push({ rowNumber, message: `Cantidad inválida ("${rawQty}"). Debe ser mayor a 0.` });
+      return;
+    }
+
+    const prodKey = normalizeTextKey(rawProduct);
+    const matchedProduct = productBySku.get(prodKey) || productByName.get(prodKey) || null;
+    let itemEntry = null;
+
+    if (matchedProduct) {
+      if (matchedProduct.activo === false) {
+        errors.push({
+          rowNumber,
+          message: `El producto "${matchedProduct.nombre}" está archivado y no se puede despachar.`
+        });
+        return;
+      }
+      itemEntry = {
+        productId: matchedProduct.id,
+        sku: matchedProduct.sku || '',
+        nombre: matchedProduct.nombre,
+        precioUnitario: Number(matchedProduct.precio) || 0,
+        costoUnitario: Number(matchedProduct.costo) || 0,
+        cantidad: qty,
+        esManual: false
+      };
+    } else {
+      const parsedPrice = parseBulkDispatchMoney(rawUnitPrice, NaN);
+      if (!Number.isFinite(parsedPrice)) {
+        errors.push({
+          rowNumber,
+          message: `Producto "${rawProduct}" no existe en inventario. Indica "precioUnitario" para cargarlo como producto manual.`
+        });
+        return;
+      }
+      itemEntry = {
+        productId: `manual-bulk-${rowNumber}-${normalizeTextKey(rawProduct).slice(0, 18) || 'item'}`,
+        sku: 'MANUAL',
+        nombre: rawProduct.slice(0, 200),
+        precioUnitario: parsedPrice,
+        costoUnitario: 0,
+        cantidad: qty,
+        esManual: true
+      };
+    }
+
+    const groupKey = rawGroup ? `grp:${normalizeTextKey(rawGroup)}` : `row:${rowNumber}`;
+    let draft = draftByGroupKey.get(groupKey);
+    if (!draft) {
+      draft = {
+        groupLabel: rawGroup || `Fila ${rowNumber}`,
+        rowNumbers: [],
+        items: [],
+        rawCliente: '',
+        rawTelefono: '',
+        rawDireccion: '',
+        rawUbicacionUrl: '',
+        rawDomiciliario: '',
+        rawDomicilioCosto: '',
+        rawEsDomiExtra: '',
+        rawMedioPago: '',
+        rawDescuento: '',
+        rawMotivoDescuento: '',
+        rawEstado: '',
+        rawFecha: '',
+        rawObservaciones: ''
+      };
+      draftByGroupKey.set(groupKey, draft);
+      groupedDrafts.push(draft);
+    }
+
+    draft.rowNumbers.push(rowNumber);
+    draft.items.push(itemEntry);
+
+    const fillIfBlank = (field, aliases) => {
+      if (draft[field] === '' || draft[field] === null || draft[field] === undefined) {
+        const val = pickField(row, aliases);
+        if (val !== '' && val !== null && val !== undefined) draft[field] = val;
+      }
+    };
+
+    fillIfBlank('rawCliente', ['cliente', 'clientenombre', 'nombrecliente', 'nombre']);
+    fillIfBlank('rawTelefono', ['telefono', 'whatsapp', 'celular', 'tel']);
+    fillIfBlank('rawDireccion', ['direccion', 'direccionentrega', 'dir']);
+    fillIfBlank('rawUbicacionUrl', ['ubicacionurl', 'ubicacion', 'mapa', 'linkubicacion']);
+    fillIfBlank('rawDomiciliario', ['domiciliario', 'repartidor', 'mensajero', 'entrega']);
+    fillIfBlank('rawDomicilioCosto', ['domiciliocosto', 'domicilio', 'envio', 'flete']);
+    fillIfBlank('rawEsDomiExtra', ['esdomiextra', 'domiextra', 'extra']);
+    fillIfBlank('rawMedioPago', ['mediopago', 'pago', 'formapago', 'metodo']);
+    fillIfBlank('rawDescuento', ['descuento', 'descuentounico', 'desc']);
+    fillIfBlank('rawMotivoDescuento', ['motivodescuento', 'motivo']);
+    fillIfBlank('rawEstado', ['estado', 'status']);
+    fillIfBlank('rawFecha', ['fecha', 'fechadespacho', 'fechaentrega']);
+    fillIfBlank('rawObservaciones', ['observaciones', 'notas', 'comentario']);
+  });
+
+  const remainingStockByProductId = new Map();
+  for (const p of Array.isArray(existingProducts) ? existingProducts : []) {
+    if (p?.id) remainingStockByProductId.set(p.id, roundQuantity(p.stock));
+  }
+
+  const runningClientBalances = new Map();
+  for (const c of Array.isArray(existingClients) ? existingClients : []) {
+    if (c?.id) {
+      runningClientBalances.set(c.id, {
+        saldoCxC: Math.max(0, Math.round(Number(c.saldoCxC) || 0)),
+        saldoAFavor: Math.max(0, Math.round(Number(c.saldoAFavor) || 0)),
+        limiteCredito: Math.max(0, Math.round(Number(c.limiteCredito) || 0))
+      });
+    }
+  }
+
+  for (const draft of groupedDrafts) {
+    const firstRow = draft.rowNumbers[0];
+    const rowTag =
+      draft.rowNumbers.length > 1
+        ? `Grupo "${draft.groupLabel}" (filas ${draft.rowNumbers.join(', ')})`
+        : `Fila ${firstRow}`;
+
+    if (draft.items.length > 100) {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: supera el máximo de 100 ítems por despacho.`
+      });
+      continue;
+    }
+
+    const mergedItems = [];
+    const catalogIdxById = new Map();
+    for (const item of draft.items) {
+      if (!item.esManual && catalogIdxById.has(item.productId)) {
+        const existingItem = mergedItems[catalogIdxById.get(item.productId)];
+        existingItem.cantidad = roundQuantity(existingItem.cantidad + item.cantidad);
+      } else {
+        if (!item.esManual) catalogIdxById.set(item.productId, mergedItems.length);
+        mergedItems.push({ ...item });
+      }
+    }
+
+    const rawClienteStr = String(draft.rawCliente || '').trim();
+    const rawTelefonoStr = String(draft.rawTelefono || '').trim();
+    const rawDireccionStr = String(draft.rawDireccion || '').trim();
+    const normClientName = normalizeClientMatchName(rawClienteStr);
+    const normClientPhone =
+      normalizeClientMatchPhone(rawTelefonoStr) || normalizeClientMatchPhone(rawClienteStr);
+    const matchedClient =
+      (normClientName.length >= 2 ? clientByName.get(normClientName) : null) ||
+      (normClientPhone ? clientByPhone.get(normClientPhone) : null) ||
+      null;
+
+    const rawLoc = String(draft.rawUbicacionUrl || '').trim();
+    const cleanUbicacionUrl = rawLoc
+      ? sanitizeLocationUrl(rawLoc)
+      : sanitizeLocationUrl(matchedClient?.ubicacionUrl || '') || '';
+    if (rawLoc && cleanUbicacionUrl === null) {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: la URL de ubicación es inválida (debe iniciar con http:// o https://).`
+      });
+      continue;
+    }
+
+    const rawCourierStr = String(draft.rawDomiciliario || '').trim();
+    const courierKey = normalizeTextKey(rawCourierStr);
+    let deliveryMode = 'RETIRO';
+    let assignedCourier = null;
+    if (
+      !courierKey ||
+      courierKey === 'retiro' ||
+      courierKey === 'retiro en bodega' ||
+      courierKey === 'bodega' ||
+      courierKey === 'mostrador'
+    ) {
+      deliveryMode = 'RETIRO';
+    } else if (
+      courierKey === 'delivery app' ||
+      courierKey === 'deliveryapp' ||
+      courierKey === 'app' ||
+      courierKey === 'externo' ||
+      courierKey === 'rappi' ||
+      courierKey === 'indriver' ||
+      courierKey === 'uber'
+    ) {
+      deliveryMode = 'DELIVERY_APP';
+    } else {
+      let foundCourier = courierByName.get(courierKey) || null;
+      if (!foundCourier) {
+        const partialMatches = activeCouriers.filter((c) =>
+          normalizeTextKey(c.nombre).includes(courierKey)
+        );
+        if (partialMatches.length === 1) foundCourier = partialMatches[0];
+      }
+      if (!foundCourier) {
+        const availableNames = activeCouriers.map((c) => c.nombre).join(', ') || 'ninguno activo';
+        errors.push({
+          rowNumber: firstRow,
+          message: `${rowTag}: domiciliario "${rawCourierStr}" no encontrado (disponibles: ${availableNames}, "Delivery App" o vacío para Retiro en Bodega).`
+        });
+        continue;
+      }
+      deliveryMode = 'INTERNO';
+      assignedCourier = foundCourier;
+    }
+
+    const domicilioCosto = parseBulkDispatchMoney(draft.rawDomicilioCosto, 0);
+    if (!Number.isFinite(domicilioCosto)) {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: costo de domicilio inválido ("${draft.rawDomicilioCosto}").`
+      });
+      continue;
+    }
+
+    const descuentoUnico = parseBulkDispatchMoney(draft.rawDescuento, 0);
+    if (!Number.isFinite(descuentoUnico)) {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: descuento inválido ("${draft.rawDescuento}").`
+      });
+      continue;
+    }
+
+    const medioPago = normalizeBulkDispatchPaymentMethod(draft.rawMedioPago);
+    if (!medioPago) {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: medio de pago "${draft.rawMedioPago}" no válido (usa Efectivo, Transferencia, Crédito o Datáfono).`
+      });
+      continue;
+    }
+
+    const parsedDate = parseBulkDispatchDate(draft.rawFecha);
+    if (parsedDate === 'INVALID') {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: fecha inválida ("${draft.rawFecha}"). Usa formato YYYY-MM-DD o DD/MM/YYYY.`
+      });
+      continue;
+    }
+
+    const statusCheck = normalizeBulkDispatchStatus(draft.rawEstado, { isAdmin });
+    if (statusCheck.error) {
+      errors.push({ rowNumber: firstRow, message: `${rowTag}: ${statusCheck.error}` });
+      continue;
+    }
+
+    let stockError = null;
+    for (const item of mergedItems) {
+      if (item.esManual) continue;
+      const avail = remainingStockByProductId.get(item.productId) ?? 0;
+      if (avail + 1e-6 < item.cantidad) {
+        stockError = `${rowTag}: stock acumulado insuficiente para "${item.nombre}" (disponible: ${formatQuantity(avail)}, requerido: ${formatQuantity(item.cantidad)}).`;
+        break;
+      }
+    }
+    if (stockError) {
+      errors.push({ rowNumber: firstRow, message: stockError });
+      continue;
+    }
+
+    const liveBalance = matchedClient ? runningClientBalances.get(matchedClient.id) : null;
+    const effectiveClient = matchedClient
+      ? {
+          ...matchedClient,
+          saldoCxC: liveBalance?.saldoCxC ?? (Number(matchedClient.saldoCxC) || 0),
+          saldoAFavor: liveBalance?.saldoAFavor ?? (Number(matchedClient.saldoAFavor) || 0),
+          limiteCredito: liveBalance?.limiteCredito ?? (Number(matchedClient.limiteCredito) || 0)
+        }
+      : null;
+
+    const totals = calculatePosTotals({
+      cart: mergedItems,
+      client: effectiveClient,
+      descuentoUnicoTipo: 'MONTO',
+      descuentoUnicoValor: descuentoUnico,
+      domicilioCosto,
+      medioPago,
+      usarSaldoAFavor,
+      deliveryMode,
+      deliveryAppPago: 'CLIENTE',
+      cobrarDomicilioDeliveryApp: false
+    });
+
+    if (medioPago === 'Crédito' && totals.totalACobrar > 0 && !effectiveClient) {
+      errors.push({
+        rowNumber: firstRow,
+        message: `${rowTag}: las ventas a Crédito requieren un cliente registrado en el catálogo.`
+      });
+      continue;
+    }
+
+    if (totals.saldoCredito > 0 && effectiveClient) {
+      if (effectiveClient.saldoAFavor > 0 && totals.saldoAFavorBloqueadoPorCredito) {
+        errors.push({
+          rowNumber: firstRow,
+          message: `${rowTag}: "${effectiveClient.nombre}" tiene saldo a favor retenido y deuda pendiente; aplica primero su saldo a favor antes de cargar más crédito.`
+        });
+        continue;
+      }
+      if (effectiveClient.saldoAFavor - totals.saldoAFavorAplicado > 0) {
+        errors.push({
+          rowNumber: firstRow,
+          message: `${rowTag}: "${effectiveClient.nombre}" tiene saldo a favor disponible; activa "Descontar saldo a favor" antes de cargar un pedido a Crédito.`
+        });
+        continue;
+      }
+      if (effectiveClient.saldoCxC + totals.saldoCredito > effectiveClient.limiteCredito) {
+        errors.push({
+          rowNumber: firstRow,
+          message: `${rowTag}: supera el cupo de crédito disponible de "${effectiveClient.nombre}" (${formatCOP(Math.max(0, effectiveClient.limiteCredito - effectiveClient.saldoCxC))} disponible).`
+        });
+        continue;
+      }
+    }
+
+    const paidTransferencia = medioPago === 'Transferencia' ? totals.montoPagadoHoy : 0;
+    const autoStatus = resolveInitialDispatchStatus({
+      deliveryMode,
+      paidTransferencia,
+      hasTransferProof: false
+    });
+    const resolvedStatus =
+      statusCheck.status ||
+      (defaultStatusMode === 'Pendiente'
+        ? 'Pendiente'
+        : defaultStatusMode === 'Entregado'
+          ? 'Entregado'
+          : autoStatus);
+
+    for (const item of mergedItems) {
+      if (item.esManual) continue;
+      const avail = remainingStockByProductId.get(item.productId) ?? 0;
+      remainingStockByProductId.set(
+        item.productId,
+        roundQuantity(Math.max(0, avail - item.cantidad))
+      );
+    }
+    if (effectiveClient && liveBalance) {
+      liveBalance.saldoCxC += totals.saldoCredito;
+      liveBalance.saldoAFavor = Math.max(0, liveBalance.saldoAFavor - totals.saldoAFavorAplicado);
+    }
+
+    const clienteNombre = (
+      matchedClient?.nombre ||
+      rawClienteStr ||
+      'Cliente Mostrador'
+    ).slice(0, 200);
+    const clienteTelefono = (rawTelefonoStr || matchedClient?.telefono || '').slice(0, 40);
+    const clienteDireccion = (
+      rawDireccionStr ||
+      matchedClient?.direccion ||
+      (deliveryMode === 'RETIRO' ? 'Retiro en Bodega' : '')
+    ).slice(0, 250);
+    const observaciones = String(draft.rawObservaciones || '').trim().slice(0, 500);
+    const motivoDescuento =
+      totals.descuentoUnico > 0
+        ? (String(draft.rawMotivoDescuento || '').trim() || 'Carga masiva').slice(0, 200)
+        : '';
+
+    validOrders.push({
+      groupLabel: draft.groupLabel,
+      rowNumbers: draft.rowNumbers,
+      clienteId: matchedClient?.id || null,
+      clienteRegistrado: Boolean(matchedClient),
+      clienteNombre,
+      clienteTelefono,
+      clienteDireccion,
+      ubicacionUrl: cleanUbicacionUrl || '',
+      items: mergedItems,
+      deliveryMode,
+      assignedCourier,
+      domiciliarioNombre:
+        deliveryMode === 'DELIVERY_APP'
+          ? 'Delivery App'
+          : assignedCourier
+            ? assignedCourier.nombre
+            : 'Retiro en Bodega',
+      esDomiExtra: Boolean(assignedCourier && parseBulkDispatchBoolean(draft.rawEsDomiExtra)),
+      medioPago,
+      motivoDescuento,
+      estado: resolvedStatus,
+      fechaIso: parsedDate,
+      observaciones,
+      totals
+    });
+  }
+
+  const summary = {
+    totalOrders: validOrders.length,
+    totalItems: validOrders.reduce((acc, o) => acc + o.items.length, 0),
+    totalAmount: validOrders.reduce((acc, o) => acc + (o.totals.totalFinal || 0), 0),
+    pendingCount: validOrders.filter((o) => o.estado === 'Pendiente' || o.estado === 'En Ruta')
+      .length,
+    deliveredCount: validOrders.filter((o) => o.estado === 'Entregado').length,
+    manualItemsCount: validOrders.reduce(
+      (acc, o) => acc + o.items.filter((it) => it.esManual).length,
+      0
+    )
+  };
+
+  return { validOrders, errors, summary };
+};
+
 
 
 

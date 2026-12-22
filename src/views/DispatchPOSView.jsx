@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpDown,
   Camera,
+  FileSpreadsheet,
   FileText,
   MapPin,
   Percent,
@@ -14,6 +15,7 @@ import {
   X
 } from 'lucide-react';
 import { addDoc, doc, runTransaction } from 'firebase/firestore';
+import BulkDispatchImportModal from '../components/BulkDispatchImportModal';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import DecimalQtyInput from '../components/DecimalQtyInput';
 import DuplicateClientAlertModal from '../components/DuplicateClientAlertModal';
@@ -86,6 +88,7 @@ export default function DispatchPOSView({
   const [saving, setSaving] = useState(false);
   const [savingManualClient, setSavingManualClient] = useState(false);
   const [duplicateClientPrompt, setDuplicateClientPrompt] = useState(null);
+  const [bulkImportOpen, setBulkImportOpen] = useState(false);
   const [applyingFavorToCxC, setApplyingFavorToCxC] = useState(false);
   const [lastCreatedOrder, setLastCreatedOrder] = useState(null);
   const [receiptOrder, setReceiptOrder] = useState(null);
@@ -1014,6 +1017,13 @@ export default function DispatchPOSView({
             >
               <Plus className="w-4 h-4" /> Producto Manual
             </button>
+            <button
+              type="button"
+              onClick={() => setBulkImportOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs font-bold whitespace-nowrap transition"
+            >
+              <FileSpreadsheet className="w-4 h-4" /> Carga Masiva
+            </button>
           </div>
         </div>
 
@@ -1107,7 +1117,16 @@ export default function DispatchPOSView({
 
       <div id="detalle-despacho" className="order-1 lg:order-2 lg:col-span-5 scroll-mt-20 space-y-4">
         <div className="lg:hidden space-y-3">
-          <h2 className="text-2xl font-extrabold text-white">Nuevo Despacho POS</h2>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-2xl font-extrabold text-white">Nuevo Despacho POS</h2>
+            <button
+              type="button"
+              onClick={() => setBulkImportOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600/30 border border-emerald-500/40 text-emerald-200 text-xs font-bold whitespace-nowrap transition shrink-0"
+            >
+              <FileSpreadsheet className="w-4 h-4" /> Carga Masiva
+            </button>
+          </div>
           {lastCreatedOrder && (
             <div className="bg-emerald-500/15 border border-emerald-500/35 rounded-2xl p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs">
               <div>
@@ -1885,6 +1904,18 @@ export default function DispatchPOSView({
         }}
         busy={savingManualClient}
         existingActionLabel="Sí, usar este cliente"
+      />
+
+      <BulkDispatchImportModal
+        isOpen={bulkImportOpen}
+        onClose={() => setBulkImportOpen(false)}
+        products={products}
+        clients={clients}
+        staff={staff}
+        orders={orders}
+        config={config}
+        activeOperator={activeOperator}
+        showToast={showToast}
       />
     </div>
   );
