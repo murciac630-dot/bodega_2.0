@@ -12,13 +12,17 @@ import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
   calculatePosTotals,
+  compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
+  computeCompactedCourierRouteUpdates,
   computeOrderEditStockDelta,
+  computeReindexedCourierRouteUpdates,
   formatCOP,
   formatFirestoreError,
   formatQuantity,
-  getNextCourierRoutePosition,
   getOrderPaymentBreakdown,
+  isActiveDeliveryOrder,
+  isOrderAssignedToCourier,
   nextConsecutivo,
   parseQuantityInput,
   roundQuantity,
@@ -58,6 +62,7 @@ export default function EditOrderModal({
   const [showManualForm, setShowManualForm] = useState(false);
 
   const [domiciliarioId, setDomiciliarioId] = useState('');
+  const [posicionRuta, setPosicionRuta] = useState(1);
   const [domicilioCosto, setDomicilioCosto] = useState('0');
   const [esDomiExtra, setEsDomiExtra] = useState(false);
   const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
@@ -98,6 +103,15 @@ export default function EditOrderModal({
         ? '__DELIVERY_APP__'
         : order.domiciliarioId || '';
     setDomiciliarioId(courierKey);
+    if (courierKey && courierKey !== '__DELIVERY_APP__') {
+      const courierRouteList = (orders || [])
+        .filter((o) => isActiveDeliveryOrder(o) && isOrderAssignedToCourier(o, courierKey))
+        .sort(compareOrdersForDeliveryRoute);
+      const currentIdx = courierRouteList.findIndex((o) => o.id === order.id);
+      setPosicionRuta(currentIdx >= 0 ? currentIdx + 1 : courierRouteList.length + 1);
+    } else {
+      setPosicionRuta(1);
+    }
     setEsDomiExtra(Boolean(order.esDomiExtra && courierKey && courierKey !== '__DELIVERY_APP__'));
     const refDomCost =
       order.domicilioCostoReferencia !== undefined
@@ -116,23 +130,32 @@ export default function EditOrderModal({
 
     const breakdown = getOrderPaymentBreakdown(order);
     const rawDetailMethod = order.tipoPagoDetalle || order.medioPago || 'Efectivo';
+    const isUnconfirmed = Boolean(
+      order.pagoPorConfirmar === true ||
+        order.medioPago === 'Por Confirmar' ||
+        rawDetailMethod === 'Por Confirmar'
+    );
     const isDeliveredFullyPaid =
       order.estado === 'Entregado' &&
       (Number(order.saldoPendiente) || 0) === 0 &&
       (Number(order.montoPagado) || 0) > 0;
     const shouldUseMixto =
-      breakdown.hasSplit ||
-      breakdown.datafono > 0 ||
-      rawDetailMethod === 'Mixto' ||
-      order.medioPago === 'Mixto' ||
-      order.medioPago === 'Datáfono';
-    const initialMethod = shouldUseMixto
-      ? 'Mixto'
-      : isDeliveredFullyPaid && rawDetailMethod === 'Crédito'
-        ? order.medioPago === 'Transferencia'
-          ? 'Transferencia'
-          : 'Efectivo'
-        : rawDetailMethod;
+      !isUnconfirmed &&
+      (breakdown.hasSplit ||
+        breakdown.datafono > 0 ||
+        rawDetailMethod === 'Mixto' ||
+        order.medioPago === 'Mixto' ||
+        order.medioPago === 'Datáfono');
+    const initialMethod =
+      isUnconfirmed && order.estado !== 'Entregado'
+        ? 'Por Confirmar'
+        : shouldUseMixto
+          ? 'Mixto'
+          : isDeliveredFullyPaid && rawDetailMethod === 'Crédito'
+            ? order.medioPago === 'Transferencia'
+              ? 'Transferencia'
+              : 'Efectivo'
+            : rawDetailMethod;
     setMedioPago(initialMethod);
     setMixtoSplit({
       efectivo: breakdown.efectivo > 0 ? String(breakdown.efectivo) : '',
@@ -202,6 +225,24 @@ export default function EditOrderModal({
       ? couriersList.find((m) => m.id === domiciliarioId) || null
       : null;
   const deliveryMode = isDeliveryApp ? 'DELIVERY_APP' : assignedCourier ? 'INTERNO' : 'RETIRO';
+
+  const activeCourierOtherOrders = useMemo(() => {
+    if (!assignedCourier || !order) return [];
+    return (orders || [])
+      .filter(
+        (o) =>
+          o.id !== order.id &&
+          isActiveDeliveryOrder(o) &&
+          isOrderAssignedToCourier(o, assignedCourier.id)
+      )
+      .sort(compareOrdersForDeliveryRoute);
+  }, [orders, assignedCourier, order]);
+
+  const maxRoutePosition = activeCourierOtherOrders.length + 1;
+  const effectiveRoutePosition = Math.min(
+    Math.max(1, Number(posicionRuta) || 1),
+    maxRoutePosition
+  );
 
   const parsedMixto = useMemo(() => parseMixtoSplit(mixtoSplit), [mixtoSplit]);
 
@@ -465,7 +506,7 @@ export default function EditOrderModal({
             ? await tx.get(nextClientRef)
             : prevClientSnap;
 
-        // Validar ruta y cambio de entrega si cambió de domiciliario o modalidad (solo en pedidos activos)
+        // Validar ruta y cambio de entrega si cambió de domiciliario, modalidad o posición de prioridad (solo en pedidos activos)
         const prevTipoEntrega =
           liveOrder.tipoEntrega ||
           (liveOrder.domiciliario === 'Delivery App'
@@ -478,22 +519,61 @@ export default function EditOrderModal({
           : assignedCourier
             ? 'DOMICILIARIO'
             : 'RETIRO_BODEGA';
-        const courierChanged =
-          (liveOrder.domiciliarioId || null) !== (assignedCourier?.id || null);
+        const prevCourierId = liveOrder.domiciliarioId || null;
+        const nextCourierId = assignedCourier ? assignedCourier.id : null;
+        const courierChanged = prevCourierId !== nextCourierId;
         const deliveryModeChanged = prevTipoEntrega !== nextTipoEntrega;
         const assignmentChanged = courierChanged || deliveryModeChanged;
-        let nextOrderRoutePos = isAlreadyDelivered ? null : liveOrder.ordenRuta ?? null;
+
+        // Leer órdenes activas de ruta (domiciliario destino y domiciliario anterior) antes de cualquier escritura
+        const routeOrderIdsToRead = new Set();
         if (!isAlreadyDelivered) {
-          if (!assignedCourier) {
-            nextOrderRoutePos = null;
-          } else if (assignmentChanged || !nextOrderRoutePos) {
-            nextOrderRoutePos = getNextCourierRoutePosition(
-              assignedCourier.id,
-              orders,
-              order.id
-            );
+          for (const o of orders || []) {
+            if (!o?.id || o.id === order.id || !isActiveDeliveryOrder(o)) continue;
+            if (
+              (nextCourierId && isOrderAssignedToCourier(o, nextCourierId)) ||
+              (courierChanged && prevCourierId && isOrderAssignedToCourier(o, prevCourierId))
+            ) {
+              routeOrderIdsToRead.add(o.id);
+            }
           }
         }
+        const liveRouteSiblingOrders = [];
+        for (const siblingId of routeOrderIdsToRead) {
+          const siblingSnap = await tx.get(getDocRef('orders', siblingId));
+          if (siblingSnap.exists()) {
+            liveRouteSiblingOrders.push({ id: siblingSnap.id, ...siblingSnap.data() });
+          }
+        }
+
+        let nextOrderRoutePos = isAlreadyDelivered ? null : liveOrder.ordenRuta ?? null;
+        let siblingRouteUpdates = [];
+        if (!isAlreadyDelivered) {
+          if (!nextCourierId) {
+            nextOrderRoutePos = null;
+          } else {
+            const reindexed = computeReindexedCourierRouteUpdates({
+              targetOrderId: order.id,
+              targetCourierId: nextCourierId,
+              desiredPosition: effectiveRoutePosition,
+              activeOrders: liveRouteSiblingOrders
+            });
+            nextOrderRoutePos = reindexed.finalOrderRoutePos;
+            siblingRouteUpdates.push(...reindexed.otherOrderUpdates);
+          }
+          if (courierChanged && prevCourierId) {
+            const compactedPrev = computeCompactedCourierRouteUpdates({
+              courierId: prevCourierId,
+              excludeOrderId: order.id,
+              activeOrders: liveRouteSiblingOrders
+            });
+            siblingRouteUpdates.push(...compactedPrev);
+          }
+        }
+        const routePositionChanged =
+          !isAlreadyDelivered &&
+          Boolean(nextCourierId) &&
+          Number(liveOrder.ordenRuta || 0) !== Number(nextOrderRoutePos || 0);
 
         // Validar stock y pendientes por cada producto modificado
         const stockPatches = [];
@@ -757,9 +837,11 @@ export default function EditOrderModal({
         const prevCostoDespacho = Number(liveOrder.costoDomicilioDespacho) || 0;
         const deltaCostoDespacho = liveTotals.costoDomicilioDespacho - prevCostoDespacho;
 
+        const isPagoPorConfirmar = !isAlreadyDelivered && medioPago === 'Por Confirmar';
         const hasProofStill = Boolean(liveOrder.tieneSoportePago && nextTransfer > 0);
-        const valorEsperadoEntrega =
-          resolvedMedioPago === 'Crédito'
+        const valorEsperadoEntrega = isPagoPorConfirmar
+          ? liveTotals.totalACobrar
+          : resolvedMedioPago === 'Crédito'
             ? 0
             : medioPago === 'Mixto'
               ? liveTotals.saldoCredito > 0
@@ -770,8 +852,9 @@ export default function EditOrderModal({
               : hasProofStill
                 ? 0
                 : liveTotals.montoPagadoHoy;
-        const medioEsperadoEntrega =
-          resolvedMedioPago === 'Crédito'
+        const medioEsperadoEntrega = isPagoPorConfirmar
+          ? 'Por Confirmar'
+          : resolvedMedioPago === 'Crédito'
             ? 'Crédito'
             : medioPago === 'Mixto'
               ? liveTotals.saldoCredito > 0
@@ -804,12 +887,15 @@ export default function EditOrderModal({
         const resetCourierFlowPatch =
           !isAlreadyDelivered && assignmentChanged
             ? {
+                asignadoAt: nowIso,
                 ordenAceptadaAt: null,
                 saludoWhatsappAt: null,
                 llegadaClienteAt: null,
                 ordenRutaActualizadoAt: nowIso
               }
-            : {};
+            : routePositionChanged
+              ? { ordenRutaActualizadoAt: nowIso }
+              : {};
 
         const deliveredPaymentSyncPatch = isAlreadyDelivered
           ? {
@@ -866,6 +952,7 @@ export default function EditOrderModal({
           montoPagadoDatafono: nextDatafono,
           valorEsperadoEntrega,
           medioEsperadoEntrega,
+          pagoPorConfirmar: isPagoPorConfirmar,
           medioPago: resolvedMedioPago,
           tipoPagoDetalle: medioPago,
           soporteCargadoEnBodega: Boolean(liveOrder.soporteCargadoEnBodega && hasProofStill),
@@ -881,6 +968,15 @@ export default function EditOrderModal({
             ? { movimientosAjusteIds: [...prevAdjustIds, adjustMovRef.id] }
             : {})
         });
+
+        for (const routeUpd of siblingRouteUpdates) {
+          tx.update(getDocRef('orders', routeUpd.id), {
+            ordenRuta: routeUpd.ordenRuta,
+            ordenRutaActualizadoAt: nowIso,
+            ultimoCambioPor: activeOperator.nombre,
+            ultimoCambioPorId: activeOperator.id
+          });
+        }
 
         for (const sp of stockPatches) {
           const prodPatch = {
@@ -1227,7 +1323,26 @@ export default function EditOrderModal({
               onChange={(e) => {
                 const nextId = e.target.value;
                 setDomiciliarioId(nextId);
-                if (!nextId || nextId === '__DELIVERY_APP__') setEsDomiExtra(false);
+                if (!nextId || nextId === '__DELIVERY_APP__') {
+                  setEsDomiExtra(false);
+                  setPosicionRuta(1);
+                } else {
+                  const nextRouteList = (orders || [])
+                    .filter(
+                      (o) =>
+                        o.id !== order.id &&
+                        isActiveDeliveryOrder(o) &&
+                        isOrderAssignedToCourier(o, nextId)
+                    )
+                    .sort(compareOrdersForDeliveryRoute);
+                  if (nextId === order.domiciliarioId && order.ordenRuta) {
+                    setPosicionRuta(
+                      Math.min(Math.max(1, Number(order.ordenRuta) || 1), nextRouteList.length + 1)
+                    );
+                  } else {
+                    setPosicionRuta(nextRouteList.length + 1);
+                  }
+                }
               }}
               className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-white"
             >
@@ -1252,6 +1367,55 @@ export default function EditOrderModal({
             />
           </div>
         </div>
+
+        {assignedCourier && order.estado !== 'Entregado' && (
+          <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <label
+                htmlFor="edit-order-route-pos"
+                className="font-bold text-cyan-200 text-xs"
+              >
+                Posición de prioridad de entrega ({assignedCourier.nombre})
+              </label>
+              <span className="text-[11px] font-bold text-cyan-300">
+                {activeCourierOtherOrders.length}{' '}
+                {activeCourierOtherOrders.length === 1 ? 'otra parada activa' : 'otras paradas activas'}
+              </span>
+            </div>
+            <select
+              id="edit-order-route-pos"
+              value={effectiveRoutePosition}
+              onChange={(e) => setPosicionRuta(Math.max(1, Number(e.target.value) || 1))}
+              className="w-full p-2 bg-[#0f1229] border border-cyan-400/40 rounded-lg text-xs text-white font-semibold"
+            >
+              {Array.from({ length: maxRoutePosition }, (_, idx) => idx + 1).map((pos) => (
+                <option key={pos} value={pos}>
+                  Parada #{pos}{' '}
+                  {pos === 1
+                    ? '(Prioridad #1 · Entregar primero)'
+                    : pos === maxRoutePosition
+                      ? '(Al final de la ruta)'
+                      : ''}
+                </option>
+              ))}
+            </select>
+            {activeCourierOtherOrders.length > 0 && (
+              <div className="space-y-1 max-h-24 overflow-y-auto pt-1 border-t border-cyan-500/20">
+                {activeCourierOtherOrders.map((o, idx) => (
+                  <div
+                    key={o.id}
+                    className="flex items-center justify-between text-[11px] text-slate-300 bg-[#0f1229]/70 px-2 py-1 rounded"
+                  >
+                    <span className="truncate">
+                      <strong className="text-cyan-300">#{idx + 1}</strong> {o.consecutivo} · {o.clienteNombre}
+                    </span>
+                    <span className="text-[10px] text-slate-400 shrink-0 ml-2">{o.estado}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {assignedCourier && (
           <label className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/35 rounded-xl p-3 cursor-pointer">
@@ -1371,6 +1535,22 @@ export default function EditOrderModal({
               </button>
             ))}
           </div>
+          {order.estado !== 'Entregado' && (
+            <button
+              type="button"
+              onClick={() => {
+                setMedioPago('Por Confirmar');
+                setMixtoSplit(EMPTY_MIXTO_SPLIT);
+              }}
+              className={`mt-1.5 w-full py-2 px-3 rounded-xl text-xs font-extrabold border transition ${
+                medioPago === 'Por Confirmar'
+                  ? 'bg-amber-500 text-slate-950 border-amber-300'
+                  : 'bg-amber-500/10 text-amber-200 border-amber-500/35 hover:bg-amber-500/20'
+              }`}
+            >
+              Confirmar forma de pago {medioPago === 'Por Confirmar' ? '✓ (Por definir al cobrar)' : ''}
+            </button>
+          )}
           {medioPago === 'Mixto' && (
             <MixtoPaymentSelector
               totalTarget={totals.totalACobrar}

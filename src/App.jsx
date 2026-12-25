@@ -7,6 +7,7 @@ import {
 } from 'firebase/auth';
 import { onSnapshot, query, updateDoc, where } from 'firebase/firestore';
 import {
+  AlertTriangle,
   ArrowLeftRight,
   Bell,
   CalendarDays,
@@ -37,7 +38,9 @@ import {
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
+  DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
   buildCsvContent,
+  collectDueDeliveryPendingAlerts,
   compareByDateDesc,
   compareProductsBySkuAsc,
   computeDailyGoalIncomeBreakdown,
@@ -57,6 +60,7 @@ import {
   notifyCourierShiftEvent,
   notifyDailySalesGoalReached,
   notifyNewOrderAssigned,
+  notifyPendingDeliveryReminder,
   notifyScheduleUpdated,
   notifyStaffOrderUpdate,
   registerServiceWorker,
@@ -850,6 +854,94 @@ export default function App() {
     );
   }, [isAdmin, activeOperator, movements, orders, goalClockTick, config?.metaVentasDiaria, showToast]);
 
+  // Alerta recurrente cada 15 min por cada entrega pendiente desde su asignación hasta confirmar entrega
+  const [deliveryAlertClockTick, setDeliveryAlertClockTick] = useState(0);
+  const deliveryAlertNotifiedRef = useRef(null);
+
+  useEffect(() => {
+    if (!activeOperator) return undefined;
+    const timer = setInterval(() => {
+      setDeliveryAlertClockTick((t) => t + 1);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [activeOperator]);
+
+  const overduePendingAlerts = useMemo(() => {
+    if (!activeOperator) return [];
+    const { overdueOrders } = collectDueDeliveryPendingAlerts(orders, {
+      nowMs: Date.now(),
+      notifiedMap: {},
+      intervalMinutes: DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
+      isDom: isDomiciliario,
+      operatorId: activeOperator.id
+    });
+    return overdueOrders;
+  }, [activeOperator, orders, isDomiciliario, deliveryAlertClockTick]);
+
+  useEffect(() => {
+    if (!activeOperator || orders.length === 0) return;
+    const STORAGE_KEY = 'ferco_delivery_15m_alerts_v1';
+    let notifiedMap = deliveryAlertNotifiedRef.current;
+    if (!notifiedMap) {
+      try {
+        const raw = typeof window !== 'undefined' ? window.localStorage.getItem(STORAGE_KEY) : null;
+        notifiedMap = raw ? JSON.parse(raw) : {};
+      } catch {
+        notifiedMap = {};
+      }
+      if (!notifiedMap || typeof notifiedMap !== 'object') notifiedMap = {};
+      deliveryAlertNotifiedRef.current = notifiedMap;
+    }
+
+    const { newlyDueAlerts, activeIds } = collectDueDeliveryPendingAlerts(orders, {
+      nowMs: Date.now(),
+      notifiedMap,
+      intervalMinutes: DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
+      isDom: isDomiciliario,
+      operatorId: activeOperator.id
+    });
+
+    // Limpiar del mapa pedidos ya entregados o anulados
+    let mapChanged = false;
+    Object.keys(notifiedMap).forEach((id) => {
+      if (!activeIds.has(id)) {
+        delete notifiedMap[id];
+        mapChanged = true;
+      }
+    });
+
+    if (newlyDueAlerts.length > 0) {
+      newlyDueAlerts.forEach(({ order, elapsedMinutes, milestone }) => {
+        notifiedMap[order.id] = milestone;
+        mapChanged = true;
+      });
+      const top = newlyDueAlerts[0];
+      notifyPendingDeliveryReminder(top.order, top.elapsedMinutes, top.milestone);
+      if (newlyDueAlerts.length === 1) {
+        showToast(
+          `⏰ Alerta 15m: ${top.order.consecutivo || 'Pedido'} (${top.order.clienteNombre || 'Cliente'}) lleva ${top.elapsedMinutes} min pendiente`,
+          'warning'
+        );
+      } else {
+        showToast(
+          `⏰ Alerta 15m: ${newlyDueAlerts.length} entregas llevan más de 15 min pendientes (${top.order.consecutivo}: ${top.elapsedMinutes} min)`,
+          'warning'
+        );
+      }
+    }
+
+    if (mapChanged) {
+      deliveryAlertNotifiedRef.current = { ...notifiedMap };
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(notifiedMap));
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+    }
+  }, [activeOperator, orders, isDomiciliario, deliveryAlertClockTick, showToast]);
+
   const pendingQuickNotesCount = useMemo(
     () => quickNotes.filter((n) => n.estado !== 'PROCESADA').length,
     [quickNotes]
@@ -1489,6 +1581,61 @@ export default function App() {
                 </button>
               )}
             </div>
+          </div>
+        )}
+
+        {overduePendingAlerts.length > 0 && (
+          <div className="mb-4 rounded-2xl border border-amber-400/50 bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-amber-500/15 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg shadow-amber-950/30">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-8 h-8 rounded-xl bg-amber-500/25 border border-amber-400/40 flex items-center justify-center shrink-0 mt-0.5">
+                <AlertTriangle className="w-4 h-4 text-amber-300 animate-pulse" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-extrabold text-amber-200">
+                  ⏰ {overduePendingAlerts.length}{' '}
+                  {overduePendingAlerts.length === 1
+                    ? 'entrega pendiente supera los 15 min'
+                    : 'entregas pendientes superan los 15 min'}
+                  <span className="ml-2 text-[10px] font-semibold text-amber-300/80">
+                    (recordatorio automático cada 15 min hasta confirmar entrega)
+                  </span>
+                </p>
+                <div className="flex flex-wrap gap-1.5 mt-1.5">
+                  {overduePendingAlerts.slice(0, 4).map(({ order, elapsedMinutes, severity }) => (
+                    <button
+                      key={order.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveTab('deliveries');
+                        setFocusedOrderId(order.id);
+                      }}
+                      className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border transition-colors ${
+                        severity === 'critical'
+                          ? 'bg-rose-500/25 border-rose-400/50 text-rose-100 hover:bg-rose-500/35'
+                          : 'bg-amber-500/20 border-amber-400/40 text-amber-100 hover:bg-amber-500/30'
+                      }`}
+                    >
+                      {order.consecutivo || 'Pedido'} · {elapsedMinutes} min ·{' '}
+                      {order.domiciliario || 'Sin asignar'}
+                    </button>
+                  ))}
+                  {overduePendingAlerts.length > 4 && (
+                    <span className="text-[11px] font-semibold text-amber-200/80 self-center">
+                      +{overduePendingAlerts.length - 4} más
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            {activeTab !== 'deliveries' && (
+              <button
+                type="button"
+                onClick={() => setActiveTab('deliveries')}
+                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black shrink-0 self-start sm:self-center"
+              >
+                Ver Entregas
+              </button>
+            )}
           </div>
         )}
 

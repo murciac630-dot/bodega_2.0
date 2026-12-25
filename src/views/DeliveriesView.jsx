@@ -57,8 +57,10 @@ import {
   calcularRepartoFinanciero,
   calculateCourierSettlement,
   compareOrdersForDeliveryRoute,
+  computeCompactedCourierRouteUpdates,
   computeCourierRouteMap,
   computeOrderCancelStockRestore,
+  computeReindexedCourierRouteUpdates,
   doesDeliveryConfirmationRequireProof,
   formatCOP,
   formatDateTime,
@@ -68,6 +70,7 @@ import {
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
   getDefaultShiftType,
+  getDeliveryPendingAlertState,
   getNavigationAppLabel,
   getOrderExpectedDeliveryCollection,
   hasResolvableNavigationDestination,
@@ -132,7 +135,16 @@ export default function DeliveriesView({
   const [editOrderTarget, setEditOrderTarget] = useState(null);
   const [reassignModalOrder, setReassignModalOrder] = useState(null);
   const [reassignCourierKey, setReassignCourierKey] = useState('');
+  const [reassignRoutePosition, setReassignRoutePosition] = useState(1);
   const [reassignEsDomiExtra, setReassignEsDomiExtra] = useState(false);
+  const [pendingTimerNowMs, setPendingTimerNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    const timer = setInterval(() => {
+      setPendingTimerNowMs(Date.now());
+    }, 30000);
+    return () => clearInterval(timer);
+  }, []);
   const [annulledForm, setAnnulledForm] = useState({
     clienteId: '',
     clienteNombre: '',
@@ -475,10 +487,20 @@ export default function DeliveriesView({
     setGuidedOrderId(order.id);
     setCobrarOpen(false);
     setCobrarValidated(false);
+    const defaultIsUnconfirmed = expected.medioEsperado === 'Por Confirmar';
     const defaultIsTransfer = expected.medioEsperado === 'Transferencia';
     const defaultIsDatafono = expected.medioEsperado === 'Datáfono';
     const defaultIsMixto = expected.medioEsperado === 'Mixto';
-    if (defaultIsMixto) {
+    if (defaultIsUnconfirmed) {
+      setUseCashPay(false);
+      setUseTransferPay(false);
+      setUseDatafonoPay(false);
+      setUseCreditPay(false);
+      setCashReceivedInput('0');
+      setTransferReceivedInput('0');
+      setDatafonoReceivedInput('0');
+      setCreditPlannedInput('0');
+    } else if (defaultIsMixto) {
       const ordCash = Math.max(0, Math.round(Number(order.montoPagadoEfectivo) || 0));
       const ordTransfer = Math.max(0, Math.round(Number(order.montoPagadoTransferencia) || 0));
       const ordDatafono = Math.max(0, Math.round(Number(order.montoPagadoDatafono) || 0));
@@ -943,6 +965,26 @@ export default function DeliveriesView({
     }
   };
 
+  const reassignTargetOtherOrders = useMemo(() => {
+    if (!reassignModalOrder || !reassignCourierKey || reassignCourierKey === '__DELIVERY_APP__') {
+      return [];
+    }
+    return (orders || [])
+      .filter(
+        (o) =>
+          o.id !== reassignModalOrder.id &&
+          isActiveDeliveryOrder(o) &&
+          isOrderAssignedToCourier(o, reassignCourierKey)
+      )
+      .sort(compareOrdersForDeliveryRoute);
+  }, [orders, reassignModalOrder, reassignCourierKey]);
+
+  const reassignMaxRoutePosition = reassignTargetOtherOrders.length + 1;
+  const effectiveReassignRoutePosition = Math.min(
+    Math.max(1, Number(reassignRoutePosition) || 1),
+    reassignMaxRoutePosition
+  );
+
   const openReassignModal = (order) => {
     if (!order || (!isAdmin && !isDesp)) return;
     const key =
@@ -951,6 +993,15 @@ export default function DeliveriesView({
         : order.domiciliarioId || '';
     setReassignModalOrder(order);
     setReassignCourierKey(key);
+    if (key && key !== '__DELIVERY_APP__') {
+      const courierRouteList = (orders || [])
+        .filter((o) => isActiveDeliveryOrder(o) && isOrderAssignedToCourier(o, key))
+        .sort(compareOrdersForDeliveryRoute);
+      const currentIdx = courierRouteList.findIndex((o) => o.id === order.id);
+      setReassignRoutePosition(currentIdx >= 0 ? currentIdx + 1 : courierRouteList.length + 1);
+    } else {
+      setReassignRoutePosition(1);
+    }
     setReassignEsDomiExtra(Boolean(order.esDomiExtra));
   };
 
@@ -983,32 +1034,88 @@ export default function DeliveriesView({
       const nowIso = new Date().toISOString();
       let summaryLabel = '';
       let didChangeAssignment = false;
+      let didChangeRoutePos = false;
+      let appliedRoutePos = null;
 
       await runTransaction(db, async (tx) => {
         const ref = getDocRef('orders', target.id);
         const snap = await tx.get(ref);
         if (!snap.exists()) throw new Error('El pedido ya no existe');
         const liveOrder = { id: snap.id, ...snap.data() };
-        const { patch, assignmentChanged } = buildOrderReassignmentPatch({
+
+        const prevCourierId = liveOrder.domiciliarioId || null;
+        const nextCourierId = !isApp && nextCourier?.id ? nextCourier.id : null;
+        const siblingIdsToRead = new Set();
+        for (const o of orders || []) {
+          if (!o?.id || o.id === target.id || !isActiveDeliveryOrder(o)) continue;
+          if (
+            (nextCourierId && isOrderAssignedToCourier(o, nextCourierId)) ||
+            (prevCourierId && prevCourierId !== nextCourierId && isOrderAssignedToCourier(o, prevCourierId))
+          ) {
+            siblingIdsToRead.add(o.id);
+          }
+        }
+        const liveSiblingOrders = [];
+        for (const sid of siblingIdsToRead) {
+          const siblingSnap = await tx.get(getDocRef('orders', sid));
+          if (siblingSnap.exists()) {
+            liveSiblingOrders.push({ id: siblingSnap.id, ...siblingSnap.data() });
+          }
+        }
+
+        let desiredPos = null;
+        const siblingRouteUpdates = [];
+        if (nextCourierId) {
+          const reindexed = computeReindexedCourierRouteUpdates({
+            targetOrderId: target.id,
+            targetCourierId: nextCourierId,
+            desiredPosition: effectiveReassignRoutePosition,
+            activeOrders: liveSiblingOrders
+          });
+          desiredPos = reindexed.finalOrderRoutePos;
+          siblingRouteUpdates.push(...reindexed.otherOrderUpdates);
+        }
+        if (prevCourierId && prevCourierId !== nextCourierId) {
+          const compacted = computeCompactedCourierRouteUpdates({
+            courierId: prevCourierId,
+            excludeOrderId: target.id,
+            activeOrders: liveSiblingOrders
+          });
+          siblingRouteUpdates.push(...compacted);
+        }
+
+        const { patch, assignmentChanged, routePositionChanged } = buildOrderReassignmentPatch({
           liveOrder,
           nextCourier,
           isDeliveryApp: isApp,
           deliveryAppPago: liveOrder.deliveryAppPago || 'CLIENTE',
           esDomiExtra: reassignEsDomiExtra,
-          orders,
+          desiredRoutePosition: desiredPos,
+          orders: liveSiblingOrders,
           operator: activeOperator,
           nowIso
         });
         didChangeAssignment = assignmentChanged;
+        didChangeRoutePos = routePositionChanged;
+        appliedRoutePos = patch.ordenRuta;
         summaryLabel = patch.domiciliario;
         tx.update(ref, patch);
+
+        for (const upd of siblingRouteUpdates) {
+          tx.update(getDocRef('orders', upd.id), {
+            ordenRuta: upd.ordenRuta,
+            ordenRutaActualizadoAt: nowIso,
+            ultimoCambioPor: activeOperator.nombre,
+            ultimoCambioPorId: activeOperator.id
+          });
+        }
       });
 
       logSystemActivity({
         operator: activeOperator,
         accion: 'PEDIDO_REASIGNADO',
         categoria: 'DESPACHOS',
-        descripcion: `Pedido ${target.consecutivo} (${target.clienteNombre || 'Cliente'}) reasignado de ${target.domiciliario || 'Sin asignar'} a ${summaryLabel}${reassignEsDomiExtra && nextCourier ? ' [DOMI EXTRA]' : ''}`,
+        descripcion: `Pedido ${target.consecutivo} (${target.clienteNombre || 'Cliente'}) reasignado de ${target.domiciliario || 'Sin asignar'} a ${summaryLabel}${appliedRoutePos ? ` (Prioridad Parada #${appliedRoutePos})` : ''}${reassignEsDomiExtra && nextCourier ? ' [DOMI EXTRA]' : ''}`,
         referenciaId: target.id,
         referenciaCodigo: target.consecutivo,
         config,
@@ -1018,8 +1125,10 @@ export default function DeliveriesView({
       setReassignModalOrder(null);
       showToast(
         didChangeAssignment
-          ? `Pedido ${target.consecutivo} reasignado a ${summaryLabel} (reiniciado en Pendiente)`
-          : `Asignación de ${target.consecutivo} actualizada (${summaryLabel})`
+          ? `Pedido ${target.consecutivo} reasignado a ${summaryLabel}${appliedRoutePos ? ` · Parada #${appliedRoutePos}` : ''} (reiniciado en Pendiente)`
+          : didChangeRoutePos && appliedRoutePos
+            ? `Prioridad de ${target.consecutivo} actualizada a Parada #${appliedRoutePos} (${summaryLabel})`
+            : `Asignación de ${target.consecutivo} actualizada (${summaryLabel})`
       );
     } catch (err) {
       console.error(err);
@@ -1035,20 +1144,36 @@ export default function DeliveriesView({
 
   const openDeliverModal = (order) => {
     const { valorEsperado, medioEsperado } = getOrderExpectedDeliveryCollection(order);
+    const isUnconfirmed = medioEsperado === 'Por Confirmar';
     setDeliverModalOrder(order);
-    setConfirmMode('COMPLETO');
-    setDeliveryPaymentMethod(medioEsperado);
+    setConfirmMode(isUnconfirmed ? 'NOVEDAD' : 'COMPLETO');
+    setDeliveryPaymentMethod(isUnconfirmed ? 'Efectivo' : medioEsperado);
     setReceivedAmount(String(valorEsperado));
-    setDeliverMixtoSplit({
-      efectivo: Number(order.montoPagadoEfectivo) > 0 ? String(Math.round(order.montoPagadoEfectivo)) : '',
-      transferencia:
-        Number(order.montoPagadoTransferencia) > 0
-          ? String(Math.round(order.montoPagadoTransferencia))
-          : '',
-      credito: Number(order.saldoPendiente) > 0 ? String(Math.round(order.saldoPendiente)) : '',
-      datafono:
-        Number(order.montoPagadoDatafono) > 0 ? String(Math.round(order.montoPagadoDatafono)) : ''
-    });
+    setDeliverMixtoSplit(
+      isUnconfirmed
+        ? {
+            efectivo: valorEsperado > 0 ? String(valorEsperado) : '',
+            transferencia: '',
+            credito: '',
+            datafono: ''
+          }
+        : {
+            efectivo:
+              Number(order.montoPagadoEfectivo) > 0
+                ? String(Math.round(order.montoPagadoEfectivo))
+                : '',
+            transferencia:
+              Number(order.montoPagadoTransferencia) > 0
+                ? String(Math.round(order.montoPagadoTransferencia))
+                : '',
+            credito:
+              Number(order.saldoPendiente) > 0 ? String(Math.round(order.saldoPendiente)) : '',
+            datafono:
+              Number(order.montoPagadoDatafono) > 0
+                ? String(Math.round(order.montoPagadoDatafono))
+                : ''
+          }
+    );
     setDeliveryNotes('');
     setProofDataUrls([]);
     setCompressingProof(false);
@@ -1387,15 +1512,30 @@ export default function DeliveriesView({
                     ? liveExpectedMethod
                     : 'Crédito';
 
-        const amountDiff = totalReceived - liveExpected;
+        const isUnconfirmedExpected =
+          liveExpectedMethod === 'Por Confirmar' || liveOrder.pagoPorConfirmar === true;
+        const canApplyDirectUnconfirmedCredit =
+          isUnconfirmedExpected &&
+          !isDom &&
+          pendingBefore === 0 &&
+          Boolean(clientRef && liveClientSnap?.exists());
+        const directUnconfirmedCreditAmt = canApplyDirectUnconfirmedCredit
+          ? finalMethod === 'Crédito'
+            ? Math.max(0, liveExpected - totalReceived)
+            : Math.min(Math.max(0, liveExpected - totalReceived), creditRepAmt)
+          : 0;
+
+        const amountDiff = totalReceived + directUnconfirmedCreditAmt - liveExpected;
         const methodDiff =
           liveExpected > 0 &&
-          ((liveExpectedMethod !== 'Mixto' && finalMethod !== liveExpectedMethod) ||
-            (liveExpectedMethod !== 'Mixto' && receivedMethodsCount > 1) ||
-            creditRepAmt > 0);
+          (isUnconfirmedExpected
+            ? !canApplyDirectUnconfirmedCredit && (creditRepAmt > 0 || finalMethod === 'Crédito')
+            : (liveExpectedMethod !== 'Mixto' && finalMethod !== liveExpectedMethod) ||
+              (liveExpectedMethod !== 'Mixto' && receivedMethodsCount > 1) ||
+              creditRepAmt > 0);
         const flagNovelty = amountDiff !== 0 || methodDiff;
 
-        let nextSaldoPendiente = pendingBefore;
+        let nextSaldoPendiente = pendingBefore + directUnconfirmedCreditAmt;
         let nextMontoPagado = paidBefore;
         let nextCash = cashBefore;
         let nextTransfer = transferBefore;
@@ -1405,7 +1545,8 @@ export default function DeliveriesView({
             ? 'Mixto'
             : finalMethod === 'Transferencia' ||
                 finalMethod === 'Efectivo' ||
-                finalMethod === 'Datáfono'
+                finalMethod === 'Datáfono' ||
+                (finalMethod === 'Crédito' && isUnconfirmedExpected)
               ? finalMethod
               : liveOrder.medioPago || finalMethod;
         const nextRecaudoEfectivo = (Number(liveOrder.recaudoEfectivoEntrega) || 0) + cashAmt;
@@ -1617,7 +1758,7 @@ export default function DeliveriesView({
             !skipClientCxCDecrement && collectedForOrder > 0
               ? Math.min(liveCxC, collectedForOrder)
               : 0;
-          const cxcAfterOrder = Math.max(0, liveCxC - safeOrderCxCReduction);
+          const cxcAfterOrder = Math.max(0, liveCxC - safeOrderCxCReduction + directUnconfirmedCreditAmt);
 
           if (creditSurplus > 0 || (cxcAfterOrder > 0 && liveAFavor > 0)) {
             const alloc = allocateClientPaymentWithCreditPriority({
@@ -1643,7 +1784,7 @@ export default function DeliveriesView({
               finalFavorTransfer = Math.max(0, surplusTransfer - surplusCxCTransfer);
               finalFavorDatafono = Math.max(0, surplusDatafono - surplusCxCDatafono);
             }
-          } else if (safeOrderCxCReduction > 0) {
+          } else if (safeOrderCxCReduction > 0 || directUnconfirmedCreditAmt > 0) {
             computedNextClientCxC = cxcAfterOrder;
           }
         }
@@ -1706,6 +1847,7 @@ export default function DeliveriesView({
         const orderUpdatePatch = {
           estado: 'Entregado',
           ordenRuta: null,
+          pagoPorConfirmar: false,
           medioPago: nextMedioPago,
           montoPagado: nextMontoPagado,
           montoPagadoEfectivo: nextCash,
@@ -1780,6 +1922,7 @@ export default function DeliveriesView({
         if (
           clientRef &&
           ((!skipClientCxCDecrement && collectedForOrder > 0) ||
+            directUnconfirmedCreditAmt > 0 ||
             creditSurplus > 0 ||
             existingFavorAppliedToCxC > 0)
         ) {
@@ -2078,8 +2221,19 @@ export default function DeliveriesView({
       return showToast('Ingresa un valor recibido válido mayor o igual a cero', 'warning');
     }
 
-    const isShortfall = deliverEffectiveAmount < deliverExpected.valorEsperado;
+    const isUnconfirmedMethod = deliverExpected.medioEsperado === 'Por Confirmar';
+    const creditReportedAmount =
+      deliverEffectiveMethod === 'Crédito'
+        ? deliverExpected.valorEsperado
+        : deliverEffectiveMethod === 'Mixto'
+          ? parsedDeliverMixto.credito
+          : 0;
+    const isShortfall =
+      isUnconfirmedMethod && !isDom && Boolean(deliverModalOrder.clienteId)
+        ? deliverEffectiveAmount + creditReportedAmount < deliverExpected.valorEsperado
+        : deliverEffectiveAmount < deliverExpected.valorEsperado;
     const isMethodChanged =
+      !isUnconfirmedMethod &&
       deliverExpected.valorEsperado > 0 &&
       deliverEffectiveMethod !== deliverExpected.medioEsperado;
     const cleanNotes = deliveryNotes.trim().slice(0, 500);
@@ -2109,8 +2263,6 @@ export default function DeliveriesView({
         : deliverEffectiveMethod === 'Datáfono'
           ? deliverEffectiveAmount
           : 0;
-    const creditReportedAmount =
-      deliverEffectiveMethod === 'Mixto' ? parsedDeliverMixto.credito : 0;
 
     await executeDeliveryConfirmation({
       order: deliverModalOrder,
@@ -3576,6 +3728,27 @@ export default function DeliveriesView({
                             {flowBadge.text}
                           </span>
                         )}
+                        {isActiveOrder && (() => {
+                          const timer = getDeliveryPendingAlertState(o, pendingTimerNowMs);
+                          if (!timer.active) return null;
+                          return (
+                            <span
+                              title="Alerta automática cada 15 minutos hasta confirmar la entrega"
+                              className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
+                                timer.severity === 'critical'
+                                  ? 'bg-rose-500/25 text-rose-100 border-rose-400/60 animate-pulse'
+                                  : timer.severity === 'warning'
+                                    ? 'bg-amber-500/25 text-amber-100 border-amber-400/55'
+                                    : 'bg-indigo-500/15 text-indigo-200 border-indigo-400/35'
+                              }`}
+                            >
+                              <Clock className="w-3 h-3 shrink-0" />
+                              {timer.isOverdue
+                                ? `${timer.elapsedMinutes} min pendiente · Alerta ${timer.milestone * 15}m`
+                                : `${timer.elapsedMinutes} min · alerta en ${timer.minutesUntilNext}m`}
+                            </span>
+                          );
+                        })()}
                       </div>
                       <StatusBadge status={o.estado} />
                     </div>
@@ -3598,7 +3771,8 @@ export default function DeliveriesView({
                         className={`mt-2.5 rounded-xl px-3 py-2 border text-xs flex items-center justify-between gap-2 ${
                           deliveryInstruction.type === 'SOLO_ENTREGAR'
                             ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-100'
-                            : deliveryInstruction.type === 'COBRAR_EXCEDENTE'
+                            : deliveryInstruction.type === 'COBRAR_EXCEDENTE' ||
+                                deliveryInstruction.type === 'CONFIRMAR_PAGO'
                               ? 'bg-amber-500/20 border-amber-400/60 text-amber-100'
                               : deliveryInstruction.type === 'CREDITO'
                                 ? 'bg-purple-500/20 border-purple-400/50 text-purple-100'
@@ -3758,6 +3932,32 @@ export default function DeliveriesView({
                             Falta soporte de pago
                           </span>
                         )}
+                      {isActiveOrder && deliveryInstruction.type === 'CONFIRMAR_PAGO' && (
+                        <span className="text-[11px] font-extrabold px-2 py-0.5 rounded-md bg-amber-500/20 text-amber-200 border border-amber-400/50">
+                          Pago por confirmar
+                        </span>
+                      )}
+                      {isActiveOrder && (() => {
+                        const timer = getDeliveryPendingAlertState(o, pendingTimerNowMs);
+                        if (!timer.active) return null;
+                        return (
+                          <span
+                            title="Alerta automática cada 15 minutos hasta confirmar la entrega"
+                            className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
+                              timer.severity === 'critical'
+                                ? 'bg-rose-500/25 text-rose-100 border-rose-400/60 animate-pulse'
+                                : timer.severity === 'warning'
+                                  ? 'bg-amber-500/25 text-amber-100 border-amber-400/55'
+                                  : 'bg-indigo-500/15 text-indigo-200 border-indigo-400/35'
+                            }`}
+                          >
+                            <Clock className="w-3 h-3 shrink-0" />
+                            {timer.isOverdue
+                              ? `${timer.elapsedMinutes} min pendiente · Alerta ${timer.milestone * 15}m`
+                              : `${timer.elapsedMinutes} min · alerta en ${timer.minutesUntilNext}m`}
+                          </span>
+                        );
+                      })()}
                     </div>
                     <div className="flex items-center gap-1.5">
                       {canReorderRoutes && routeInfo && routeInfo.totalStops > 1 && (
@@ -3791,7 +3991,8 @@ export default function DeliveriesView({
                       className={`mt-2.5 rounded-xl px-3 py-2 border text-xs ${
                         deliveryInstruction.type === 'SOLO_ENTREGAR'
                           ? 'bg-emerald-500/20 border-emerald-400/60 text-emerald-100'
-                          : deliveryInstruction.type === 'COBRAR_EXCEDENTE'
+                          : deliveryInstruction.type === 'COBRAR_EXCEDENTE' ||
+                              deliveryInstruction.type === 'CONFIRMAR_PAGO'
                             ? 'bg-amber-500/20 border-amber-400/60 text-amber-100'
                             : deliveryInstruction.type === 'CREDITO'
                               ? 'bg-purple-500/20 border-purple-400/50 text-purple-100'
@@ -4076,9 +4277,15 @@ export default function DeliveriesView({
                           type="button"
                           disabled={isBusy}
                           onClick={() => openDeliverModal(o)}
-                          className="px-3 py-2 bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white text-xs font-bold rounded-xl"
+                          className={`px-3 py-2 disabled:opacity-50 text-white text-xs font-bold rounded-xl ${
+                            deliveryInstruction.type === 'CONFIRMAR_PAGO'
+                              ? 'bg-gradient-to-r from-amber-500 to-orange-500 hover:from-amber-400 hover:to-orange-400 text-slate-950 font-extrabold'
+                              : 'bg-emerald-600 hover:bg-emerald-500'
+                          }`}
                         >
-                          Confirmar Entrega
+                          {deliveryInstruction.type === 'CONFIRMAR_PAGO'
+                            ? 'Cobrar / Confirmar Entrega'
+                            : 'Confirmar Entrega'}
                         </button>
                       )}
                     {((canEditUndeliveredOrder && isActiveOrder) ||
@@ -4224,47 +4431,60 @@ export default function DeliveriesView({
               </div>
             )}
 
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <button
-                type="button"
-                onClick={() => {
-                  setConfirmMode('COMPLETO');
-                  setDeliveryPaymentMethod(deliverExpected.medioEsperado);
-                  setReceivedAmount(String(deliverExpected.valorEsperado));
-                }}
-                className={`py-2.5 px-3 rounded-xl font-bold border inline-flex items-center justify-center gap-1.5 ${
-                  confirmMode === 'COMPLETO'
-                    ? 'bg-emerald-600 text-white border-emerald-400'
-                    : 'bg-[#161a38] text-slate-300 border-purple-500/25'
-                }`}
-              >
-                <CheckCircle2 className="w-4 h-4 shrink-0" />{' '}
-                {deliverInstruction.type === 'SOLO_ENTREGAR'
-                  ? 'Solo Entregar ($0)'
-                  : deliverInstruction.type === 'COBRAR_EXCEDENTE'
-                    ? `Cobré excedente (${formatCOP(deliverExpected.valorEsperado)})`
-                    : deliverInstruction.type === 'CREDITO'
-                      ? 'Confirmar Crédito ($0)'
-                      : 'Recibí valor completo'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmMode('NOVEDAD')}
-                className={`py-2.5 px-3 rounded-xl font-bold border inline-flex items-center justify-center gap-1.5 ${
-                  confirmMode === 'NOVEDAD'
-                    ? 'bg-orange-600 text-white border-orange-400'
-                    : 'bg-[#161a38] text-slate-300 border-purple-500/25'
-                }`}
-              >
-                <AlertTriangle className="w-4 h-4 shrink-0" /> Hubo cambio / novedad
-              </button>
-            </div>
+            {deliverInstruction.type === 'CONFIRMAR_PAGO' ? (
+              <div className="bg-amber-500/15 border border-amber-400/50 rounded-xl p-3 text-xs text-amber-100 space-y-1">
+                <p className="font-extrabold text-amber-200 flex items-center gap-1.5">
+                  <Wallet className="w-4 h-4 shrink-0" /> Forma de pago por confirmar
+                </p>
+                <p>
+                  Escoge el medio de pago (o <strong>Mixto</strong> para combinar varios) e indica el valor exacto pagado por cada uno para confirmar el cobro y la entrega.
+                </p>
+              </div>
+            ) : (
+              <div className="grid grid-cols-2 gap-2 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmMode('COMPLETO');
+                    setDeliveryPaymentMethod(deliverExpected.medioEsperado);
+                    setReceivedAmount(String(deliverExpected.valorEsperado));
+                  }}
+                  className={`py-2.5 px-3 rounded-xl font-bold border inline-flex items-center justify-center gap-1.5 ${
+                    confirmMode === 'COMPLETO'
+                      ? 'bg-emerald-600 text-white border-emerald-400'
+                      : 'bg-[#161a38] text-slate-300 border-purple-500/25'
+                  }`}
+                >
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />{' '}
+                  {deliverInstruction.type === 'SOLO_ENTREGAR'
+                    ? 'Solo Entregar ($0)'
+                    : deliverInstruction.type === 'COBRAR_EXCEDENTE'
+                      ? `Cobré excedente (${formatCOP(deliverExpected.valorEsperado)})`
+                      : deliverInstruction.type === 'CREDITO'
+                        ? 'Confirmar Crédito ($0)'
+                        : 'Recibí valor completo'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmMode('NOVEDAD')}
+                  className={`py-2.5 px-3 rounded-xl font-bold border inline-flex items-center justify-center gap-1.5 ${
+                    confirmMode === 'NOVEDAD'
+                      ? 'bg-orange-600 text-white border-orange-400'
+                      : 'bg-[#161a38] text-slate-300 border-purple-500/25'
+                  }`}
+                >
+                  <AlertTriangle className="w-4 h-4 shrink-0" /> Cambiar forma de pago / valor
+                </button>
+              </div>
+            )}
 
-            {confirmMode === 'NOVEDAD' && (
+            {(confirmMode === 'NOVEDAD' || deliverInstruction.type === 'CONFIRMAR_PAGO') && (
               <div className="bg-[#161a38]/80 border border-orange-500/30 rounded-xl p-3 space-y-3">
                 <div>
                   <label className="text-xs font-semibold text-slate-400 block mb-1.5">
-                    Medio de pago realmente recibido
+                    {deliverInstruction.type === 'CONFIRMAR_PAGO'
+                      ? 'Selecciona la forma de pago recibida'
+                      : 'Medio de pago realmente recibido'}
                   </label>
                   <div className="grid grid-cols-2 sm:grid-cols-5 gap-1.5">
                     {['Efectivo', 'Transferencia', 'Datáfono', 'Crédito', 'Mixto'].map((m) => (
@@ -4273,7 +4493,11 @@ export default function DeliveriesView({
                         type="button"
                         onClick={() => {
                           setDeliveryPaymentMethod(m);
-                          if (m === 'Crédito') setReceivedAmount('0');
+                          if (m === 'Crédito') {
+                            setReceivedAmount('0');
+                          } else if (m !== 'Mixto' && Number(receivedAmount) === 0 && deliverExpected.valorEsperado > 0) {
+                            setReceivedAmount(String(deliverExpected.valorEsperado));
+                          }
                         }}
                         className={`py-2 px-1.5 rounded-xl text-xs font-bold border ${
                           deliveryPaymentMethod === m
@@ -4293,7 +4517,11 @@ export default function DeliveriesView({
                     split={deliverMixtoSplit}
                     onChange={setDeliverMixtoSplit}
                     hasClient={Boolean(deliverModalOrder.clienteId)}
-                    creditHint="El monto marcado a Crédito se notificará a bodega/admin para cuadrar la cartera del cliente."
+                    creditHint={
+                      deliverInstruction.type === 'CONFIRMAR_PAGO' && !isDom && deliverModalOrder.clienteId
+                        ? 'El monto en Crédito se cargará directamente a la cuenta por cobrar (CxC) del cliente.'
+                        : 'El monto marcado a Crédito se notificará a bodega/admin para cuadrar la cartera del cliente.'
+                    }
                   />
                 ) : (
                   deliveryPaymentMethod !== 'Crédito' && (
@@ -4321,6 +4549,7 @@ export default function DeliveriesView({
                     const canApplyToClient =
                       deliverModalOrder.clienteId &&
                       (deliverExpected.valorEsperado === 0 ||
+                        deliverExpected.medioEsperado === 'Por Confirmar' ||
                         deliverEffectiveMethod === deliverExpected.medioEsperado ||
                         Number(deliverModalOrder.saldoPendiente) > 0);
                     const matchedClient =
@@ -4366,6 +4595,7 @@ export default function DeliveriesView({
                   })()}
 
                 {Number.isFinite(deliverEffectiveAmount) &&
+                  deliverInstruction.type !== 'CONFIRMAR_PAGO' &&
                   (deliverEffectiveAmount < deliverExpected.valorEsperado ||
                     (deliverExpected.valorEsperado > 0 &&
                       deliverEffectiveMethod !== deliverExpected.medioEsperado)) && (
@@ -4407,6 +4637,7 @@ export default function DeliveriesView({
                 <NotebookPen className="w-3.5 h-3.5 text-purple-300" />
                 Bloc de notas / Novedades{' '}
                 {confirmMode === 'NOVEDAD' &&
+                deliverInstruction.type !== 'CONFIRMAR_PAGO' &&
                 Number.isFinite(deliverEffectiveAmount) &&
                 (deliverEffectiveAmount < deliverExpected.valorEsperado ||
                   (deliverExpected.valorEsperado > 0 &&
@@ -5590,6 +5821,11 @@ export default function DeliveriesView({
                       </div>
 
                       <div className="space-y-1.5">
+                        {guidedExpected.medioEsperado === 'Por Confirmar' && (
+                          <div className="rounded-lg bg-amber-500/15 border border-amber-400/45 px-2.5 py-2 text-[11px] text-amber-100 font-semibold">
+                            Forma de pago por confirmar: elige uno o varios medios de pago e ingresa el valor pagado en cada uno.
+                          </div>
+                        )}
                         <p className="text-[11px] font-semibold text-slate-300">
                           Selecciona uno o varios medios de pago:
                         </p>
@@ -5599,7 +5835,15 @@ export default function DeliveriesView({
                             onClick={() => {
                               const next = !useCashPay;
                               setUseCashPay(next);
-                              if (!next) setCashReceivedInput('0');
+                              if (!next) {
+                                setCashReceivedInput('0');
+                              } else if (guidedCashAmount === 0) {
+                                const rem = Math.max(
+                                  0,
+                                  guidedExpected.valorEsperado - guidedTotalReceived - guidedCreditAmount
+                                );
+                                if (rem > 0) setCashReceivedInput(String(rem));
+                              }
                             }}
                             className={`py-2 px-2.5 rounded-xl font-bold border ${
                               useCashPay
@@ -5617,6 +5861,12 @@ export default function DeliveriesView({
                               if (!next) {
                                 setTransferReceivedInput('0');
                                 setGuidedProofDataUrls([]);
+                              } else if (guidedTransferAmount === 0) {
+                                const rem = Math.max(
+                                  0,
+                                  guidedExpected.valorEsperado - guidedTotalReceived - guidedCreditAmount
+                                );
+                                if (rem > 0) setTransferReceivedInput(String(rem));
                               }
                             }}
                             className={`py-2 px-2.5 rounded-xl font-bold border ${
@@ -5655,7 +5905,15 @@ export default function DeliveriesView({
                             onClick={() => {
                               const next = !useDatafonoPay;
                               setUseDatafonoPay(next);
-                              if (!next) setDatafonoReceivedInput('0');
+                              if (!next) {
+                                setDatafonoReceivedInput('0');
+                              } else if (guidedDatafonoAmount === 0) {
+                                const rem = Math.max(
+                                  0,
+                                  guidedExpected.valorEsperado - guidedTotalReceived - guidedCreditAmount
+                                );
+                                if (rem > 0) setDatafonoReceivedInput(String(rem));
+                              }
                             }}
                             className={`py-2 px-2.5 rounded-xl font-bold border ${
                               useDatafonoPay
@@ -5834,6 +6092,19 @@ export default function DeliveriesView({
                         type="button"
                         disabled={compressingGuidedProof}
                         onClick={() => {
+                          if (
+                            guidedExpected.medioEsperado === 'Por Confirmar' &&
+                            !useCashPay &&
+                            !useTransferPay &&
+                            !useDatafonoPay &&
+                            !useCreditPay
+                          ) {
+                            showToast(
+                              'Selecciona al menos una forma de pago antes de validar el cobro',
+                              'warning'
+                            );
+                            return;
+                          }
                           if (guidedTransferAmount > 0 && guidedProofDataUrls.length === 0) {
                             showToast(
                               'Adjunta al menos una foto del soporte de transferencia antes de validar el cobro',
@@ -6014,6 +6285,26 @@ export default function DeliveriesView({
                     setReassignCourierKey(nextKey);
                     if (!nextKey || nextKey === '__DELIVERY_APP__') {
                       setReassignEsDomiExtra(false);
+                      setReassignRoutePosition(1);
+                    } else {
+                      const nextList = (orders || [])
+                        .filter(
+                          (ord) =>
+                            ord.id !== reassignModalOrder.id &&
+                            isActiveDeliveryOrder(ord) &&
+                            isOrderAssignedToCourier(ord, nextKey)
+                        )
+                        .sort(compareOrdersForDeliveryRoute);
+                      if (nextKey === reassignModalOrder.domiciliarioId && reassignModalOrder.ordenRuta) {
+                        setReassignRoutePosition(
+                          Math.min(
+                            Math.max(1, Number(reassignModalOrder.ordenRuta) || 1),
+                            nextList.length + 1
+                          )
+                        );
+                      } else {
+                        setReassignRoutePosition(nextList.length + 1);
+                      }
                     }
                   }}
                   className="w-full p-2.5 bg-[#161a38] border border-purple-500/30 rounded-xl text-white text-sm"
@@ -6035,6 +6326,60 @@ export default function DeliveriesView({
                   })}
                 </select>
               </div>
+
+              {reassignCourierKey && reassignCourierKey !== '__DELIVERY_APP__' && (
+                <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-3 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="reassign-route-pos"
+                      className="font-bold text-cyan-200 text-xs"
+                    >
+                      Posición de prioridad de entrega
+                    </label>
+                    <span className="text-[11px] font-bold text-cyan-300">
+                      {reassignTargetOtherOrders.length}{' '}
+                      {reassignTargetOtherOrders.length === 1
+                        ? 'otra parada activa'
+                        : 'otras paradas activas'}
+                    </span>
+                  </div>
+                  <select
+                    id="reassign-route-pos"
+                    value={effectiveReassignRoutePosition}
+                    onChange={(e) => setReassignRoutePosition(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full p-2 bg-[#0f1229] border border-cyan-400/40 rounded-lg text-xs text-white font-semibold"
+                  >
+                    {Array.from({ length: reassignMaxRoutePosition }, (_, idx) => idx + 1).map(
+                      (pos) => (
+                        <option key={pos} value={pos}>
+                          Parada #{pos}{' '}
+                          {pos === 1
+                            ? '(Prioridad #1 · Entregar primero)'
+                            : pos === reassignMaxRoutePosition
+                              ? '(Al final de la ruta)'
+                              : ''}
+                        </option>
+                      )
+                    )}
+                  </select>
+                  {reassignTargetOtherOrders.length > 0 && (
+                    <div className="space-y-1 max-h-24 overflow-y-auto pt-1 border-t border-cyan-500/20">
+                      {reassignTargetOtherOrders.map((o, idx) => (
+                        <div
+                          key={o.id}
+                          className="flex items-center justify-between text-[11px] text-slate-300 bg-[#0f1229]/70 px-2 py-1 rounded"
+                        >
+                          <span className="truncate">
+                            <strong className="text-cyan-300">#{idx + 1}</strong> {o.consecutivo} ·{' '}
+                            {o.clienteNombre}
+                          </span>
+                          <span className="text-[10px] text-slate-400 shrink-0 ml-2">{o.estado}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {reassignCourierKey && reassignCourierKey !== '__DELIVERY_APP__' && (
                 <label className="flex items-start gap-2.5 bg-amber-500/10 border border-amber-500/30 rounded-xl p-3 cursor-pointer">

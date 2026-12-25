@@ -499,8 +499,10 @@ export const calculatePosTotals = ({
   const mixPaidRaw = mixEfectivo + mixTransferencia + mixDatafono;
   const mixAssignedTotal = mixPaidRaw + mixCreditoInput;
 
+  const isPaymentUnconfirmed = medioPago === 'Por Confirmar';
+
   const montoPagadoHoy =
-    medioPago === 'Crédito'
+    medioPago === 'Crédito' || isPaymentUnconfirmed
       ? 0
       : medioPago === 'Mixto'
         ? mixtoSplit
@@ -508,8 +510,9 @@ export const calculatePosTotals = ({
           : Math.min(totalACobrar, safeAbono)
         : totalACobrar;
 
-  const saldoCredito =
-    medioPago === 'Mixto' && mixtoSplit
+  const saldoCredito = isPaymentUnconfirmed
+    ? 0
+    : medioPago === 'Mixto' && mixtoSplit
       ? Math.min(Math.max(0, totalACobrar - montoPagadoHoy), mixCreditoInput)
       : Math.max(0, totalACobrar - montoPagadoHoy);
 
@@ -702,16 +705,7 @@ export const getBlockingCourierOrder = (
   return null;
 };
 
-export const resolveInitialDispatchStatus = ({
-  deliveryMode = 'RETIRO',
-  paidTransferencia = 0,
-  hasTransferProof = false
-} = {}) => {
-  if (deliveryMode !== 'RETIRO') return 'Pendiente';
-  const transferAmt = Math.max(0, Math.round(Number(paidTransferencia) || 0));
-  if (transferAmt > 0 && !hasTransferProof) return 'Pendiente';
-  return 'Entregado';
-};
+export const resolveInitialDispatchStatus = () => 'Pendiente';
 
 export const doesDeliveryConfirmationRequireProof = ({
   order = null,
@@ -835,12 +829,83 @@ export const buildOrderStatusTransitionPatch = ({
   throw new Error(`Transición de estado no permitida (${currentEstado} → ${newStatus})`);
 };
 
+export const computeReindexedCourierRouteUpdates = ({
+  targetOrderId,
+  targetCourierId,
+  desiredPosition = null,
+  activeOrders = []
+} = {}) => {
+  if (!targetCourierId) {
+    return { finalOrderRoutePos: null, otherOrderUpdates: [] };
+  }
+  const otherActive = (activeOrders || [])
+    .filter(
+      (o) =>
+        o &&
+        o.id !== targetOrderId &&
+        isActiveDeliveryOrder(o) &&
+        isOrderAssignedToCourier(o, targetCourierId)
+    )
+    .sort(compareOrdersForDeliveryRoute);
+
+  const maxPos = otherActive.length + 1;
+  const parsedDesired = Number(desiredPosition);
+  const clampedPos =
+    Number.isFinite(parsedDesired) && parsedDesired >= 1
+      ? Math.min(maxPos, Math.max(1, Math.round(parsedDesired)))
+      : maxPos;
+
+  const finalOrderRoutePos = clampedPos;
+  const targetIdx = clampedPos - 1;
+  const orderedIds = otherActive.map((o) => o.id);
+  orderedIds.splice(targetIdx, 0, targetOrderId);
+
+  const otherOrderUpdates = [];
+  orderedIds.forEach((id, idx) => {
+    if (id === targetOrderId) return;
+    const nextPos = idx + 1;
+    const existing = otherActive.find((o) => o.id === id);
+    if (!existing || Number(existing.ordenRuta) !== nextPos) {
+      otherOrderUpdates.push({ id, ordenRuta: nextPos });
+    }
+  });
+
+  return { finalOrderRoutePos, otherOrderUpdates };
+};
+
+export const computeCompactedCourierRouteUpdates = ({
+  courierId,
+  excludeOrderId = null,
+  activeOrders = []
+} = {}) => {
+  if (!courierId) return [];
+  const remaining = (activeOrders || [])
+    .filter(
+      (o) =>
+        o &&
+        o.id !== excludeOrderId &&
+        isActiveDeliveryOrder(o) &&
+        isOrderAssignedToCourier(o, courierId)
+    )
+    .sort(compareOrdersForDeliveryRoute);
+
+  const updates = [];
+  remaining.forEach((o, idx) => {
+    const nextPos = idx + 1;
+    if (Number(o.ordenRuta) !== nextPos) {
+      updates.push({ id: o.id, ordenRuta: nextPos });
+    }
+  });
+  return updates;
+};
+
 export const buildOrderReassignmentPatch = ({
   liveOrder,
   nextCourier = null,
   isDeliveryApp = false,
   deliveryAppPago = 'CLIENTE',
   esDomiExtra = false,
+  desiredRoutePosition = null,
   orders = [],
   operator,
   nowIso
@@ -869,11 +934,19 @@ export const buildOrderReassignmentPatch = ({
   const modeChanged = prevTipo !== nextTipo;
   const assignmentChanged = courierChanged || modeChanged;
 
+  const parsedDesiredPos = Number(desiredRoutePosition);
+  const hasDesiredPos = Number.isFinite(parsedDesiredPos) && parsedDesiredPos >= 1;
+
   const nextOrdenRuta = !nextCourierId
     ? null
-    : assignmentChanged || !liveOrder.ordenRuta
-      ? getNextCourierRoutePosition(nextCourierId, orders, liveOrder.id)
-      : liveOrder.ordenRuta;
+    : hasDesiredPos
+      ? Math.max(1, Math.round(parsedDesiredPos))
+      : assignmentChanged || !liveOrder.ordenRuta
+        ? getNextCourierRoutePosition(nextCourierId, orders, liveOrder.id)
+        : liveOrder.ordenRuta;
+
+  const routePositionChanged =
+    Boolean(nextCourierId) && Number(liveOrder.ordenRuta || 0) !== Number(nextOrdenRuta || 0);
 
   const nextEstado = assignmentChanged || !nextCourierId ? 'Pendiente' : liveOrder.estado;
 
@@ -894,15 +967,19 @@ export const buildOrderReassignmentPatch = ({
   };
 
   if (assignmentChanged) {
+    patch.asignadoAt = nowIso;
     patch.ordenRutaActualizadoAt = nowIso;
     patch.ordenAceptadaAt = null;
     patch.saludoWhatsappAt = null;
     patch.llegadaClienteAt = null;
+  } else if (routePositionChanged) {
+    patch.ordenRutaActualizadoAt = nowIso;
   }
 
   return {
     patch,
     assignmentChanged,
+    routePositionChanged,
     courierChanged,
     modeChanged,
     prevTipo,
@@ -988,6 +1065,23 @@ export const getCourierDeliveryInstruction = (order) => {
     };
   }
 
+  const isPagoPorConfirmar = Boolean(
+    order.pagoPorConfirmar === true ||
+      order.medioPago === 'Por Confirmar' ||
+      order.medioEsperadoEntrega === 'Por Confirmar'
+  );
+
+  if (isPagoPorConfirmar && !proofUploadedByBodega && totalACobrar > 0 && pending === 0 && paid === 0) {
+    const amount = explicitExpected !== null ? explicitExpected : totalACobrar;
+    return {
+      type: 'CONFIRMAR_PAGO',
+      label: 'COBRAR · CONFIRMAR PAGO',
+      amount,
+      medioEsperado: 'Por Confirmar',
+      description: `Cobrar ${formatCOP(amount)} y confirmar la forma de pago y valor recibido en el momento de la entrega.`
+    };
+  }
+
   if (
     pending > 0 &&
     paid === 0 &&
@@ -1045,6 +1139,94 @@ export const getOrderExpectedDeliveryCollection = (order) => {
     valorEsperado: instruction.amount,
     medioEsperado: instruction.medioEsperado
   };
+};
+
+export const DELIVERY_PENDING_ALERT_INTERVAL_MINUTES = 15;
+
+export const getDeliveryPendingAlertState = (
+  order,
+  nowMs = Date.now(),
+  intervalMinutes = DELIVERY_PENDING_ALERT_INTERVAL_MINUTES
+) => {
+  const safeInterval = Math.max(1, Math.round(Number(intervalMinutes) || 15));
+  if (!isActiveDeliveryOrder(order)) {
+    return {
+      active: false,
+      assignedAtMs: null,
+      elapsedMinutes: 0,
+      milestone: 0,
+      minutesUntilNext: safeInterval,
+      isOverdue: false,
+      severity: 'none'
+    };
+  }
+
+  const refRaw = order.asignadoAt || order.fecha || order.createdAt || null;
+  const assignedAtMs = refRaw ? Date.parse(refRaw) : NaN;
+  if (!Number.isFinite(assignedAtMs)) {
+    return {
+      active: true,
+      assignedAtMs: null,
+      elapsedMinutes: 0,
+      milestone: 0,
+      minutesUntilNext: safeInterval,
+      isOverdue: false,
+      severity: 'normal'
+    };
+  }
+
+  const elapsedMs = Math.max(0, Number(nowMs) - assignedAtMs);
+  const elapsedMinutes = Math.floor(elapsedMs / 60000);
+  const milestone = Math.floor(elapsedMinutes / safeInterval);
+  const remainder = elapsedMinutes % safeInterval;
+  const minutesUntilNext = safeInterval - remainder;
+  const isOverdue = milestone >= 1;
+  const severity = milestone >= 2 ? 'critical' : milestone === 1 ? 'warning' : 'normal';
+
+  return {
+    active: true,
+    assignedAtMs,
+    elapsedMinutes,
+    milestone,
+    minutesUntilNext,
+    isOverdue,
+    severity
+  };
+};
+
+export const collectDueDeliveryPendingAlerts = (
+  orders = [],
+  {
+    nowMs = Date.now(),
+    notifiedMap = {},
+    intervalMinutes = DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
+    isDom = false,
+    operatorId = ''
+  } = {}
+) => {
+  const overdueOrders = [];
+  const newlyDueAlerts = [];
+  const activeIds = new Set();
+
+  for (const order of orders || []) {
+    if (!order || !order.id || !isActiveDeliveryOrder(order)) continue;
+    if (isDom && !isOrderAssignedToCourier(order, operatorId)) continue;
+    activeIds.add(order.id);
+
+    const state = getDeliveryPendingAlertState(order, nowMs, intervalMinutes);
+    if (!state.isOverdue) continue;
+
+    overdueOrders.push({ order, ...state });
+    const prevMilestone = Number(notifiedMap?.[order.id] || 0);
+    if (state.milestone > prevMilestone) {
+      newlyDueAlerts.push({ order, ...state });
+    }
+  }
+
+  overdueOrders.sort((a, b) => b.elapsedMinutes - a.elapsedMinutes);
+  newlyDueAlerts.sort((a, b) => b.elapsedMinutes - a.elapsedMinutes);
+
+  return { overdueOrders, newlyDueAlerts, activeIds };
 };
 
 export const escapeHtml = (value) =>

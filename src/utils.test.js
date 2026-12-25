@@ -8,6 +8,7 @@ import {
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
+  DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
   DISPATCHER_SHIFT_TYPE,
   STAFF_ROLES,
   SUPPLIER_EXPENSE_CATEGORY,
@@ -35,17 +36,20 @@ import {
   calculateDistanceMeters,
   calculatePosTotals,
   collectClientMergeReferences,
+  collectDueDeliveryPendingAlerts,
   compareByDateDesc,
   compareClientsByNameDesc,
   compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
   computeAdminStockDeduction,
+  computeCompactedCourierRouteUpdates,
   computeCourierRouteMap,
   computeDailyGoalIncomeBreakdown,
   computeFinancialKpis,
   computeOrderCancelStockRestore,
   computeOrderEditStockDelta,
   computePayrollAdvanceDeduction,
+  computeReindexedCourierRouteUpdates,
   computeStockReplenishment,
   convertQuickNotesToBulkRows,
   doesDeliveryConfirmationRequireProof,
@@ -71,6 +75,7 @@ import {
   getCourierOrderFlowState,
   getDailyGoalWindow,
   getDefaultShiftType,
+  getDeliveryPendingAlertState,
   getMondayOfWeek,
   getNavigationAppLabel,
   getNextCourierRoutePosition,
@@ -2408,8 +2413,7 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
     expect(getBlockingCourierOrder(o2, [o1Annulled, o2])).toBeNull();
   });
 
-  it('guarda Retiro en Bodega con Transferencia sin soporte en Pendiente y confirma como Entregado solo con soporte', () => {
-    // Retiro en Bodega + Transferencia sin soporte => Pendiente (no confirma entrega)
+  it('mantiene todo despacho nuevo en estado Pendiente hasta confirmar la entrega (incluso Retiro en Bodega)', () => {
     expect(
       resolveInitialDispatchStatus({
         deliveryMode: 'RETIRO',
@@ -2418,25 +2422,22 @@ describe('Liquidación por horas de Despachador y cumplimiento de Malla de Turno
       })
     ).toBe('Pendiente');
 
-    // Retiro en Bodega + Transferencia CON soporte => Entregado
     expect(
       resolveInitialDispatchStatus({
         deliveryMode: 'RETIRO',
         paidTransferencia: 50000,
         hasTransferProof: true
       })
-    ).toBe('Entregado');
+    ).toBe('Pendiente');
 
-    // Retiro en Bodega + Efectivo sin soporte => Entregado
     expect(
       resolveInitialDispatchStatus({
         deliveryMode: 'RETIRO',
         paidTransferencia: 0,
         hasTransferProof: false
       })
-    ).toBe('Entregado');
+    ).toBe('Pendiente');
 
-    // Domicilio propio o Delivery App siempre inicia en Pendiente aun con soporte cargado
     expect(
       resolveInitialDispatchStatus({
         deliveryMode: 'DOMICILIO',
@@ -3671,7 +3672,130 @@ describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => 
     expect(res.toUpdate[0].payload.unidadesPendientesIngreso).toBe(0);
     expect(res.toUpdate[0].payload.stock).toBe(3);
   });
+
+  it('soporta forma de pago Por Confirmar sin generar cobro ni crédito hasta confirmar la entrega', () => {
+    const totals = calculatePosTotals({
+      cart: [{ costoUnitario: 10000, precioUnitario: 25000, cantidad: 2 }],
+      domicilioCosto: 5000,
+      medioPago: 'Por Confirmar'
+    });
+    expect(totals.totalACobrar).toBe(55000);
+    expect(totals.montoPagadoHoy).toBe(0);
+    expect(totals.saldoCredito).toBe(0);
+
+    const instruction = getCourierDeliveryInstruction({
+      total: 55000,
+      totalACobrar: 55000,
+      montoPagado: 0,
+      saldoPendiente: 0,
+      medioPago: 'Por Confirmar',
+      medioEsperadoEntrega: 'Por Confirmar',
+      pagoPorConfirmar: true,
+      valorEsperadoEntrega: 55000
+    });
+    expect(instruction.type).toBe('CONFIRMAR_PAGO');
+    expect(instruction.amount).toBe(55000);
+    expect(instruction.medioEsperado).toBe('Por Confirmar');
+  });
+
+  it('dispara alertas cada 15 minutos desde la asignación hasta que la entrega sea confirmada', () => {
+    expect(DELIVERY_PENDING_ALERT_INTERVAL_MINUTES).toBe(15);
+    const assignedAt = '2026-12-25T14:00:00.000Z';
+    const order = {
+      id: 'ord-alert-1',
+      consecutivo: 'PED-900',
+      estado: 'Pendiente',
+      domiciliarioId: 'dom-1',
+      domiciliario: 'Carlos',
+      asignadoAt: assignedAt,
+      fecha: '2026-12-25T13:50:00.000Z'
+    };
+
+    const at14Min = getDeliveryPendingAlertState(order, Date.parse('2026-12-25T14:14:00.000Z'));
+    expect(at14Min.isOverdue).toBe(false);
+    expect(at14Min.milestone).toBe(0);
+    expect(at14Min.minutesUntilNext).toBe(1);
+
+    const at15Min = getDeliveryPendingAlertState(order, Date.parse('2026-12-25T14:15:00.000Z'));
+    expect(at15Min.isOverdue).toBe(true);
+    expect(at15Min.milestone).toBe(1);
+    expect(at15Min.severity).toBe('warning');
+
+    const at31Min = getDeliveryPendingAlertState(order, Date.parse('2026-12-25T14:31:00.000Z'));
+    expect(at31Min.milestone).toBe(2);
+    expect(at31Min.severity).toBe('critical');
+
+    const delivered = getDeliveryPendingAlertState(
+      { ...order, estado: 'Entregado' },
+      Date.parse('2026-12-25T14:45:00.000Z')
+    );
+    expect(delivered.active).toBe(false);
+    expect(delivered.isOverdue).toBe(false);
+
+    const due1 = collectDueDeliveryPendingAlerts([order], {
+      nowMs: Date.parse('2026-12-25T14:16:00.000Z'),
+      notifiedMap: {}
+    });
+    expect(due1.overdueOrders).toHaveLength(1);
+    expect(due1.newlyDueAlerts).toHaveLength(1);
+
+    const dueSameMilestone = collectDueDeliveryPendingAlerts([order], {
+      nowMs: Date.parse('2026-12-25T14:29:00.000Z'),
+      notifiedMap: { 'ord-alert-1': 1 }
+    });
+    expect(dueSameMilestone.overdueOrders).toHaveLength(1);
+    expect(dueSameMilestone.newlyDueAlerts).toHaveLength(0);
+
+    const dueSecondMilestone = collectDueDeliveryPendingAlerts([order], {
+      nowMs: Date.parse('2026-12-25T14:30:00.000Z'),
+      notifiedMap: { 'ord-alert-1': 1 }
+    });
+    expect(dueSecondMilestone.newlyDueAlerts).toHaveLength(1);
+    expect(dueSecondMilestone.newlyDueAlerts[0].milestone).toBe(2);
+  });
+
+  it('permite reasignar tipo de entrega y reindexar la posición de prioridad de ruta sin colisiones', () => {
+    const activeOrders = [
+      { id: 'o1', estado: 'Pendiente', domiciliarioId: 'domB', tipoEntrega: 'DOMICILIARIO', ordenRuta: 1 },
+      { id: 'o2', estado: 'Pendiente', domiciliarioId: 'domB', tipoEntrega: 'DOMICILIARIO', ordenRuta: 2 },
+      { id: 'o3', estado: 'En Ruta', domiciliarioId: 'domA', tipoEntrega: 'DOMICILIARIO', ordenRuta: 1 },
+      { id: 'o4', estado: 'Pendiente', domiciliarioId: 'domA', tipoEntrega: 'DOMICILIARIO', ordenRuta: 2 }
+    ];
+
+    const reindex = computeReindexedCourierRouteUpdates({
+      targetOrderId: 'o3',
+      targetCourierId: 'domB',
+      desiredPosition: 1,
+      activeOrders
+    });
+    expect(reindex.finalOrderRoutePos).toBe(1);
+    expect(reindex.otherOrderUpdates).toEqual([
+      { id: 'o1', ordenRuta: 2 },
+      { id: 'o2', ordenRuta: 3 }
+    ]);
+
+    const compactedOld = computeCompactedCourierRouteUpdates({
+      courierId: 'domA',
+      excludeOrderId: 'o3',
+      activeOrders
+    });
+    expect(compactedOld).toEqual([{ id: 'o4', ordenRuta: 1 }]);
+
+    const { patch, routePositionChanged, assignmentChanged } = buildOrderReassignmentPatch({
+      liveOrder: activeOrders[2],
+      nextCourier: { id: 'domB', nombre: 'Domi B' },
+      desiredRoutePosition: reindex.finalOrderRoutePos,
+      orders: activeOrders,
+      operator: { id: 'adm1', nombre: 'Admin' },
+      nowIso: '2026-12-25T15:00:00.000Z'
+    });
+    expect(assignmentChanged).toBe(true);
+    expect(routePositionChanged).toBe(false);
+    expect(patch.ordenRuta).toBe(1);
+    expect(patch.asignadoAt).toBe('2026-12-25T15:00:00.000Z');
+  });
 });
+
 
 
 

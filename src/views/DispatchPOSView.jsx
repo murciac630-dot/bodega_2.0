@@ -774,8 +774,10 @@ export default function DispatchPOSView({
         config.porcentajeOperativo
       );
       const cleanObservaciones = observaciones.trim().slice(0, 500);
-      const valorEsperadoEntrega =
-        resolvedMedioPago === 'Crédito'
+      const isPagoPorConfirmar = medioPago === 'Por Confirmar';
+      const valorEsperadoEntrega = isPagoPorConfirmar
+        ? totals.totalACobrar
+        : resolvedMedioPago === 'Crédito'
           ? 0
           : medioPago === 'Mixto'
             ? totals.saldoCredito > 0
@@ -786,8 +788,9 @@ export default function DispatchPOSView({
             : hasBodegaProof
               ? 0
               : totals.montoPagadoHoy;
-      const medioEsperadoEntrega =
-        resolvedMedioPago === 'Crédito'
+      const medioEsperadoEntrega = isPagoPorConfirmar
+        ? 'Por Confirmar'
+        : resolvedMedioPago === 'Crédito'
           ? 'Crédito'
           : medioPago === 'Mixto'
             ? totals.saldoCredito > 0
@@ -958,6 +961,7 @@ export default function DispatchPOSView({
           recaudoEfectivoEntrega: 0,
           valorEsperadoEntrega,
           medioEsperadoEntrega,
+          pagoPorConfirmar: isPagoPorConfirmar,
           medioPago: resolvedMedioPago,
           tipoPagoDetalle: medioPago,
           estado: estadoInicial,
@@ -985,8 +989,8 @@ export default function DispatchPOSView({
           novedadPendiente: false,
           ultimoCambioPor: activeOperator.nombre,
           ultimoCambioPorId: activeOperator.id,
+          asignadoAt: nowIso,
           fecha: nowIso,
-          ...(estadoInicial === 'Entregado' ? { fechaEntrega: nowIso } : {}),
           reparto
         };
         createdOrderPayload = orderPayload;
@@ -1104,13 +1108,17 @@ export default function DispatchPOSView({
       setMixtoSplit(EMPTY_MIXTO_SPLIT);
       setUsarSaldoAFavor(true);
       setTransferProofDataUrls([]);
-      if (deliveryMode === 'RETIRO' && estadoInicial === 'Pendiente') {
+      if (isPagoPorConfirmar) {
         showToast(
-          `Despacho ${orderConsecutivo} guardado en Pendientes (falta soporte de transferencia para confirmar entrega)`,
+          `Despacho ${orderConsecutivo} guardado en Pendientes · Forma de pago por confirmar al cobrar`
+        );
+      } else if (deliveryMode === 'RETIRO' && paidTransferencia > 0 && !hasBodegaProof) {
+        showToast(
+          `Despacho ${orderConsecutivo} guardado en Pendientes (adjunta soporte de transferencia al confirmar entrega)`,
           'warning'
         );
       } else {
-        showToast(`Despacho ${orderConsecutivo} registrado con éxito`);
+        showToast(`Despacho ${orderConsecutivo} registrado en Pendientes hasta confirmar entrega`);
       }
     } catch (err) {
       console.error(err);
@@ -1856,6 +1864,26 @@ export default function DispatchPOSView({
                 </button>
               ))}
             </div>
+            <button
+              type="button"
+              onClick={() => {
+                setMedioPago('Por Confirmar');
+                setMixtoSplit(EMPTY_MIXTO_SPLIT);
+                setTransferProofDataUrls([]);
+              }}
+              className={`mt-1.5 w-full py-2 px-3 rounded-xl text-xs font-extrabold border transition flex items-center justify-center gap-1.5 ${
+                medioPago === 'Por Confirmar'
+                  ? 'bg-amber-500 text-slate-950 border-amber-300 shadow-lg shadow-amber-900/30'
+                  : 'bg-amber-500/10 text-amber-200 border-amber-500/35 hover:bg-amber-500/20'
+              }`}
+            >
+              Confirmar forma de pago {medioPago === 'Por Confirmar' ? '✓ (Seleccionado)' : '(Por definir al cobrar)'}
+            </button>
+            {medioPago === 'Por Confirmar' && (
+              <p className="mt-1.5 text-[11px] font-semibold px-2.5 py-2 rounded-lg border bg-amber-500/15 border-amber-500/40 text-amber-100">
+                El despacho quedará en <strong>Pendiente</strong> sin medio de pago asignado. Al marcar <strong>Cobrar</strong> en Entregas podrás escoger el o los medios de pago y el valor exacto pagado por cada uno.
+              </p>
+            )}
             {medioPago === 'Mixto' && (
               <MixtoPaymentSelector
                 totalTarget={totals.totalACobrar}
@@ -1884,12 +1912,12 @@ export default function DispatchPOSView({
                   {deliveryMode === 'RETIRO' ? (
                     transferProofDataUrls.length === 0 ? (
                       <p className="text-[11px] font-bold px-2.5 py-2 rounded-lg border bg-amber-500/15 border-amber-500/40 text-amber-200">
-                        Sin soporte adjunto: el pedido se guardará en <strong>Pendientes</strong> y no se confirmará la entrega hasta adjuntar el soporte de transferencia.
+                        Sin soporte adjunto: el pedido se guardará en <strong>Pendientes</strong> y al confirmar la entrega deberás adjuntar el soporte de transferencia.
                       </p>
                     ) : (
                       <p className="text-[11px] font-bold px-2.5 py-2 rounded-lg border bg-emerald-500/15 border-emerald-500/35 text-emerald-200">
                         {transferProofDataUrls.length}{' '}
-                        {transferProofDataUrls.length === 1 ? 'soporte cargado' : 'soportes cargados'}: al confirmar se registrará el retiro en bodega como Entregado.
+                        {transferProofDataUrls.length === 1 ? 'soporte cargado' : 'soportes cargados'}: el despacho quedará en <strong>Pendientes</strong> hasta confirmar la entrega.
                       </p>
                     )
                   ) : transferProofDataUrls.length > 0 ? (
@@ -2009,9 +2037,11 @@ export default function DispatchPOSView({
           >
             {saving
               ? 'Procesando...'
-              : isRetiroPendingTransferProof
-                ? 'Guardar en Pendientes (Sin Soporte)'
-                : 'Confirmar Despacho'}
+              : medioPago === 'Por Confirmar'
+                ? 'Registrar en Pendientes (Pago por Confirmar)'
+                : isRetiroPendingTransferProof
+                  ? 'Guardar en Pendientes (Sin Soporte)'
+                  : 'Registrar Despacho (Pendiente)'}
           </button>
         </div>
       </div>
