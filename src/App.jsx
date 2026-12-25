@@ -127,6 +127,8 @@ export default function App() {
   const [schedules, setSchedules] = useState([]);
   const [quickNotes, setQuickNotes] = useState([]);
   const [quickNotesOpen, setQuickNotesOpen] = useState(false);
+  const [quickNotesPermissionDenied, setQuickNotesPermissionDenied] = useState(false);
+  const [quickNotesRetryTick, setQuickNotesRetryTick] = useState(0);
   const [bulkBridgeState, setBulkBridgeState] = useState({
     isOpen: false,
     rows: [],
@@ -763,6 +765,7 @@ export default function App() {
   useEffect(() => {
     if (!user || !activeOperator || !isFirebaseConfigured) {
       setQuickNotes([]);
+      setQuickNotesPermissionDenied(false);
       return undefined;
     }
 
@@ -773,6 +776,7 @@ export default function App() {
     const unsubscribe = onSnapshot(
       qNotes,
       (snap) => {
+        setQuickNotesPermissionDenied(false);
         setQuickNotes(
           snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
         );
@@ -780,6 +784,7 @@ export default function App() {
       (err) => {
         if (err?.code === 'permission-denied') {
           setQuickNotes([]);
+          setQuickNotesPermissionDenied(true);
           return;
         }
         console.error('Error leyendo notas rápidas:', err);
@@ -787,7 +792,7 @@ export default function App() {
     );
 
     return () => unsubscribe();
-  }, [user, activeOperator, isDomiciliario]);
+  }, [user, activeOperator, isDomiciliario, quickNotesRetryTick]);
 
   // 3d. Reloj + Notificación automática al Administrador cuando la jornada 24h (8:00 a.m.) supera la meta mínima diaria
   useEffect(() => {
@@ -856,7 +861,7 @@ export default function App() {
         updateDoc(getDocRef('quickNotes', id), {
           estado: 'PROCESADA',
           procesadaAt: nowIso,
-          procesadaPor: activeOperator.nombre
+          procesadaPor: String(activeOperator.nombre || 'Operador').slice(0, 120)
         }).catch((err) => console.warn('No se pudo marcar nota rápida procesada:', id, err))
       )
     );
@@ -1670,6 +1675,8 @@ export default function App() {
         activeOperator={activeOperator}
         showToast={showToast}
         onSendToBulkImport={isAdmin || isDespachador ? handleSendQuickNotesToBulk : null}
+        permissionDenied={quickNotesPermissionDenied}
+        onRetrySync={() => setQuickNotesRetryTick((n) => n + 1)}
       />
 
       {(isAdmin || isDespachador) && (

@@ -14,6 +14,7 @@ rules_version = '2';
 // 11. settlements/{settlementId}: Immutable courier payroll settlements (Admin create; courier reads own)
 // 12. schedules/{scheduleId}: Weekly shift rosters (Admin CRUD; staff reads own)
 // 13. activityLogs/{logId}: Append-only timestamp & GPS audit log (all roles create own; Admin reads)
+// 14. quickNotes/{noteId}: Operational quick notes (all roles create own; Admin/Despachador read/update all; courier reads/updates own)
 
 service cloud.firestore {
   match /databases/{database}/documents {
@@ -883,7 +884,7 @@ service cloud.firestore {
     match /quickNotes/{noteId} {
       function isValidQuickNotePayload() {
         let d = request.resource.data;
-        return d.keys().size() <= 22
+        return d.keys().size() <= 24
           && d.get('tipo', '') in ['DESPACHO', 'INGRESO', 'GASTO', 'COMPRA']
           && d.get('estado', '') in ['PENDIENTE', 'PROCESADA']
           && validStringLength(d.get('texto', ''), 1, 1000)
@@ -900,27 +901,44 @@ service cloud.firestore {
           && isValidOptionalString(d.get('medioPago', null), 40)
           && isValidOptionalString(d.get('estadoPedido', null), 30)
           && isValidOptionalString(d.get('observaciones', null), 500)
+          && isValidOptionalString(d.get('procesadaAt', null), 40)
+          && isValidOptionalString(d.get('procesadaPor', null), 120)
           && (!('cantidad' in d) || d.cantidad == null || (d.cantidad is number && d.cantidad >= 0))
           && (!('precioUnitario' in d) || d.precioUnitario == null || (d.precioUnitario is number && d.precioUnitario >= 0))
           && (!('domicilioCosto' in d) || d.domicilioCosto == null || (d.domicilioCosto is number && d.domicilioCosto >= 0));
       }
 
+      function canCreateQuickNote() {
+        let role = callerRole();
+        let d = request.resource.data;
+        return role in ['Administrador', 'Despachador', 'Domiciliario']
+          && isValidQuickNotePayload()
+          && d.get('creadoPorId', '') == request.auth.uid
+          && d.get('rol', '') == role
+          && d.get('estado', '') == 'PENDIENTE';
+      }
+
+      function canUpdateQuickNote() {
+        let role = callerRole();
+        let changed = request.resource.data.diff(resource.data).affectedKeys();
+        return isValidQuickNotePayload()
+          && !changed.hasAny(['creadoPorId', 'creadoPor', 'rol', 'fecha'])
+          && (role in ['Administrador', 'Despachador']
+            || (role == 'Domiciliario' && resource.data.creadoPorId == request.auth.uid));
+      }
+
+      function canDeleteQuickNote() {
+        let role = callerRole();
+        return role == 'Administrador'
+          || (role in ['Despachador', 'Domiciliario']
+            && resource.data.creadoPorId == request.auth.uid);
+      }
+
       allow get, list: if callerRole() in ['Administrador', 'Despachador']
         || (callerRole() == 'Domiciliario' && resource.data.creadoPorId == request.auth.uid);
-      allow create: if callerRole() in ['Administrador', 'Despachador', 'Domiciliario']
-        && isValidQuickNotePayload()
-        && request.resource.data.get('creadoPorId', '') == request.auth.uid
-        && request.resource.data.get('rol', '') == callerRole()
-        && request.resource.data.get('estado', '') == 'PENDIENTE';
-      allow update: if isValidQuickNotePayload()
-        && request.resource.data.creadoPorId == resource.data.creadoPorId
-        && (callerRole() in ['Administrador', 'Despachador']
-          || (callerRole() == 'Domiciliario'
-            && resource.data.creadoPorId == request.auth.uid
-            && resource.data.get('estado', '') == 'PENDIENTE'));
-      allow delete: if callerRole() == 'Administrador'
-        || (callerRole() in ['Despachador', 'Domiciliario']
-          && resource.data.creadoPorId == request.auth.uid);
+      allow create: if canCreateQuickNote();
+      allow update: if canUpdateQuickNote();
+      allow delete: if canDeleteQuickNote();
     }
 
     // Deny all undeclared paths by default.

@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -7,6 +8,7 @@ import {
   Download,
   FileSpreadsheet,
   Plus,
+  RefreshCw,
   RotateCcw,
   StickyNote,
   Trash2,
@@ -24,6 +26,7 @@ import {
   formatFirestoreError,
   getBogotaDateKey,
   isIsoInDateRange,
+  sanitizeLocationUrl,
   staffHasRole
 } from '../utils';
 import { downloadSpreadsheet } from '../utils/spreadsheet';
@@ -63,7 +66,9 @@ export default function QuickNotesModal({
   staff = [],
   activeOperator,
   showToast,
-  onSendToBulkImport
+  onSendToBulkImport,
+  permissionDenied = false,
+  onRetrySync
 }) {
   const isAdmin = activeOperator?.rol === 'Administrador';
   const canBulkImport =
@@ -170,7 +175,7 @@ export default function QuickNotesModal({
         cliente: String(form.cliente || '').trim().slice(0, 200),
         telefono: String(form.telefono || '').trim().slice(0, 40),
         direccion: String(form.direccion || '').trim().slice(0, 250),
-        ubicacionUrl: String(form.ubicacionUrl || '').trim(),
+        ubicacionUrl: sanitizeLocationUrl(form.ubicacionUrl).slice(0, 500),
         producto: String(form.producto || '').trim().slice(0, 200),
         cantidad: parsedQty,
         precioUnitario: parsedPrice,
@@ -209,7 +214,10 @@ export default function QuickNotesModal({
       await updateDoc(getDocRef('quickNotes', note.id), {
         estado: nextEstado,
         procesadaAt: nextEstado === 'PROCESADA' ? new Date().toISOString() : null,
-        procesadaPor: nextEstado === 'PROCESADA' ? activeOperator.nombre : null
+        procesadaPor:
+          nextEstado === 'PROCESADA'
+            ? String(activeOperator.nombre || 'Operador').slice(0, 120)
+            : null
       });
       showToast(
         nextEstado === 'PROCESADA'
@@ -302,6 +310,33 @@ export default function QuickNotesModal({
             <Clock className="w-3.5 h-3.5" /> {pendingNotes.length} pendientes
           </span>
         </div>
+
+        {permissionDenied && (
+          <div className="bg-amber-500/10 border border-amber-500/40 rounded-xl p-3.5 text-xs text-amber-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold text-amber-200">
+                  Falta publicar las reglas actualizadas de Firestore para Notas Rápidas
+                </p>
+                <p className="text-amber-100/85 leading-relaxed">
+                  Copia el archivo <code className="px-1 py-0.5 rounded bg-black/30">firestore.rules</code>{' '}
+                  en Firebase Console (proyecto <strong>bodega-2-6e45e</strong> → Firestore Database
+                  → Reglas → Publicar) y luego pulsa reintentar.
+                </p>
+              </div>
+            </div>
+            {typeof onRetrySync === 'function' && (
+              <button
+                type="button"
+                onClick={onRetrySync}
+                className="shrink-0 inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/50 text-amber-100 font-bold transition"
+              >
+                <RefreshCw className="w-3.5 h-3.5" /> Reintentar sincronización
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Ultra-fast entry form */}
         <form
