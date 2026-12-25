@@ -2083,18 +2083,36 @@ export const validateBulkImportRows = (
     existingClients = [],
     existingSuppliers = [],
     isAdmin = false,
-    stockMode = 'replace'
+    stockMode = 'replace',
+    reconcileNegativeStock = true
   } = {}
 ) => {
   const toCreate = [];
   const toUpdate = [];
   const errors = [];
+  const negativeStockItems = [];
+  const updatedProductIds = new Set();
 
   if (type === 'suppliers' && !isAdmin) {
     return {
       toCreate,
       toUpdate,
-      errors: [{ rowNumber: 0, message: 'Solo el Administrador puede importar proveedores.' }]
+      errors: [{ rowNumber: 0, message: 'Solo el Administrador puede importar proveedores.' }],
+      negativeStockReconciliation: {
+        items: [],
+        totals: {
+          productsCount: 0,
+          totalPreviousNetStock: 0,
+          totalPreviousPending: 0,
+          totalUploadedStock: 0,
+          totalDeductedUnits: 0,
+          totalFinalStock: 0,
+          totalRemainingPending: 0,
+          totalFinalNetStock: 0
+        },
+        unmatchedNegativeCount: 0,
+        unmatchedNegativeUnits: 0
+      }
     };
   }
 
@@ -2163,26 +2181,56 @@ export const validateBulkImportRows = (
 
         const currentStock = roundQuantity(existing.stock);
         const currentPending = roundQuantity(existing.unidadesPendientesIngreso || 0);
+        const previousNetStock = roundQuantity(currentStock - currentPending);
         const replenish =
           stockMode === 'add'
             ? computeStockReplenishment({
                 liveStock: currentStock,
                 livePending: currentPending,
                 addedQty: stockInput,
-                coverPendingFirst: true
+                coverPendingFirst: reconcileNegativeStock
               })
-            : {
-                nextStock: stockInput,
-                nextPending: currentPending,
-                pendingCovered: 0,
-                stockAdded: roundQuantity(stockInput - currentStock)
-              };
+            : reconcileNegativeStock && currentPending > 0
+              ? computeStockReplenishment({
+                  liveStock: 0,
+                  livePending: currentPending,
+                  addedQty: stockInput,
+                  coverPendingFirst: true
+                })
+              : {
+                  nextStock: stockInput,
+                  nextPending: currentPending,
+                  pendingCovered: 0,
+                  stockAdded: roundQuantity(stockInput - currentStock)
+                };
+
+        const finalNetStock = roundQuantity(replenish.nextStock - replenish.nextPending);
+        if (existing.id) updatedProductIds.add(existing.id);
+
+        if (currentPending > 0 || previousNetStock < 0) {
+          negativeStockItems.push({
+            id: existing.id,
+            sku: sku || existing.sku || '',
+            nombre,
+            previousStock: currentStock,
+            previousPending: currentPending,
+            previousNetStock,
+            uploadedStock: stockInput,
+            deductedUnits: replenish.pendingCovered,
+            finalStock: replenish.nextStock,
+            finalPending: replenish.nextPending,
+            finalNetStock
+          });
+        }
 
         toUpdate.push({
           id: existing.id,
           currentStock,
           currentPending,
+          previousNetStock,
+          uploadedStock: stockInput,
           pendingCovered: replenish.pendingCovered,
+          finalNetStock,
           payload: {
             sku: sku || existing.sku || '',
             nombre,
@@ -2332,7 +2380,53 @@ export const validateBulkImportRows = (
     }
   });
 
-  return { toCreate, toUpdate, errors };
+  let unmatchedNegativeCount = 0;
+  let unmatchedNegativeUnits = 0;
+  if (type === 'products') {
+    for (const p of existingProducts) {
+      if (!p?.id || updatedProductIds.has(p.id)) continue;
+      const pend = roundQuantity(Math.max(0, Number(p.unidadesPendientesIngreso) || 0));
+      if (pend > 0) {
+        unmatchedNegativeCount += 1;
+        unmatchedNegativeUnits = roundQuantity(unmatchedNegativeUnits + pend);
+      }
+    }
+  }
+
+  const negTotals = negativeStockItems.reduce(
+    (acc, item) => ({
+      productsCount: acc.productsCount + 1,
+      totalPreviousNetStock: roundQuantity(acc.totalPreviousNetStock + item.previousNetStock),
+      totalPreviousPending: roundQuantity(acc.totalPreviousPending + item.previousPending),
+      totalUploadedStock: roundQuantity(acc.totalUploadedStock + item.uploadedStock),
+      totalDeductedUnits: roundQuantity(acc.totalDeductedUnits + item.deductedUnits),
+      totalFinalStock: roundQuantity(acc.totalFinalStock + item.finalStock),
+      totalRemainingPending: roundQuantity(acc.totalRemainingPending + item.finalPending),
+      totalFinalNetStock: roundQuantity(acc.totalFinalNetStock + item.finalNetStock)
+    }),
+    {
+      productsCount: 0,
+      totalPreviousNetStock: 0,
+      totalPreviousPending: 0,
+      totalUploadedStock: 0,
+      totalDeductedUnits: 0,
+      totalFinalStock: 0,
+      totalRemainingPending: 0,
+      totalFinalNetStock: 0
+    }
+  );
+
+  return {
+    toCreate,
+    toUpdate,
+    errors,
+    negativeStockReconciliation: {
+      items: negativeStockItems,
+      totals: negTotals,
+      unmatchedNegativeCount,
+      unmatchedNegativeUnits
+    }
+  };
 };
 
 const DAY_HEADER_ALIASES = {
@@ -4255,7 +4349,8 @@ export const validateBulkDispatchRows = (
     staff = [],
     isAdmin = false,
     defaultStatusMode = 'AUTO',
-    usarSaldoAFavor = false
+    usarSaldoAFavor = false,
+    allowNegativeStock = true
   } = {}
 ) => {
   const errors = [];
@@ -4569,7 +4664,7 @@ export const validateBulkDispatchRows = (
       if (item.esManual) continue;
       const avail = remainingStockByProductId.get(item.productId) ?? 0;
       if (avail + 1e-6 < item.cantidad) {
-        if (!isAdmin) {
+        if (!allowNegativeStock) {
           stockError = `${rowTag}: stock acumulado insuficiente para "${item.nombre}" (disponible: ${formatQuantity(avail)}, requerido: ${formatQuantity(item.cantidad)}).`;
           break;
         }
@@ -5300,6 +5395,12 @@ export const convertQuickNotesToBulkRows = (notes = []) => {
  * ("unidades pendientes de ingresar"). Keeps `stock >= 0` at all times while
  * recording any deficit in `unidadesPendientesIngreso >= 0`.
  */
+export const getProductNetStock = (product) => {
+  const stock = roundQuantity(Number(product?.stock) || 0);
+  const pending = roundQuantity(Math.max(0, Number(product?.unidadesPendientesIngreso) || 0));
+  return roundQuantity(stock - pending);
+};
+
 export const computeAdminStockDeduction = ({
   liveStock = 0,
   livePending = 0,

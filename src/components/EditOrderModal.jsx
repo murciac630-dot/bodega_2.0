@@ -298,25 +298,15 @@ export default function EditOrderModal({
     if (!prod || prod.activo === false) {
       return showToast('Producto no disponible para agregar', 'warning');
     }
-    const maxAvail = getAvailableLimitForProduct(prod.id);
-    if (!isAdmin && maxAvail <= 0) {
-      return showToast('Producto sin stock disponible', 'warning');
-    }
     const current = cart.find((item) => item.productId === prod.id);
-    if (!isAdmin && current && current.cantidad >= maxAvail - 1e-6) {
-      return showToast(`Stock insuficiente (máx disponible: ${formatQuantity(maxAvail)})`, 'warning');
-    }
 
     setCart((prev) => {
       if (current) {
-        const nextQty = isAdmin
-          ? roundQuantity(current.cantidad + 1)
-          : Math.min(maxAvail, roundQuantity(current.cantidad + 1));
+        const nextQty = roundQuantity(current.cantidad + 1);
         return prev.map((i) =>
           i.productId === prod.id ? { ...i, cantidad: nextQty } : i
         );
       }
-      const initialQty = isAdmin ? 1 : Math.min(1, maxAvail);
       return [
         ...prev,
         {
@@ -324,7 +314,7 @@ export default function EditOrderModal({
           nombre: prod.nombre,
           precioUnitario: Number(prod.precio) || 0,
           costoUnitario: Number(prod.costo) || 0,
-          cantidad: initialQty,
+          cantidad: 1,
           esManual: false
         }
       ];
@@ -379,13 +369,6 @@ export default function EditOrderModal({
       }
       setCart((prev) => prev.filter((i) => i.productId !== productId));
       return true;
-    }
-    if (!item.esManual && !isAdmin) {
-      const maxAvail = getAvailableLimitForProduct(productId);
-      if (nextQty > maxAvail + 1e-6) {
-        showToast(`Solo hay ${formatQuantity(maxAvail)} unidades disponibles`, 'warning');
-        return false;
-      }
     }
     setCart((prev) =>
       prev.map((i) => (i.productId === productId ? { ...i, cantidad: nextQty } : i))
@@ -626,7 +609,7 @@ export default function EditOrderModal({
             delta,
             prevStockReduction,
             prevPendingAdded,
-            allowZeroStock: isAdmin
+            allowZeroStock: true
           });
           if (!editStock.allowed) {
             throw new Error(
@@ -644,12 +627,6 @@ export default function EditOrderModal({
           } else {
             delete nextStockReductionsObj[pid];
             delete nextStockPendingAdditionsObj[pid];
-          }
-
-          if (!isAdmin && editStock.nextPending !== livePending) {
-            throw new Error(
-              `El producto ${currentProd.nombre} tiene unidades pendientes de ingresar en este pedido; solo el Administrador puede modificar su cantidad.`
-            );
           }
 
           stockPatches.push({

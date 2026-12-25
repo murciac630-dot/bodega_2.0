@@ -3,7 +3,12 @@ import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Upload } from '
 import { doc, writeBatch } from 'firebase/firestore';
 import { Modal } from './ui';
 import { db, getColRef, getDocRef } from '../firebase';
-import { formatFirestoreError, nextConsecutivo, validateBulkImportRows } from '../utils';
+import {
+  formatFirestoreError,
+  formatQuantity,
+  nextConsecutivo,
+  validateBulkImportRows
+} from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 import { downloadSpreadsheet, parseSpreadsheetFile } from '../utils/spreadsheet';
 
@@ -24,12 +29,14 @@ export default function BulkImportModal({
   const [fileName, setFileName] = useState('');
   const [rawRows, setRawRows] = useState([]);
   const [stockMode, setStockMode] = useState('replace');
+  const [reconcileNegativeStock, setReconcileNegativeStock] = useState(true);
   const [importing, setImporting] = useState(false);
 
   useEffect(() => {
     setFileName('');
     setRawRows([]);
     setStockMode('replace');
+    setReconcileNegativeStock(true);
   }, [tab, isOpen]);
 
   const templateConfig = useMemo(() => {
@@ -83,13 +90,35 @@ export default function BulkImportModal({
   }, [tab, isAdmin]);
 
   const preview = useMemo(() => {
-    if (rawRows.length === 0) return { toCreate: [], toUpdate: [], errors: [] };
+    if (rawRows.length === 0) {
+      return {
+        toCreate: [],
+        toUpdate: [],
+        errors: [],
+        negativeStockReconciliation: {
+          items: [],
+          totals: {
+            productsCount: 0,
+            totalPreviousNetStock: 0,
+            totalPreviousPending: 0,
+            totalUploadedStock: 0,
+            totalDeductedUnits: 0,
+            totalFinalStock: 0,
+            totalRemainingPending: 0,
+            totalFinalNetStock: 0
+          },
+          unmatchedNegativeCount: 0,
+          unmatchedNegativeUnits: 0
+        }
+      };
+    }
     return validateBulkImportRows(tab, rawRows, {
       existingProducts,
       existingClients,
       existingSuppliers,
       isAdmin,
-      stockMode
+      stockMode,
+      reconcileNegativeStock
     });
   }, [
     tab,
@@ -98,7 +127,8 @@ export default function BulkImportModal({
     existingClients,
     existingSuppliers,
     isAdmin,
-    stockMode
+    stockMode,
+    reconcileNegativeStock
   ]);
 
   const handleDownloadTemplate = async (format) => {
@@ -224,19 +254,25 @@ export default function BulkImportModal({
         await batch.commit();
       }
 
+      const negTotals = preview.negativeStockReconciliation?.totals;
+      const negNote =
+        tab === 'products' && negTotals?.productsCount > 0 && negTotals?.totalDeductedUnits > 0
+          ? ` · Cruce stock negativo: ${negTotals.productsCount} prod., -${formatQuantity(negTotals.totalDeductedUnits)} u. descontadas`
+          : '';
+
       if (activeOperator) {
         logSystemActivity({
           operator: activeOperator,
           accion: 'IMPORTACION_MASIVA',
           categoria: tab === 'products' ? 'INVENTARIO' : 'MAESTROS',
-          descripcion: `Carga masiva (${tab}): ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados`,
+          descripcion: `Carga masiva (${tab}): ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados${negNote}`,
           config,
           fecha: nowIso
         });
       }
 
       showToast(
-        `Importación completada: ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados`
+        `Importación completada: ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados${negNote}`
       );
       onClose();
     } catch (err) {
@@ -315,6 +351,23 @@ export default function BulkImportModal({
                 <span className="text-[11px] opacity-80">Agrega las unidades al inventario existente.</span>
               </button>
             </div>
+            <label className="flex items-start gap-2 pt-2 border-t border-purple-500/20 text-[11px] text-amber-100 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={reconcileNegativeStock}
+                onChange={(e) => setReconcileNegativeStock(e.target.checked)}
+                className="mt-0.5 accent-amber-500 w-4 h-4 shrink-0"
+              />
+              <span>
+                <strong className="text-amber-200">
+                  Comparar y restar automáticamente productos con stock negativo (-)
+                </strong>
+                <span className="block text-slate-300 mt-0.5">
+                  Al cargar o actualizar el stock, se comparan y descuentan las unidades vendidas en
+                  negativo para calcular y totalizar el stock neto real.
+                </span>
+              </span>
+            </label>
           </div>
         )}
 
@@ -362,6 +415,133 @@ export default function BulkImportModal({
                     {err.message}
                   </p>
                 ))}
+              </div>
+            )}
+
+            {tab === 'products' && preview.negativeStockReconciliation?.items?.length > 0 && (
+              <div className="bg-amber-500/10 border border-amber-400/45 rounded-xl p-3 space-y-2.5 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <p className="font-extrabold text-amber-200 flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                    Cruce y Totalización de Stock Negativo (
+                    {preview.negativeStockReconciliation.totals.productsCount}{' '}
+                    {preview.negativeStockReconciliation.totals.productsCount === 1
+                      ? 'producto'
+                      : 'productos'}
+                    )
+                  </p>
+                  <span className="text-[11px] font-bold text-amber-100">
+                    {reconcileNegativeStock ? 'Resta automática activa' : 'Sin restar negativos'}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center">
+                  <div className="bg-[#0f1229] border border-rose-500/35 rounded-lg p-2">
+                    <p className="text-[10px] text-slate-400">Stock Negativo Previo</p>
+                    <p className="font-black text-sm text-rose-300">
+                      {formatQuantity(preview.negativeStockReconciliation.totals.totalPreviousNetStock)} u.
+                    </p>
+                  </div>
+                  <div className="bg-[#0f1229] border border-cyan-500/35 rounded-lg p-2">
+                    <p className="text-[10px] text-slate-400">Stock Cargado</p>
+                    <p className="font-black text-sm text-cyan-300">
+                      +{formatQuantity(preview.negativeStockReconciliation.totals.totalUploadedStock)} u.
+                    </p>
+                  </div>
+                  <div className="bg-[#0f1229] border border-amber-500/35 rounded-lg p-2">
+                    <p className="text-[10px] text-slate-400">Restado / Cruzado</p>
+                    <p className="font-black text-sm text-amber-300">
+                      -{formatQuantity(preview.negativeStockReconciliation.totals.totalDeductedUnits)} u.
+                    </p>
+                  </div>
+                  <div className="bg-[#0f1229] border border-emerald-500/35 rounded-lg p-2">
+                    <p className="text-[10px] text-slate-400">Stock Neto Final</p>
+                    <p
+                      className={`font-black text-sm ${
+                        preview.negativeStockReconciliation.totals.totalFinalNetStock < 0
+                          ? 'text-rose-300'
+                          : 'text-emerald-300'
+                      }`}
+                    >
+                      {formatQuantity(preview.negativeStockReconciliation.totals.totalFinalNetStock)} u.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto max-h-44 overflow-y-auto rounded-lg border border-amber-500/25 bg-[#0f1229]">
+                  <table className="w-full text-left text-[11px]">
+                    <thead className="bg-[#161a38] text-slate-300 uppercase sticky top-0">
+                      <tr>
+                        <th className="px-2.5 py-1.5">Producto</th>
+                        <th className="px-2 py-1.5 text-right">Negativo</th>
+                        <th className="px-2 py-1.5 text-right">Cargado</th>
+                        <th className="px-2 py-1.5 text-right">Resta</th>
+                        <th className="px-2.5 py-1.5 text-right">Final</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-purple-500/15">
+                      {preview.negativeStockReconciliation.items.map((item) => (
+                        <tr key={item.id || item.nombre}>
+                          <td className="px-2.5 py-1.5 text-white font-semibold truncate max-w-[180px]">
+                            {item.sku ? `[${item.sku}] ` : ''}
+                            {item.nombre}
+                          </td>
+                          <td className="px-2 py-1.5 text-right font-bold text-rose-300">
+                            {formatQuantity(item.previousNetStock)}
+                          </td>
+                          <td className="px-2 py-1.5 text-right font-bold text-cyan-300">
+                            +{formatQuantity(item.uploadedStock)}
+                          </td>
+                          <td className="px-2 py-1.5 text-right font-bold text-amber-300">
+                            -{formatQuantity(item.deductedUnits)}
+                          </td>
+                          <td
+                            className={`px-2.5 py-1.5 text-right font-black ${
+                              item.finalNetStock < 0 ? 'text-rose-300' : 'text-emerald-300'
+                            }`}
+                          >
+                            {formatQuantity(item.finalNetStock)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                    <tfoot className="bg-[#161a38] font-black border-t border-amber-500/35">
+                      <tr>
+                        <td className="px-2.5 py-1.5 text-amber-200">TOTALES</td>
+                        <td className="px-2 py-1.5 text-right text-rose-300">
+                          {formatQuantity(preview.negativeStockReconciliation.totals.totalPreviousNetStock)}
+                        </td>
+                        <td className="px-2 py-1.5 text-right text-cyan-300">
+                          +{formatQuantity(preview.negativeStockReconciliation.totals.totalUploadedStock)}
+                        </td>
+                        <td className="px-2 py-1.5 text-right text-amber-300">
+                          -{formatQuantity(preview.negativeStockReconciliation.totals.totalDeductedUnits)}
+                        </td>
+                        <td
+                          className={`px-2.5 py-1.5 text-right ${
+                            preview.negativeStockReconciliation.totals.totalFinalNetStock < 0
+                              ? 'text-rose-300'
+                              : 'text-emerald-300'
+                          }`}
+                        >
+                          {formatQuantity(preview.negativeStockReconciliation.totals.totalFinalNetStock)}
+                        </td>
+                      </tr>
+                    </tfoot>
+                  </table>
+                </div>
+
+                {preview.negativeStockReconciliation.unmatchedNegativeCount > 0 && (
+                  <p className="text-[11px] text-amber-200/90">
+                    Nota: existen otros{' '}
+                    <strong>{preview.negativeStockReconciliation.unmatchedNegativeCount}</strong>{' '}
+                    productos con stock negativo (
+                    <strong>
+                      -{formatQuantity(preview.negativeStockReconciliation.unmatchedNegativeUnits)} u.
+                    </strong>
+                    ) en inventario que no figuran en este archivo.
+                  </p>
+                )}
               </div>
             )}
 

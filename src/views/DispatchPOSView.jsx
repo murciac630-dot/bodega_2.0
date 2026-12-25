@@ -155,22 +155,13 @@ export default function DispatchPOSView({
         skippedNames.push(oldItem.nombre || oldItem.sku || 'Producto');
         continue;
       }
-      const liveStock = roundQuantity(Number(liveProd.stock) || 0);
-      if (!isAdmin && liveStock <= 0) {
-        skippedNames.push(`${liveProd.nombre} (sin stock)`);
-        continue;
-      }
-      const qtyToUse = isAdmin ? desiredQty : Math.min(desiredQty, liveStock);
-      if (!isAdmin && qtyToUse < desiredQty) {
-        adjustedNames.push(`${liveProd.nombre} (${formatQuantity(qtyToUse)}/${formatQuantity(desiredQty)})`);
-      }
       loadedItems.push({
         productId: liveProd.id,
         sku: liveProd.sku || '',
         nombre: liveProd.nombre,
         precioUnitario: Number(liveProd.precio) || 0,
         costoUnitario: Number(liveProd.costo) || 0,
-        cantidad: qtyToUse,
+        cantidad: desiredQty,
         esManual: false
       });
     }
@@ -450,7 +441,6 @@ export default function DispatchPOSView({
   };
 
   const cartPendingSummary = useMemo(() => {
-    if (!isAdmin) return { totalPendingUnits: 0, itemsCount: 0 };
     let totalPendingUnits = 0;
     let itemsCount = 0;
     for (const item of cart) {
@@ -464,33 +454,21 @@ export default function DispatchPOSView({
       }
     }
     return { totalPendingUnits, itemsCount };
-  }, [cart, productsById, isAdmin]);
+  }, [cart, productsById]);
 
   const addToCart = (prod) => {
     if (prod.activo === false) {
       return showToast('Producto archivado: no se puede vender', 'warning');
     }
-    const liveStock = roundQuantity(prod.stock);
-    if (!isAdmin && liveStock <= 0) {
-      return showToast('Producto sin stock disponible', 'warning');
-    }
-
-    const existing = cart.find((item) => item.productId === prod.id);
-    if (!isAdmin && existing && existing.cantidad >= liveStock - 1e-6) {
-      return showToast(`Stock máximo alcanzado (${formatQuantity(liveStock)})`, 'warning');
-    }
 
     setCart((prev) => {
       const current = prev.find((i) => i.productId === prod.id);
       if (current) {
-        const nextQty = isAdmin
-          ? roundQuantity(current.cantidad + 1)
-          : Math.min(liveStock, roundQuantity(current.cantidad + 1));
+        const nextQty = roundQuantity(current.cantidad + 1);
         return prev.map((i) =>
           i.productId === prod.id ? { ...i, cantidad: nextQty } : i
         );
       }
-      const initialQty = isAdmin ? 1 : Math.min(1, liveStock);
       return [
         ...prev,
         {
@@ -498,7 +476,7 @@ export default function DispatchPOSView({
           nombre: prod.nombre,
           precioUnitario: Number(prod.precio) || 0,
           costoUnitario: Number(prod.costo) || 0,
-          cantidad: initialQty,
+          cantidad: 1,
           esManual: false
         }
       ];
@@ -513,15 +491,6 @@ export default function DispatchPOSView({
     if (nextQty <= 0) {
       setCart((prev) => prev.filter((item) => item.productId !== productId));
       return true;
-    }
-
-    if (!currentItem.esManual && !isAdmin) {
-      const liveProduct = productsById.get(productId);
-      const liveStock = roundQuantity(liveProduct?.stock);
-      if (nextQty > liveStock + 1e-6) {
-        showToast(`Solo hay ${formatQuantity(liveStock)} disponibles`, 'warning');
-        return false;
-      }
     }
 
     setCart((prev) =>
@@ -842,7 +811,7 @@ export default function DispatchPOSView({
             liveStock,
             livePending,
             qty: item.cantidad,
-            allowZeroStock: isAdmin
+            allowZeroStock: true
           });
           if (!ded.allowed) {
             throw new Error(
@@ -1216,20 +1185,17 @@ export default function DispatchPOSView({
           ) : (
             filteredProducts.map((p) => {
               const pendingUnits = roundQuantity(Number(p.unidadesPendientesIngreso) || 0);
-              const isOutOfStock = p.stock <= 0;
-              const isBlocked = !isAdmin && isOutOfStock;
+              const netStock = roundQuantity((Number(p.stock) || 0) - pendingUnits);
+              const isOutOfStock = netStock <= 0;
               return (
                 <button
                   key={p.id}
                   type="button"
                   onClick={() => addToCart(p)}
-                  disabled={isBlocked}
                   className={`w-full text-left px-3.5 py-3 rounded-xl border transition flex items-center justify-between gap-3 ${
-                    isBlocked
-                      ? 'bg-[#0f1229]/40 border-slate-800 opacity-50 cursor-not-allowed'
-                      : isOutOfStock && isAdmin
-                        ? 'bg-amber-950/20 border-amber-500/40 hover:border-amber-400/70 hover:bg-amber-950/35 active:scale-[0.99]'
-                        : 'bg-[#0f1229] border-purple-500/20 hover:border-purple-400/60 hover:bg-[#161a38] active:scale-[0.99]'
+                    isOutOfStock
+                      ? 'bg-amber-950/20 border-amber-500/40 hover:border-amber-400/70 hover:bg-amber-950/35 active:scale-[0.99]'
+                      : 'bg-[#0f1229] border-purple-500/20 hover:border-purple-400/60 hover:bg-[#161a38] active:scale-[0.99]'
                   }`}
                 >
                   <div className="min-w-0 flex-1">
@@ -1239,21 +1205,23 @@ export default function DispatchPOSView({
                       </span>
                       <span
                         className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                          p.stock <= (p.minStock || 5)
-                            ? 'bg-rose-500/20 text-rose-300'
-                            : 'bg-emerald-500/20 text-emerald-300'
+                          netStock < 0
+                            ? 'bg-rose-500/25 border border-rose-400/50 text-rose-200'
+                            : netStock <= (p.minStock || 5)
+                              ? 'bg-rose-500/20 text-rose-300'
+                              : 'bg-emerald-500/20 text-emerald-300'
                         }`}
                       >
-                        Stock: {formatQuantity(p.stock)}
+                        Stock: {formatQuantity(netStock)}
                       </span>
-                      {isAdmin && isOutOfStock && (
+                      {netStock === 0 && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/35 shrink-0">
-                          Permitido Admin · Pendiente de ingresar
+                          Sin actualizar · Quedará en negativo (-)
                         </span>
                       )}
                       {pendingUnits > 0 && (
                         <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40 shrink-0">
-                          {formatQuantity(pendingUnits)} pend. ingresar
+                          Stock negativo ({formatQuantity(pendingUnits)} pend. cruce)
                         </span>
                       )}
                     </div>
@@ -2012,18 +1980,18 @@ export default function DispatchPOSView({
             )}
           </div>
 
-          {isAdmin && cartPendingSummary.totalPendingUnits > 0 && (
+          {cartPendingSummary.totalPendingUnits > 0 && (
             <div className="bg-amber-500/15 border border-amber-500/45 rounded-xl p-3 text-xs text-amber-100 flex items-start gap-2">
               <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
               <div>
                 <p className="font-bold text-amber-200">
-                  Despacho con stock en 0 o insuficiente ({formatQuantity(cartPendingSummary.totalPendingUnits)}{' '}
+                  Venta con stock sin actualizar (-{formatQuantity(cartPendingSummary.totalPendingUnits)}{' '}
                   {cartPendingSummary.totalPendingUnits === 1 ? 'unidad' : 'unidades'})
                 </p>
                 <p className="text-[11px] text-amber-100/85 mt-0.5">
-                  Como Administrador puedes registrar esta entrega. El faltante quedará resaltado en
-                  Inventario como <strong>&quot;unidades pendientes de ingresar&quot;</strong> hasta que
-                  se reponga mercancía.
+                  Puedes registrar esta venta sin bloqueo. El faltante quedará en{' '}
+                  <strong>stock negativo (-)</strong> y se comparará, restará y totalizará
+                  automáticamente cuando cargues o actualices el inventario.
                 </p>
               </div>
             </div>

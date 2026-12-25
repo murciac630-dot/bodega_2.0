@@ -334,7 +334,7 @@ export default function BulkDispatchImportModal({
                 liveStock,
                 livePending,
                 qty: item.cantidad,
-                allowZeroStock: isAdmin
+                allowZeroStock: true
               });
               if (!ded.allowed) {
                 throw new Error(

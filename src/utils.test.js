@@ -83,6 +83,7 @@ import {
   getOrderPaymentBreakdown,
   getPayrollAdvancePendingBalance,
   getPendingPayrollAdvances,
+  getProductNetStock,
   getScheduleDays,
   getScheduleWeekStart,
   getUserAssignedRoles,
@@ -3213,7 +3214,7 @@ describe('validateBulkDispatchRows (carga masiva de despachos y entregas)', () =
           estado: 'En Ruta'
         }
       ],
-      { existingProducts: products, existingClients: clients, staff, isAdmin: false }
+      { existingProducts: products, existingClients: clients, staff, isAdmin: false, allowNegativeStock: false }
     );
 
     // Row 1 succeeds: 4*20000 = 80000 - 10% = 72000 <= 80000 available credit (100000 - 20000); leaves 1 stock
@@ -3221,7 +3222,7 @@ describe('validateBulkDispatchRows (carga masiva de despachos y entregas)', () =
     expect(res.validOrders[0].clienteId).toBe('c1');
     expect(res.validOrders[0].totals.saldoCredito).toBe(72000);
 
-    // Row 2 fails cumulative stock (only 1 remaining, requested 2)
+    // Row 2 fails cumulative stock when allowNegativeStock is explicitly false (only 1 remaining, requested 2)
     // Row 3 fails credit without registered client
     // Row 4 fails En Ruta for Despachador
     expect(res.errors).toHaveLength(3);
@@ -3607,7 +3608,7 @@ describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => 
     });
   });
 
-  it('valida carga masiva de despachos permitiendo stock 0 solo para Admin y bloqueando a Despachador', () => {
+  it('permite carga masiva de despachos con stock sin actualizar (stock negativo) para Admin y Despachador', () => {
     const products = [
       { id: 'p1', sku: 'FER-001', nombre: 'Producto Sin Stock', precio: 25000, costo: 15000, stock: 0, activo: true }
     ];
@@ -3617,7 +3618,7 @@ describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => 
         producto: 'FER-001',
         cantidad: 2,
         medioPago: 'Efectivo',
-        estado: 'Entregado'
+        estado: 'Pendiente'
       }
     ];
 
@@ -3639,38 +3640,102 @@ describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => 
       staff: [],
       isAdmin: false
     });
-    expect(dispatcherRes.validOrders).toHaveLength(0);
-    expect(dispatcherRes.errors).toHaveLength(1);
-    expect(dispatcherRes.errors[0].message).toContain('stock acumulado insuficiente');
+    expect(dispatcherRes.errors).toEqual([]);
+    expect(dispatcherRes.validOrders).toHaveLength(1);
+    expect(dispatcherRes.validOrders[0].pendingStockUnits).toBe(2);
   });
 
-  it('descuenta unidades pendientes al sumar stock en carga masiva de productos', () => {
-    const res = validateBulkImportRows(
+  it('compara, resta y totaliza productos con stock negativo al cargar stock (modos replace y add)', () => {
+    const existingProducts = [
+      {
+        id: 'p1',
+        sku: 'FER-001',
+        nombre: 'Producto A',
+        costo: 10000,
+        precio: 20000,
+        stock: 0,
+        unidadesPendientesIngreso: 4,
+        minStock: 2,
+        activo: true
+      },
+      {
+        id: 'p2',
+        sku: 'FER-002',
+        nombre: 'Producto B',
+        costo: 5000,
+        precio: 12000,
+        stock: 0,
+        unidadesPendientesIngreso: 5,
+        minStock: 2,
+        activo: true
+      },
+      {
+        id: 'p3',
+        sku: 'FER-003',
+        nombre: 'Producto C No En Archivo',
+        costo: 4000,
+        precio: 9000,
+        stock: 0,
+        unidadesPendientesIngreso: 3,
+        minStock: 2,
+        activo: true
+      }
+    ];
+
+    expect(getProductNetStock(existingProducts[0])).toBe(-4);
+    expect(getProductNetStock({ stock: 10, unidadesPendientesIngreso: 0 })).toBe(10);
+
+    // Modo replace: carga 10 para A (-4 => 6) y 2 para B (-5 => -3)
+    const replaceRes = validateBulkImportRows(
+      'products',
+      [
+        { sku: 'FER-001', nombre: 'Producto A', stock: '10' },
+        { sku: 'FER-002', nombre: 'Producto B', stock: '2' }
+      ],
+      {
+        existingProducts,
+        isAdmin: true,
+        stockMode: 'replace',
+        reconcileNegativeStock: true
+      }
+    );
+    expect(replaceRes.errors).toEqual([]);
+    expect(replaceRes.toUpdate).toHaveLength(2);
+    expect(replaceRes.toUpdate[0].pendingCovered).toBe(4);
+    expect(replaceRes.toUpdate[0].payload.stock).toBe(6);
+    expect(replaceRes.toUpdate[0].payload.unidadesPendientesIngreso).toBe(0);
+    expect(replaceRes.toUpdate[1].pendingCovered).toBe(2);
+    expect(replaceRes.toUpdate[1].payload.stock).toBe(0);
+    expect(replaceRes.toUpdate[1].payload.unidadesPendientesIngreso).toBe(3);
+
+    expect(replaceRes.negativeStockReconciliation.items).toHaveLength(2);
+    expect(replaceRes.negativeStockReconciliation.totals).toEqual({
+      productsCount: 2,
+      totalPreviousNetStock: -9,
+      totalPreviousPending: 9,
+      totalUploadedStock: 12,
+      totalDeductedUnits: 6,
+      totalFinalStock: 6,
+      totalRemainingPending: 3,
+      totalFinalNetStock: 3
+    });
+    expect(replaceRes.negativeStockReconciliation.unmatchedNegativeCount).toBe(1);
+    expect(replaceRes.negativeStockReconciliation.unmatchedNegativeUnits).toBe(3);
+
+    // Modo add: suma 7 a Producto A (-4 => 3)
+    const addRes = validateBulkImportRows(
       'products',
       [{ sku: 'FER-001', nombre: 'Producto A', stock: '7' }],
       {
-        existingProducts: [
-          {
-            id: 'p1',
-            sku: 'FER-001',
-            nombre: 'Producto A',
-            costo: 10000,
-            precio: 20000,
-            stock: 0,
-            unidadesPendientesIngreso: 4,
-            minStock: 2,
-            activo: true
-          }
-        ],
+        existingProducts: [existingProducts[0]],
         isAdmin: true,
         stockMode: 'add'
       }
     );
-    expect(res.errors).toEqual([]);
-    expect(res.toUpdate).toHaveLength(1);
-    expect(res.toUpdate[0].pendingCovered).toBe(4);
-    expect(res.toUpdate[0].payload.unidadesPendientesIngreso).toBe(0);
-    expect(res.toUpdate[0].payload.stock).toBe(3);
+    expect(addRes.errors).toEqual([]);
+    expect(addRes.toUpdate[0].pendingCovered).toBe(4);
+    expect(addRes.toUpdate[0].payload.unidadesPendientesIngreso).toBe(0);
+    expect(addRes.toUpdate[0].payload.stock).toBe(3);
   });
 
   it('soporta forma de pago Por Confirmar sin generar cobro ni crédito hasta confirmar la entrega', () => {

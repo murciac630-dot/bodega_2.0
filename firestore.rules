@@ -178,7 +178,8 @@ service cloud.firestore {
       function orderAllowsStockReturn(orderPath, targetProductId, returnedQty) {
         let beforeOrd = get(orderPath).data;
         let afterOrd = getAfter(orderPath).data;
-        let prevReduced = numOrZero(beforeOrd.get('stockReductions', {}).get(targetProductId, 0));
+        let prevReduced = numOrZero(beforeOrd.get('stockReductions', {}).get(targetProductId, 0))
+          + numOrZero(beforeOrd.get('stockPendingAdditions', {}).get(targetProductId, 0));
         return beforeOrd.get('estado', '') in ['Pendiente', 'En Ruta']
           && afterOrd.get('estado', '') in ['Pendiente', 'En Ruta']
           && afterOrd.get('ultimoCambioPorId', '') == request.auth.uid
@@ -188,19 +189,25 @@ service cloud.firestore {
       function dispatcherUpdatesOrderStock(targetProductId) {
         let d = request.resource.data;
         let changed = d.diff(resource.data).affectedKeys();
-        let prevStock = numOrZero(resource.data.get('stock', 0));
+        let prevNet = numOrZero(resource.data.get('stock', 0))
+          - numOrZero(resource.data.get('unidadesPendientesIngreso', 0));
         let nextStock = d.get('stock', -1);
+        let nextPending = numOrZero(d.get('unidadesPendientesIngreso', 0));
+        let nextNet = nextStock - nextPending;
         let orderPath = /databases/$(database)/documents/orders/$(safeId(d.get('ultimoPedidoId', null)));
-        return changed.hasOnly(['stock', 'ultimoPedidoId'])
+        return changed.hasOnly(['stock', 'unidadesPendientesIngreso', 'ultimoPedidoId'])
           && d.get('ultimoPedidoId', null) is string
           && nextStock is number
           && nextStock >= 0
+          && nextPending >= 0
           && (
-            (nextStock < prevStock && resource.data.get('activo', true) != false)
-            || (nextStock > prevStock
+            (nextNet < prevNet
+              && resource.data.get('activo', true) != false
+              && (nextStock == 0 || nextPending == numOrZero(resource.data.get('unidadesPendientesIngreso', 0))))
+            || (nextNet > prevNet
               && exists(orderPath)
               && existsAfter(orderPath)
-              && orderAllowsStockReturn(orderPath, targetProductId, nextStock - prevStock))
+              && orderAllowsStockReturn(orderPath, targetProductId, nextNet - prevNet))
           );
       }
 

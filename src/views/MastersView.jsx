@@ -745,17 +745,19 @@ export default function MastersView({
             <div>
               <p className="font-bold text-amber-200">
                 {pendingIngressSummary.count}{' '}
-                {pendingIngressSummary.count === 1 ? 'producto tiene' : 'productos tienen'}{' '}
-                <span className="underline decoration-amber-400/70">
-                  {formatQuantity(pendingIngressSummary.totalUnits)}{' '}
+                {pendingIngressSummary.count === 1 ? 'producto con stock negativo' : 'productos con stock negativo'}{' '}
+                <span className="underline decoration-rose-400/80 text-rose-200 font-black">
+                  (-{formatQuantity(pendingIngressSummary.totalUnits)}{' '}
                   {pendingIngressSummary.totalUnits === 1
-                    ? 'unidad pendiente de ingresar'
-                    : 'unidades pendientes de ingresar'}
+                    ? 'unidad pendiente de cruce'
+                    : 'unidades pendientes de cruce'}
+                  )
                 </span>
               </p>
               <p className="text-[11px] text-amber-100/85 mt-0.5">
-                Corresponden a entregas registradas por el Administrador cuando el stock estaba en 0
-                o era insuficiente. Se descontarán automáticamente al ingresar mercancía o registrar compras.
+                Corresponden a ventas registradas con stock sin actualizar. Al cargar o actualizar
+                inventario (manual, masivo o compra), se compararán, restarán y totalizarán
+                automáticamente.
               </p>
             </div>
           </div>
@@ -770,7 +772,7 @@ export default function MastersView({
           >
             {onlyPendingIngress
               ? 'Ver todo el inventario'
-              : `Solo pendientes de ingresar (${pendingIngressSummary.count})`}
+              : `Solo stock negativo (${pendingIngressSummary.count})`}
           </button>
         </div>
       )}
@@ -841,6 +843,7 @@ export default function MastersView({
               ) : (
                 filteredProducts.map((p) => {
                   const pendingUnits = roundQuantity(Number(p.unidadesPendientesIngreso) || 0);
+                  const netStock = roundQuantity((Number(p.stock) || 0) - pendingUnits);
                   const hasPending = pendingUnits > 0;
                   return (
                     <tr
@@ -865,18 +868,20 @@ export default function MastersView({
                       <td className="p-3.5">
                         <div className="flex flex-col items-start gap-1">
                           <span
-                            className={`px-2 py-0.5 rounded-full text-xs font-bold ${
-                              p.stock <= (p.minStock || 5)
-                                ? 'bg-rose-500/20 text-rose-300'
-                                : 'bg-emerald-500/20 text-emerald-300'
+                            className={`px-2 py-0.5 rounded-full text-xs font-extrabold ${
+                              netStock < 0
+                                ? 'bg-rose-500/25 border border-rose-400/60 text-rose-200'
+                                : netStock <= (p.minStock || 5)
+                                  ? 'bg-rose-500/20 text-rose-300'
+                                  : 'bg-emerald-500/20 text-emerald-300'
                             }`}
                           >
-                            {formatQuantity(p.stock)}
+                            {formatQuantity(netStock)}
                           </span>
                           {hasPending && (
                             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/25 border border-amber-400/50 text-[11px] font-extrabold text-amber-200">
                               <AlertTriangle className="w-3 h-3 text-amber-300 shrink-0" />
-                              {formatQuantity(pendingUnits)}{' '}
+                              Stock negativo · {formatQuantity(pendingUnits)}{' '}
                               {pendingUnits === 1
                                 ? 'unidad pendiente de ingresar'
                                 : 'unidades pendientes de ingresar'}
@@ -1163,38 +1168,88 @@ export default function MastersView({
                   />
                 </div>
               </div>
-              {form.id && isAdmin && roundQuantity(Number(form.unidadesPendientesIngreso) || 0) > 0 && (
-                <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 space-y-2 text-xs">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-amber-200 flex items-center gap-1.5">
-                      <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
-                      Unidades pendientes de ingresar
-                    </span>
-                    <input
-                      type="number"
-                      inputMode="decimal"
-                      min="0"
-                      step="any"
-                      value={form.unidadesPendientesIngreso ?? 0}
-                      onChange={(e) =>
-                        setForm({ ...form, unidadesPendientesIngreso: e.target.value })
-                      }
-                      className="w-24 p-1.5 bg-[#0f1229] border border-amber-400/40 rounded-lg text-xs font-bold text-amber-200 text-right"
-                    />
+              {form.id && isAdmin && roundQuantity(Number(form.unidadesPendientesIngreso) || 0) > 0 && (() => {
+                const liveProd = products.find((item) => item.id === form.id);
+                const liveStockPrev = roundQuantity(Number(liveProd?.stock) || 0);
+                const livePendPrev = roundQuantity(Number(liveProd?.unidadesPendientesIngreso) || 0);
+                const enteredStock = parseQuantityInput(form.stock, { allowZero: true });
+                const addedDelta = Number.isFinite(enteredStock)
+                  ? roundQuantity(Math.max(0, enteredStock - liveStockPrev))
+                  : 0;
+                const previewRep =
+                  coverPendingOnEdit && addedDelta > 0
+                    ? computeStockReplenishment({
+                        liveStock: liveStockPrev,
+                        livePending: livePendPrev,
+                        addedQty: addedDelta,
+                        coverPendingFirst: true
+                      })
+                    : null;
+                const previewFinalNet = previewRep
+                  ? roundQuantity(previewRep.nextStock - previewRep.nextPending)
+                  : roundQuantity(liveStockPrev - livePendPrev);
+                return (
+                  <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 space-y-2 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-amber-200 flex items-center gap-1.5">
+                        <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                        Stock negativo / Pendientes de ingresar
+                      </span>
+                      <input
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="any"
+                        value={form.unidadesPendientesIngreso ?? 0}
+                        onChange={(e) =>
+                          setForm({ ...form, unidadesPendientesIngreso: e.target.value })
+                        }
+                        className="w-24 p-1.5 bg-[#0f1229] border border-amber-400/40 rounded-lg text-xs font-bold text-amber-200 text-right"
+                      />
+                    </div>
+                    <label className="flex items-start gap-2 text-[11px] text-amber-100/90 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={coverPendingOnEdit}
+                        onChange={(e) => setCoverPendingOnEdit(e.target.checked)}
+                        className="mt-0.5 rounded border-amber-400/50 bg-[#0f1229] text-amber-500"
+                      />
+                      <span>
+                        Al aumentar el stock aquí, comparar y restar primero este saldo negativo (-
+                        {formatQuantity(livePendPrev)} u.).
+                      </span>
+                    </label>
+                    {previewRep && (
+                      <div className="grid grid-cols-4 gap-1.5 bg-[#0f1229] border border-amber-400/30 rounded-lg p-2 text-center text-[11px]">
+                        <div>
+                          <span className="block text-[10px] text-slate-400">Negativo</span>
+                          <strong className="text-rose-300">
+                            {formatQuantity(roundQuantity(liveStockPrev - livePendPrev))}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-slate-400">Cargado</span>
+                          <strong className="text-cyan-300">+{formatQuantity(addedDelta)}</strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-slate-400">Resta</span>
+                          <strong className="text-amber-300">
+                            -{formatQuantity(previewRep.pendingCovered)}
+                          </strong>
+                        </div>
+                        <div>
+                          <span className="block text-[10px] text-slate-400">Final</span>
+                          <strong
+                            className={previewFinalNet < 0 ? 'text-rose-300' : 'text-emerald-300'}
+                          >
+                            {formatQuantity(previewFinalNet)}
+                          </strong>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                  <label className="flex items-start gap-2 text-[11px] text-amber-100/90 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={coverPendingOnEdit}
-                      onChange={(e) => setCoverPendingOnEdit(e.target.checked)}
-                      className="mt-0.5 rounded border-amber-400/50 bg-[#0f1229] text-amber-500"
-                    />
-                    <span>
-                      Al aumentar el stock aquí, descontar primero estas unidades pendientes de ingresar.
-                    </span>
-                  </label>
-                </div>
-              )}
+                );
+              })()}
             </>
           )}
 
@@ -1335,12 +1390,21 @@ export default function MastersView({
             <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 text-xs text-amber-100 space-y-1">
               <p className="font-bold text-white text-sm">{ingressModalProduct.nombre}</p>
               <p className="text-amber-200 font-semibold">
-                Stock actual: {formatQuantity(ingressModalProduct.stock)} · Pendientes de ingresar:{' '}
+                Stock neto actual:{' '}
+                <strong className="text-rose-300">
+                  {formatQuantity(
+                    roundQuantity(
+                      (Number(ingressModalProduct.stock) || 0) -
+                        (Number(ingressModalProduct.unidadesPendientesIngreso) || 0)
+                    )
+                  )}
+                </strong>{' '}
+                · Pendientes de cruce:{' '}
                 {formatQuantity(ingressModalProduct.unidadesPendientesIngreso || 0)}
               </p>
               <p className="text-[11px] text-amber-100/80">
-                Las unidades ingresadas saldarán primero el pendiente y cualquier excedente se sumará
-                al stock disponible.
+                Las unidades ingresadas se comparan y restan primero del saldo negativo y el
+                excedente queda como stock positivo disponible.
               </p>
             </div>
             <div>
@@ -1358,6 +1422,43 @@ export default function MastersView({
                 className="w-full p-2.5 bg-[#161a38] border border-amber-400/40 rounded-xl text-sm font-bold text-white"
               />
             </div>
+            {(() => {
+              const parsedIn = parseQuantityInput(ingressQty, { allowZero: true });
+              if (!Number.isFinite(parsedIn) || parsedIn <= 0) return null;
+              const liveS = roundQuantity(Number(ingressModalProduct.stock) || 0);
+              const liveP = roundQuantity(Number(ingressModalProduct.unidadesPendientesIngreso) || 0);
+              const rep = computeStockReplenishment({
+                liveStock: liveS,
+                livePending: liveP,
+                addedQty: parsedIn,
+                coverPendingFirst: true
+              });
+              const netAfter = roundQuantity(rep.nextStock - rep.nextPending);
+              return (
+                <div className="grid grid-cols-4 gap-1.5 bg-[#0f1229] border border-amber-400/35 rounded-xl p-2.5 text-center text-xs">
+                  <div>
+                    <span className="block text-[10px] text-slate-400">Negativo</span>
+                    <strong className="text-rose-300">
+                      {formatQuantity(roundQuantity(liveS - liveP))}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-slate-400">Ingresa</span>
+                    <strong className="text-cyan-300">+{formatQuantity(parsedIn)}</strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-slate-400">Resta</span>
+                    <strong className="text-amber-300">-{formatQuantity(rep.pendingCovered)}</strong>
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-slate-400">Final</span>
+                    <strong className={netAfter < 0 ? 'text-rose-300' : 'text-emerald-300'}>
+                      {formatQuantity(netAfter)}
+                    </strong>
+                  </div>
+                </div>
+              );
+            })()}
             <div>
               <label className="text-xs font-semibold text-slate-400 block mb-1">
                 Nota / Referencia (opcional)
