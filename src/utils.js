@@ -780,6 +780,8 @@ export const buildOrderStatusTransitionPatch = ({
   operator,
   nowIso,
   isDom = false,
+  allowDeliveredRevert = false,
+  orders = [],
   localAcceptedAt = null,
   localWhatsappAt = null
 }) => {
@@ -808,6 +810,39 @@ export const buildOrderStatusTransitionPatch = ({
   }
 
   if (newStatus === 'Pendiente') {
+    if (currentEstado === 'Entregado' && allowDeliveredRevert) {
+      const assignedCourierId =
+        liveOrder.tipoEntrega !== 'DELIVERY_APP' &&
+        liveOrder.tipoEntrega !== 'RETIRO_BODEGA' &&
+        liveOrder.domiciliarioId
+          ? liveOrder.domiciliarioId
+          : null;
+      const nextOrdenRuta = assignedCourierId
+        ? getNextCourierRoutePosition(assignedCourierId, orders, liveOrder.id)
+        : null;
+      return {
+        estado: 'Pendiente',
+        fechaEntrega: null,
+        asignadoAt: nowIso,
+        ordenRuta: nextOrdenRuta,
+        ordenRutaActualizadoAt: nowIso,
+        ordenAceptadaAt: null,
+        saludoWhatsappAt: null,
+        llegadaClienteAt: null,
+        confirmacionValorCompleto: false,
+        valorRecibidoEntrega: 0,
+        montoRecibidoEfectivoEntrega: 0,
+        montoRecibidoTransferenciaEntrega: 0,
+        montoRecibidoDatafonoEntrega: 0,
+        medioRecibidoEntrega: null,
+        recaudoEfectivoEntrega: 0,
+        novedadPendiente: false,
+        novedadResumen: '',
+        ultimoCambioPor: operator?.nombre || '',
+        ultimoCambioPorId: operator?.id || ''
+      };
+    }
+
     const hasCourierProgress = Boolean(
       liveOrder.ordenAceptadaAt || liveOrder.saludoWhatsappAt || liveOrder.llegadaClienteAt
     );
@@ -906,12 +941,14 @@ export const buildOrderReassignmentPatch = ({
   deliveryAppPago = 'CLIENTE',
   esDomiExtra = false,
   desiredRoutePosition = null,
+  allowDeliveredReassign = false,
   orders = [],
   operator,
   nowIso
 }) => {
   if (!liveOrder) throw new Error('El pedido ya no existe');
-  if (!isActiveDeliveryOrder(liveOrder)) {
+  const wasDelivered = liveOrder.estado === 'Entregado';
+  if (!isActiveDeliveryOrder(liveOrder) && !(allowDeliveredReassign && wasDelivered)) {
     throw new Error('Solo se pueden reasignar pedidos activos (Pendiente o En Ruta)');
   }
 
@@ -933,6 +970,7 @@ export const buildOrderReassignmentPatch = ({
   const courierChanged = prevCourierId !== nextCourierId;
   const modeChanged = prevTipo !== nextTipo;
   const assignmentChanged = courierChanged || modeChanged;
+  const revertedFromDelivered = wasDelivered && (allowDeliveredReassign || assignmentChanged);
 
   const parsedDesiredPos = Number(desiredRoutePosition);
   const hasDesiredPos = Number.isFinite(parsedDesiredPos) && parsedDesiredPos >= 1;
@@ -941,14 +979,15 @@ export const buildOrderReassignmentPatch = ({
     ? null
     : hasDesiredPos
       ? Math.max(1, Math.round(parsedDesiredPos))
-      : assignmentChanged || !liveOrder.ordenRuta
+      : assignmentChanged || revertedFromDelivered || !liveOrder.ordenRuta
         ? getNextCourierRoutePosition(nextCourierId, orders, liveOrder.id)
         : liveOrder.ordenRuta;
 
   const routePositionChanged =
     Boolean(nextCourierId) && Number(liveOrder.ordenRuta || 0) !== Number(nextOrdenRuta || 0);
 
-  const nextEstado = assignmentChanged || !nextCourierId ? 'Pendiente' : liveOrder.estado;
+  const nextEstado =
+    assignmentChanged || revertedFromDelivered || !nextCourierId ? 'Pendiente' : liveOrder.estado;
 
   const patch = {
     tipoEntrega: nextTipo,
@@ -966,12 +1005,24 @@ export const buildOrderReassignmentPatch = ({
     ultimoCambioPorId: operator?.id || ''
   };
 
-  if (assignmentChanged) {
+  if (assignmentChanged || revertedFromDelivered) {
     patch.asignadoAt = nowIso;
     patch.ordenRutaActualizadoAt = nowIso;
     patch.ordenAceptadaAt = null;
     patch.saludoWhatsappAt = null;
     patch.llegadaClienteAt = null;
+    if (wasDelivered) {
+      patch.fechaEntrega = null;
+      patch.confirmacionValorCompleto = false;
+      patch.valorRecibidoEntrega = 0;
+      patch.montoRecibidoEfectivoEntrega = 0;
+      patch.montoRecibidoTransferenciaEntrega = 0;
+      patch.montoRecibidoDatafonoEntrega = 0;
+      patch.medioRecibidoEntrega = null;
+      patch.recaudoEfectivoEntrega = 0;
+      patch.novedadPendiente = false;
+      patch.novedadResumen = '';
+    }
   } else if (routePositionChanged) {
     patch.ordenRutaActualizadoAt = nowIso;
   }
@@ -979,6 +1030,7 @@ export const buildOrderReassignmentPatch = ({
   return {
     patch,
     assignmentChanged,
+    revertedFromDelivered,
     routePositionChanged,
     courierChanged,
     modeChanged,

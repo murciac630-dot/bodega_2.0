@@ -3794,7 +3794,64 @@ describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => 
     expect(patch.ordenRuta).toBe(1);
     expect(patch.asignadoAt).toBe('2026-12-25T15:00:00.000Z');
   });
+
+  it('permite al Administrador devolver una entrega confirmada a Pendiente y reasignarla automáticamente a Pendiente con prioridad', () => {
+    const admin = { id: 'adm1', nombre: 'Admin', rol: 'Administrador' };
+    const nowIso = '2026-12-25T16:00:00.000Z';
+    const deliveredOrder = {
+      id: 'ord-ent-1',
+      estado: 'Entregado',
+      tipoEntrega: 'RETIRO_BODEGA',
+      domiciliarioId: null,
+      domiciliario: 'Retiro en Bodega',
+      fechaEntrega: '2026-12-25T15:30:00.000Z',
+      valorRecibidoEntrega: 110000,
+      recaudoEfectivoEntrega: 100000
+    };
+
+    const revertPatch = buildOrderStatusTransitionPatch({
+      liveOrder: deliveredOrder,
+      newStatus: 'Pendiente',
+      operator: admin,
+      nowIso,
+      allowDeliveredRevert: true,
+      orders: []
+    });
+    expect(revertPatch).toMatchObject({
+      estado: 'Pendiente',
+      fechaEntrega: null,
+      asignadoAt: nowIso,
+      valorRecibidoEntrega: 0,
+      recaudoEfectivoEntrega: 0,
+      confirmacionValorCompleto: false
+    });
+
+    const { patch: reassignPatch, revertedFromDelivered } = buildOrderReassignmentPatch({
+      liveOrder: deliveredOrder,
+      nextCourier: { id: 'domJhon', nombre: 'Jhon F.' },
+      esDomiExtra: true,
+      desiredRoutePosition: 1,
+      allowDeliveredReassign: true,
+      orders: [],
+      operator: admin,
+      nowIso
+    });
+    expect(revertedFromDelivered).toBe(true);
+    expect(reassignPatch).toMatchObject({
+      estado: 'Pendiente',
+      tipoEntrega: 'DOMICILIARIO',
+      domiciliarioId: 'domJhon',
+      domiciliario: 'Jhon F.',
+      esDomiExtra: true,
+      ordenRuta: 1,
+      fechaEntrega: null,
+      asignadoAt: nowIso,
+      valorRecibidoEntrega: 0,
+      recaudoEfectivoEntrega: 0
+    });
+  });
 });
+
 
 
 

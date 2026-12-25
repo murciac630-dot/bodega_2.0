@@ -63,6 +63,7 @@ export default function EditOrderModal({
 
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [posicionRuta, setPosicionRuta] = useState(1);
+  const [devolverAPendiente, setDevolverAPendiente] = useState(false);
   const [domicilioCosto, setDomicilioCosto] = useState('0');
   const [esDomiExtra, setEsDomiExtra] = useState(false);
   const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
@@ -103,6 +104,7 @@ export default function EditOrderModal({
         ? '__DELIVERY_APP__'
         : order.domiciliarioId || '';
     setDomiciliarioId(courierKey);
+    setDevolverAPendiente(false);
     if (courierKey && courierKey !== '__DELIVERY_APP__') {
       const courierRouteList = (orders || [])
         .filter((o) => isActiveDeliveryOrder(o) && isOrderAssignedToCourier(o, courierKey))
@@ -242,6 +244,31 @@ export default function EditOrderModal({
   const effectiveRoutePosition = Math.min(
     Math.max(1, Number(posicionRuta) || 1),
     maxRoutePosition
+  );
+
+  const prevTipoEntregaPreview = order
+    ? order.tipoEntrega ||
+      (order.domiciliario === 'Delivery App'
+        ? 'DELIVERY_APP'
+        : order.domiciliarioId
+          ? 'DOMICILIARIO'
+          : 'RETIRO_BODEGA')
+    : 'RETIRO_BODEGA';
+  const nextTipoEntregaPreview = isDeliveryApp
+    ? 'DELIVERY_APP'
+    : assignedCourier
+      ? 'DOMICILIARIO'
+      : 'RETIRO_BODEGA';
+  const assignmentChangedPreview = Boolean(
+    order &&
+      ((order.domiciliarioId || null) !== (assignedCourier?.id || null) ||
+        prevTipoEntregaPreview !== nextTipoEntregaPreview)
+  );
+  const willRevertDeliveredToPending = Boolean(
+    order && order.estado === 'Entregado' && isAdmin && (devolverAPendiente || assignmentChangedPreview)
+  );
+  const willBePending = Boolean(
+    order && (order.estado !== 'Entregado' || willRevertDeliveredToPending)
   );
 
   const parsedMixto = useMemo(() => parseMixtoSplit(mixtoSplit), [mixtoSplit]);
@@ -524,10 +551,13 @@ export default function EditOrderModal({
         const courierChanged = prevCourierId !== nextCourierId;
         const deliveryModeChanged = prevTipoEntrega !== nextTipoEntrega;
         const assignmentChanged = courierChanged || deliveryModeChanged;
+        const revertDeliveredToPending =
+          isAlreadyDelivered && isAdmin && (devolverAPendiente || assignmentChanged);
+        const targetIsDelivered = isAlreadyDelivered && !revertDeliveredToPending;
 
         // Leer órdenes activas de ruta (domiciliario destino y domiciliario anterior) antes de cualquier escritura
         const routeOrderIdsToRead = new Set();
-        if (!isAlreadyDelivered) {
+        if (!targetIsDelivered) {
           for (const o of orders || []) {
             if (!o?.id || o.id === order.id || !isActiveDeliveryOrder(o)) continue;
             if (
@@ -546,9 +576,9 @@ export default function EditOrderModal({
           }
         }
 
-        let nextOrderRoutePos = isAlreadyDelivered ? null : liveOrder.ordenRuta ?? null;
+        let nextOrderRoutePos = targetIsDelivered ? null : liveOrder.ordenRuta ?? null;
         let siblingRouteUpdates = [];
-        if (!isAlreadyDelivered) {
+        if (!targetIsDelivered) {
           if (!nextCourierId) {
             nextOrderRoutePos = null;
           } else {
@@ -571,7 +601,7 @@ export default function EditOrderModal({
           }
         }
         const routePositionChanged =
-          !isAlreadyDelivered &&
+          !targetIsDelivered &&
           Boolean(nextCourierId) &&
           Number(liveOrder.ordenRuta || 0) !== Number(nextOrderRoutePos || 0);
 
@@ -837,7 +867,7 @@ export default function EditOrderModal({
         const prevCostoDespacho = Number(liveOrder.costoDomicilioDespacho) || 0;
         const deltaCostoDespacho = liveTotals.costoDomicilioDespacho - prevCostoDespacho;
 
-        const isPagoPorConfirmar = !isAlreadyDelivered && medioPago === 'Por Confirmar';
+        const isPagoPorConfirmar = !targetIsDelivered && medioPago === 'Por Confirmar';
         const hasProofStill = Boolean(liveOrder.tieneSoportePago && nextTransfer > 0);
         const valorEsperadoEntrega = isPagoPorConfirmar
           ? liveTotals.totalACobrar
@@ -878,26 +908,40 @@ export default function EditOrderModal({
           deltaOperativo !== 0 ||
           deltaUtilidad !== 0;
 
-        const nextEstado = isAlreadyDelivered
+        const nextEstado = targetIsDelivered
           ? 'Entregado'
-          : assignmentChanged || !assignedCourier
+          : assignmentChanged || revertDeliveredToPending || !assignedCourier
             ? 'Pendiente'
             : liveOrder.estado;
 
         const resetCourierFlowPatch =
-          !isAlreadyDelivered && assignmentChanged
+          !targetIsDelivered && (assignmentChanged || revertDeliveredToPending)
             ? {
                 asignadoAt: nowIso,
                 ordenAceptadaAt: null,
                 saludoWhatsappAt: null,
                 llegadaClienteAt: null,
-                ordenRutaActualizadoAt: nowIso
+                ordenRutaActualizadoAt: nowIso,
+                ...(revertDeliveredToPending
+                  ? {
+                      fechaEntrega: null,
+                      confirmacionValorCompleto: false,
+                      valorRecibidoEntrega: 0,
+                      montoRecibidoEfectivoEntrega: 0,
+                      montoRecibidoTransferenciaEntrega: 0,
+                      montoRecibidoDatafonoEntrega: 0,
+                      medioRecibidoEntrega: null,
+                      recaudoEfectivoEntrega: 0,
+                      novedadPendiente: false,
+                      novedadResumen: ''
+                    }
+                  : {})
               }
             : routePositionChanged
               ? { ordenRutaActualizadoAt: nowIso }
               : {};
 
-        const deliveredPaymentSyncPatch = isAlreadyDelivered
+        const deliveredPaymentSyncPatch = targetIsDelivered
           ? {
               valorRecibidoEntrega: liveTotals.montoPagadoHoy,
               montoRecibidoEfectivoEntrega: nextCash,
@@ -1368,7 +1412,29 @@ export default function EditOrderModal({
           </div>
         </div>
 
-        {assignedCourier && order.estado !== 'Entregado' && (
+        {order.estado === 'Entregado' && isAdmin && (
+          <label className="flex items-start gap-2.5 bg-purple-500/15 border border-purple-400/40 rounded-xl p-3 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={devolverAPendiente || assignmentChangedPreview}
+              disabled={assignmentChangedPreview}
+              onChange={(e) => setDevolverAPendiente(e.target.checked)}
+              className="mt-0.5 accent-purple-500 w-4 h-4 shrink-0"
+            />
+            <span className="space-y-0.5">
+              <span className="block font-bold text-purple-100">
+                Devolver entrega a estado Pendiente
+              </span>
+              <span className="block text-[11px] text-purple-200/85">
+                {assignmentChangedPreview
+                  ? 'Activado automáticamente porque cambiaste el domiciliario o el tipo de entrega. Al guardar volverá a Pendiente y podrás ajustar la posición de prioridad.'
+                  : 'Actívalo si deseas reabrir esta entrega confirmada para que vuelva a aparecer en Pendientes.'}
+              </span>
+            </span>
+          </label>
+        )}
+
+        {assignedCourier && willBePending && (
           <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <label
@@ -1535,7 +1601,7 @@ export default function EditOrderModal({
               </button>
             ))}
           </div>
-          {order.estado !== 'Entregado' && (
+          {willBePending && (
             <button
               type="button"
               onClick={() => {

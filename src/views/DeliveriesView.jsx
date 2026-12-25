@@ -907,6 +907,8 @@ export default function DeliveriesView({
           operator: activeOperator,
           nowIso,
           isDom,
+          allowDeliveredRevert: isAdmin,
+          orders,
           localAcceptedAt: localAcceptedOrderIds[order.id] || null,
           localWhatsappAt: localWhatsappOrderIds[order.id] || null
         });
@@ -1084,18 +1086,20 @@ export default function DeliveriesView({
           siblingRouteUpdates.push(...compacted);
         }
 
-        const { patch, assignmentChanged, routePositionChanged } = buildOrderReassignmentPatch({
-          liveOrder,
-          nextCourier,
-          isDeliveryApp: isApp,
-          deliveryAppPago: liveOrder.deliveryAppPago || 'CLIENTE',
-          esDomiExtra: reassignEsDomiExtra,
-          desiredRoutePosition: desiredPos,
-          orders: liveSiblingOrders,
-          operator: activeOperator,
-          nowIso
-        });
-        didChangeAssignment = assignmentChanged;
+        const { patch, assignmentChanged, revertedFromDelivered, routePositionChanged } =
+          buildOrderReassignmentPatch({
+            liveOrder,
+            nextCourier,
+            isDeliveryApp: isApp,
+            deliveryAppPago: liveOrder.deliveryAppPago || 'CLIENTE',
+            esDomiExtra: reassignEsDomiExtra,
+            desiredRoutePosition: desiredPos,
+            allowDeliveredReassign: isAdmin,
+            orders: liveSiblingOrders,
+            operator: activeOperator,
+            nowIso
+          });
+        didChangeAssignment = assignmentChanged || revertedFromDelivered;
         didChangeRoutePos = routePositionChanged;
         appliedRoutePos = patch.ordenRuta;
         summaryLabel = patch.domiciliario;
@@ -4241,31 +4245,39 @@ export default function DeliveriesView({
                             : 'Iniciar Ruta'}
                       </button>
                     )}
-                    {(isAdmin || isDesp) &&
+                    {((isAdmin || isDesp) &&
                       (o.estado === 'En Ruta' ||
                         (o.estado === 'Pendiente' &&
-                          Boolean(o.ordenAceptadaAt || o.saludoWhatsappAt || o.llegadaClienteAt))) && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => updateOrderStatus(o, 'Pendiente')}
-                          title={
-                            o.estado === 'En Ruta'
+                          Boolean(o.ordenAceptadaAt || o.saludoWhatsappAt || o.llegadaClienteAt)))) ||
+                    (isAdmin && o.estado === 'Entregado') ? (
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => updateOrderStatus(o, 'Pendiente')}
+                        title={
+                          o.estado === 'Entregado'
+                            ? 'Devolver entrega confirmada a estado Pendiente'
+                            : o.estado === 'En Ruta'
                               ? 'Devolver a Pendiente y reiniciar el progreso de entrega'
                               : 'Reiniciar progreso de aceptación/saludo del domiciliario'
-                          }
-                          className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />{' '}
-                          {o.estado === 'En Ruta' ? 'Pendiente' : 'Reiniciar'}
-                        </button>
-                      )}
-                    {(isAdmin || isDesp) && isActiveOrder && (
+                        }
+                        className="px-3 py-2 bg-amber-500/20 hover:bg-amber-500/30 border border-amber-400/40 disabled:opacity-50 text-amber-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />{' '}
+                        {o.estado === 'Entregado'
+                          ? 'Devolver a Pendiente'
+                          : o.estado === 'En Ruta'
+                            ? 'Pendiente'
+                            : 'Reiniciar'}
+                      </button>
+                    ) : null}
+                    {(((isAdmin || isDesp) && isActiveOrder) ||
+                      (isAdmin && o.estado === 'Entregado')) && (
                       <button
                         type="button"
                         disabled={isBusy}
                         onClick={() => openReassignModal(o)}
-                        title="Reasignar domiciliario o modalidad de entrega"
+                        title="Reasignar domiciliario, modalidad o posición de prioridad de entrega"
                         className="px-3 py-2 bg-sky-600/20 hover:bg-sky-600/30 border border-sky-400/40 disabled:opacity-50 text-sky-200 text-xs font-bold rounded-xl inline-flex items-center gap-1"
                       >
                         <ArrowLeftRight className="w-3.5 h-3.5" /> Reasignar
@@ -6261,15 +6273,16 @@ export default function DeliveriesView({
                 </p>
               </div>
 
-              {(reassignModalOrder.estado === 'En Ruta' ||
+              {(reassignModalOrder.estado === 'Entregado' ||
+                reassignModalOrder.estado === 'En Ruta' ||
                 reassignModalOrder.ordenAceptadaAt ||
                 reassignModalOrder.saludoWhatsappAt) && (
                 <div className="rounded-xl bg-amber-500/10 border border-amber-500/35 p-3 text-amber-100 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
                   <span>
-                    Al cambiar de domiciliario o modalidad, la orden volverá automáticamente a{' '}
-                    <strong>Pendiente</strong> y se reiniciará su progreso (aceptación, saludo y
-                    llegada) para no bloquear ni interferir con la ruta del nuevo domiciliario.
+                    {reassignModalOrder.estado === 'Entregado'
+                      ? 'Esta entrega ya estaba confirmada como Entregado. Al guardar la reasignación volverá automáticamente a estado Pendiente y se ubicará en la posición de prioridad seleccionada.'
+                      : 'Al cambiar de domiciliario o modalidad, la orden volverá automáticamente a Pendiente y se reiniciará su progreso (aceptación, saludo y llegada) para no bloquear ni interferir con la ruta del nuevo domiciliario.'}
                   </span>
                 </div>
               )}
