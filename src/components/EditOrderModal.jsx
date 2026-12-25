@@ -63,7 +63,6 @@ export default function EditOrderModal({
 
   const [domiciliarioId, setDomiciliarioId] = useState('');
   const [posicionRuta, setPosicionRuta] = useState(1);
-  const [devolverAPendiente, setDevolverAPendiente] = useState(false);
   const [domicilioCosto, setDomicilioCosto] = useState('0');
   const [esDomiExtra, setEsDomiExtra] = useState(false);
   const [deliveryAppPago, setDeliveryAppPago] = useState('CLIENTE');
@@ -104,7 +103,6 @@ export default function EditOrderModal({
         ? '__DELIVERY_APP__'
         : order.domiciliarioId || '';
     setDomiciliarioId(courierKey);
-    setDevolverAPendiente(false);
     if (courierKey && courierKey !== '__DELIVERY_APP__') {
       const courierRouteList = (orders || [])
         .filter((o) => isActiveDeliveryOrder(o) && isOrderAssignedToCourier(o, courierKey))
@@ -246,26 +244,8 @@ export default function EditOrderModal({
     maxRoutePosition
   );
 
-  const prevTipoEntregaPreview = order
-    ? order.tipoEntrega ||
-      (order.domiciliario === 'Delivery App'
-        ? 'DELIVERY_APP'
-        : order.domiciliarioId
-          ? 'DOMICILIARIO'
-          : 'RETIRO_BODEGA')
-    : 'RETIRO_BODEGA';
-  const nextTipoEntregaPreview = isDeliveryApp
-    ? 'DELIVERY_APP'
-    : assignedCourier
-      ? 'DOMICILIARIO'
-      : 'RETIRO_BODEGA';
-  const assignmentChangedPreview = Boolean(
-    order &&
-      ((order.domiciliarioId || null) !== (assignedCourier?.id || null) ||
-        prevTipoEntregaPreview !== nextTipoEntregaPreview)
-  );
   const willRevertDeliveredToPending = Boolean(
-    order && order.estado === 'Entregado' && isAdmin && (devolverAPendiente || assignmentChangedPreview)
+    order && order.estado === 'Entregado' && isAdmin
   );
   const willBePending = Boolean(
     order && (order.estado !== 'Entregado' || willRevertDeliveredToPending)
@@ -551,8 +531,7 @@ export default function EditOrderModal({
         const courierChanged = prevCourierId !== nextCourierId;
         const deliveryModeChanged = prevTipoEntrega !== nextTipoEntrega;
         const assignmentChanged = courierChanged || deliveryModeChanged;
-        const revertDeliveredToPending =
-          isAlreadyDelivered && isAdmin && (devolverAPendiente || assignmentChanged);
+        const revertDeliveredToPending = isAlreadyDelivered && isAdmin;
         const targetIsDelivered = isAlreadyDelivered && !revertDeliveredToPending;
 
         // Leer órdenes activas de ruta (domiciliario destino y domiciliario anterior) antes de cualquier escritura
@@ -1095,7 +1074,11 @@ export default function EditOrderModal({
         });
       }
 
-      showToast(`Entrega ${order.consecutivo} editada y actualizada`);
+      showToast(
+        willRevertDeliveredToPending
+          ? `Entrega ${order.consecutivo} actualizada y pasada a estado Pendiente`
+          : `Entrega ${order.consecutivo} editada y actualizada`
+      );
       onClose();
     } catch (err) {
       console.error(err);
@@ -1117,9 +1100,11 @@ export default function EditOrderModal({
           {order.estado === 'Entregado' ? (
             <>
               <p>
-                <strong className="text-orange-300">Modo Administrador · Entrega completada:</strong>{' '}
-                Al guardar, el estado seguirá como <strong>Entregado</strong> y se ajustarán
-                automáticamente el inventario, los saldos del cliente y la caja.
+                <strong className="text-orange-300">Modo Administrador · Reapertura de entrega:</strong>{' '}
+                Al guardar cualquier cambio, el estado pasará automáticamente de{' '}
+                <strong>Entregado</strong> a <strong>Pendiente</strong>, aparecerá en la interfaz
+                del domiciliario asignado (si corresponde) y se ajustarán el inventario, los saldos
+                del cliente y la caja.
               </p>
               {order.liquidacionId && (
                 <p className="text-[11px] text-amber-200">
@@ -1412,28 +1397,6 @@ export default function EditOrderModal({
           </div>
         </div>
 
-        {order.estado === 'Entregado' && isAdmin && (
-          <label className="flex items-start gap-2.5 bg-purple-500/15 border border-purple-400/40 rounded-xl p-3 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={devolverAPendiente || assignmentChangedPreview}
-              disabled={assignmentChangedPreview}
-              onChange={(e) => setDevolverAPendiente(e.target.checked)}
-              className="mt-0.5 accent-purple-500 w-4 h-4 shrink-0"
-            />
-            <span className="space-y-0.5">
-              <span className="block font-bold text-purple-100">
-                Devolver entrega a estado Pendiente
-              </span>
-              <span className="block text-[11px] text-purple-200/85">
-                {assignmentChangedPreview
-                  ? 'Activado automáticamente porque cambiaste el domiciliario o el tipo de entrega. Al guardar volverá a Pendiente y podrás ajustar la posición de prioridad.'
-                  : 'Actívalo si deseas reabrir esta entrega confirmada para que vuelva a aparecer en Pendientes.'}
-              </span>
-            </span>
-          </label>
-        )}
-
         {assignedCourier && willBePending && (
           <div className="bg-cyan-500/10 border border-cyan-500/30 rounded-xl p-3 space-y-2">
             <div className="flex items-center justify-between gap-2">
@@ -1684,7 +1647,11 @@ export default function EditOrderModal({
           disabled={saving}
           className="w-full py-3 bg-gradient-to-r from-purple-600 to-orange-500 hover:from-purple-500 hover:to-orange-400 disabled:opacity-50 text-white font-bold rounded-xl"
         >
-          {saving ? 'Guardando cambios...' : 'Guardar Edición del Despacho'}
+          {saving
+            ? 'Guardando cambios...'
+            : willRevertDeliveredToPending
+              ? 'Guardar Edición y Pasar a Pendiente'
+              : 'Guardar Edición del Despacho'}
         </button>
       </form>
     </Modal>

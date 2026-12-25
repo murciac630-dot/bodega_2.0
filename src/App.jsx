@@ -53,7 +53,7 @@ import {
   isOrderAssignedToCourier,
   isWithinPeriod
 } from './utils';
-import { logSystemActivity } from './utils/activityLog';
+import { captureCurrentPosition, logSystemActivity } from './utils/activityLog';
 import {
   getNotificationStatus,
   notifyCourierOrderEvent,
@@ -320,21 +320,32 @@ export default function App() {
     return () => unsubscribe();
   }, [user]);
 
-  // Registrar entrada al sistema en el historial de tiempos una vez por sesión autenticada
+  // Registrar entrada al sistema y ubicación inicial en el historial de tiempos una vez por sesión autenticada
   useEffect(() => {
     if (!activeOperator || !isFirebaseConfigured) {
       if (!activeOperator) loggedSessionUidRef.current = null;
-      return;
+      return undefined;
     }
-    if (loggedSessionUidRef.current === activeOperator.id) return;
+    if (loggedSessionUidRef.current === activeOperator.id) return undefined;
     loggedSessionUidRef.current = activeOperator.id;
-    logSystemActivity({
-      operator: activeOperator,
-      accion: 'INICIO_SESION',
-      categoria: 'SESION',
-      descripcion: `Inicio de sesión en el sistema (${activeOperator.rol})`,
-      config
+    let cancelled = false;
+    const loginAt = new Date().toISOString();
+    captureCurrentPosition({ timeoutMs: 4500 }).then(({ coords, gpsEstado }) => {
+      if (cancelled) return;
+      logSystemActivity({
+        operator: activeOperator,
+        accion: 'INICIO_SESION',
+        categoria: 'SESION',
+        descripcion: `Inicio de sesión en el sistema (${activeOperator.rol})`,
+        coords,
+        gpsEstado,
+        config,
+        fecha: loginAt
+      });
     });
+    return () => {
+      cancelled = true;
+    };
   }, [activeOperator, config]);
 
   // 3. Suscripciones en tiempo real según el rol autorizado en Firestore

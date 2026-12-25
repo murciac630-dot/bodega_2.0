@@ -163,6 +163,8 @@ export default function LiveMapView({
         ? Math.max(0, (nowMs - updatedMs) / 1000)
         : 99999;
       const assignedOrders = activeOrdersByCourier.get(id) || [];
+      const extraOrdersCount = assignedOrders.filter((o) => o.esDomiExtra === true).length;
+      const hasExtraOrder = extraOrdersCount > 0;
       const isShiftOpen =
         Boolean(activeShift) ||
         assignedOrders.length > 0 ||
@@ -173,7 +175,7 @@ export default function LiveMapView({
         ? isShiftPastAssignedSchedule(activeShift, nowDate)
         : { isOverdue: false, expectedEndLabel: '' };
 
-      if (!hasCoords && !activeShift) continue;
+      if (!hasCoords && !activeShift && assignedOrders.length === 0) continue;
 
       byId.set(id, {
         ...loc,
@@ -187,7 +189,9 @@ export default function LiveMapView({
         isShiftOpen,
         isOverdue: scheduleStatus.isOverdue,
         expectedEndLabel: scheduleStatus.expectedEndLabel,
-        assignedOrders: activeOrdersByCourier.get(id) || [],
+        assignedOrders,
+        hasExtraOrder,
+        extraOrdersCount,
         isLive,
         isStale,
         updatedAtIso: toIsoOrEmpty(loc.updatedAt),
@@ -201,6 +205,8 @@ export default function LiveMapView({
       const profile = staffById.get(courierId);
       const scheduleStatus = isShiftPastAssignedSchedule(shift, nowDate);
       const updatedMs = toTimestampMs(shift.inicioAt);
+      const assignedOrders = activeOrdersByCourier.get(courierId) || [];
+      const extraOrdersCount = assignedOrders.filter((o) => o.esDomiExtra === true).length;
       byId.set(courierId, {
         id: courierId,
         uid: courierId,
@@ -214,11 +220,45 @@ export default function LiveMapView({
         isShiftOpen: true,
         isOverdue: scheduleStatus.isOverdue,
         expectedEndLabel: scheduleStatus.expectedEndLabel,
-        assignedOrders: activeOrdersByCourier.get(courierId) || [],
+        assignedOrders,
+        hasExtraOrder: extraOrdersCount > 0,
+        extraOrdersCount,
         isLive: false,
         isStale: false,
         updatedAt: shift.inicioAt,
         updatedAtIso: toIsoOrEmpty(shift.inicioAt),
+        updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0
+      });
+    }
+
+    // Ensure couriers with active orders (including DOMI EXTRA) appear active even before first GPS fix
+    for (const [courierId, assignedOrders] of activeOrdersByCourier.entries()) {
+      if (byId.has(courierId) || assignedOrders.length === 0) continue;
+      const profile = staffById.get(courierId);
+      const latestOrder = assignedOrders[0];
+      const updatedAtSource = latestOrder?.asignadoAt || latestOrder?.fecha || '';
+      const updatedMs = toTimestampMs(updatedAtSource);
+      const extraOrdersCount = assignedOrders.filter((o) => o.esDomiExtra === true).length;
+      byId.set(courierId, {
+        id: courierId,
+        uid: courierId,
+        lat: null,
+        lng: null,
+        hasCoords: false,
+        active: true,
+        nombre: profile?.nombre || latestOrder?.domiciliario || 'Domiciliario',
+        tipoTurno: null,
+        activeShift: null,
+        isShiftOpen: true,
+        isOverdue: false,
+        expectedEndLabel: '',
+        assignedOrders,
+        hasExtraOrder: extraOrdersCount > 0,
+        extraOrdersCount,
+        isLive: false,
+        isStale: false,
+        updatedAt: updatedAtSource,
+        updatedAtIso: toIsoOrEmpty(updatedAtSource),
         updatedMs: Number.isFinite(updatedMs) ? updatedMs : 0
       });
     }
@@ -248,7 +288,9 @@ export default function LiveMapView({
         finalizadoPorAdmin: true,
         finalizadoPor: activeOperator?.nombre || 'Administrador'
       });
-      if (shift.domiciliarioId) {
+      const hasActiveAssignedOrders =
+        (activeOrdersByCourier.get(shift.domiciliarioId) || []).length > 0;
+      if (shift.domiciliarioId && !hasActiveAssignedOrders) {
         try {
           await updateDoc(getDocRef('courierLocations', shift.domiciliarioId), {
             active: false,
@@ -439,9 +481,15 @@ export default function LiveMapView({
         popupAnchor: [0, -34]
       });
 
-      const shiftLabel = courier.isShiftOpen
-        ? SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'En turno'
-        : 'Fuera de turno (última ubicación)';
+      const shiftLabel = courier.activeShift
+        ? `${SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'En turno'}${courier.hasExtraOrder ? ' · Con Domi Extra' : ''}`
+        : courier.hasExtraOrder
+          ? 'Domi Extra activo'
+          : courier.assignedOrders.length > 0
+            ? 'En entrega activa'
+            : courier.isShiftOpen
+              ? 'Sesión activa (GPS en vivo)'
+              : 'Fuera de turno (última ubicación)';
       const nextOrder = courier.assignedOrders[0] || null;
       const mapsLink = `https://www.google.com/maps?q=${courier.lat},${courier.lng}`;
       const popupHtml = `
@@ -517,7 +565,7 @@ export default function LiveMapView({
             <Radio className="w-6 h-6 text-emerald-400" /> Ubicación de Domiciliarios en Vivo
           </h2>
           <p className="text-sm text-slate-400">
-            Actualización GPS en tiempo real mientras mantienen turno activo ({activeCount} en turno)
+            Actualización GPS en tiempo real desde inicio de sesión, turno activo o domi extra ({activeCount} activos)
           </p>
         </div>
         <button
@@ -584,7 +632,7 @@ export default function LiveMapView({
           </h3>
           {trackedCouriers.length === 0 ? (
             <div className="bg-[#0f1229] p-6 rounded-2xl border border-purple-500/20 text-center text-xs text-slate-400">
-              Ningún domiciliario ha iniciado turno todavía.
+              Ningún domiciliario tiene sesión GPS, turno o entrega activa todavía.
             </div>
           ) : (
             <div className="space-y-2.5 max-h-[450px] overflow-y-auto pr-1">
@@ -601,39 +649,57 @@ export default function LiveMapView({
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-white text-sm">{courier.nombre}</span>
+                    <span className="font-bold text-white text-sm flex items-center gap-1.5 flex-wrap">
+                      <span>{courier.nombre}</span>
+                      {courier.hasExtraOrder && (
+                        <span className="text-[10px] font-extrabold px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                          DOMI EXTRA
+                        </span>
+                      )}
+                    </span>
                     <span
-                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md ${
+                      className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 ${
                         courier.isOverdue
                           ? 'bg-rose-500/20 text-rose-300'
                           : courier.isLive
                             ? 'bg-emerald-500/20 text-emerald-300'
                             : courier.isStale
                               ? 'bg-amber-500/20 text-amber-300'
-                              : courier.activeShift
-                                ? 'bg-purple-500/20 text-purple-200'
-                                : 'bg-slate-700/60 text-slate-400'
+                              : courier.hasExtraOrder
+                                ? 'bg-amber-500/20 text-amber-200'
+                                : courier.activeShift || courier.assignedOrders.length > 0
+                                  ? 'bg-purple-500/20 text-purple-200'
+                                  : 'bg-slate-700/60 text-slate-400'
                       }`}
                     >
                       {courier.isOverdue
                         ? 'Horario vencido'
                         : courier.isLive
-                          ? 'En vivo'
+                          ? courier.hasExtraOrder && !courier.activeShift
+                            ? 'Domi Extra · En vivo'
+                            : 'En vivo'
                           : courier.isStale
                             ? 'Señal demorada'
                             : courier.activeShift
                               ? 'En turno (sin GPS)'
-                              : 'Fuera de turno'}
+                              : courier.hasExtraOrder
+                                ? 'Domi Extra (sin GPS)'
+                                : courier.assignedOrders.length > 0
+                                  ? 'En entrega (sin GPS)'
+                                  : 'Fuera de turno'}
                     </span>
                   </div>
                   <p className="text-xs text-slate-400 mt-1 flex items-center gap-1">
                     <Navigation className="w-3.5 h-3.5 text-purple-300" />
-                    {SHIFT_TYPES[courier.tipoTurno]?.shortLabel ||
-                      (courier.assignedOrders.length > 0
-                        ? 'Domi extra / En entrega'
-                        : courier.isLive
-                          ? 'Domi extra (sin turno)'
-                          : 'Sin turno')}{' '}
+                    {courier.activeShift
+                      ? SHIFT_TYPES[courier.tipoTurno]?.shortLabel || 'En turno'
+                      : courier.hasExtraOrder
+                        ? 'Domi extra activo'
+                        : courier.assignedOrders.length > 0
+                          ? 'En entrega (sin turno)'
+                          : courier.isShiftOpen
+                            ? 'Sesión activa (sin turno)'
+                            : 'Sin turno'}{' '}
                     · {formatElapsed(courier.updatedAtIso, nowMs)}
                   </p>
                   <p className="text-[11px] text-slate-400 mt-0.5">

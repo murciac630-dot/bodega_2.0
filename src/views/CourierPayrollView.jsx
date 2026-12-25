@@ -273,7 +273,12 @@ export default function CourierPayrollView({
         finalizadoPorAdmin: true,
         finalizadoPor: activeOperator.nombre
       });
-      if (shift.domiciliarioId && shift.tipoTurno !== 'DESPACHADOR_HORAS') {
+      const hasActiveCourierOrders = orders.some(
+        (o) =>
+          o.domiciliarioId === shift.domiciliarioId &&
+          (o.estado === 'Pendiente' || o.estado === 'En Ruta')
+      );
+      if (shift.domiciliarioId && shift.tipoTurno !== 'DESPACHADOR_HORAS' && !hasActiveCourierOrders) {
         try {
           await updateDoc(getDocRef('courierLocations', shift.domiciliarioId), {
             active: false,
@@ -416,7 +421,12 @@ export default function CourierPayrollView({
         finalizadoPorAdmin: true,
         finalizadoPor: activeOperator.nombre
       });
-      if (shift.domiciliarioId) {
+      const hasActiveCourierOrders = orders.some(
+        (o) =>
+          o.domiciliarioId === shift.domiciliarioId &&
+          (o.estado === 'Pendiente' || o.estado === 'En Ruta')
+      );
+      if (shift.domiciliarioId && !hasActiveCourierOrders) {
         try {
           await updateDoc(getDocRef('courierLocations', shift.domiciliarioId), {
             active: false,
@@ -747,7 +757,12 @@ export default function CourierPayrollView({
           });
         }
       });
-      if (targetShifts.some((s) => s.estado === 'ACTIVO')) {
+      const hasActiveCourierOrders = orders.some(
+        (o) =>
+          o.domiciliarioId === courier.id &&
+          (o.estado === 'Pendiente' || o.estado === 'En Ruta')
+      );
+      if (targetShifts.some((s) => s.estado === 'ACTIVO') && !hasActiveCourierOrders) {
         try {
           await updateDoc(getDocRef('courierLocations', courier.id), {
             active: false,

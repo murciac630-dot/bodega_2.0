@@ -683,6 +683,13 @@ export default function DeliveriesView({
         openGuidedOrderModal(order);
       }
 
+      const gpsPromise = isDom
+        ? captureCurrentPosition({
+            fallbackCoords: shiftControls?.getCachedCoords?.(),
+            timeoutMs: 3000
+          })
+        : Promise.resolve({ coords: null, gpsEstado: null });
+
       await runTransaction(db, async (tx) => {
         const ref = getDocRef('orders', order.id);
         const snap = await tx.get(ref);
@@ -696,15 +703,22 @@ export default function DeliveriesView({
         });
       });
 
-      logSystemActivity({
-        operator: activeOperator,
-        accion: 'ORDEN_ACEPTADA',
-        categoria: 'DESPACHOS',
-        descripcion: `Domiciliario ${activeOperator.nombre} aceptó la orden ${order.consecutivo} (${order.clienteNombre || 'Cliente'})`,
-        referenciaId: order.id,
-        referenciaCodigo: order.consecutivo,
-        config,
-        fecha: nowIso
+      gpsPromise.then(({ coords, gpsEstado }) => {
+        if (isDom && coords) {
+          shiftControls?.publishLocationCoords?.(coords, { active: true });
+        }
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'ORDEN_ACEPTADA',
+          categoria: 'DESPACHOS',
+          descripcion: `Domiciliario ${activeOperator.nombre} aceptó la orden ${order.consecutivo} (${order.clienteNombre || 'Cliente'})${order.esDomiExtra ? ' [DOMI EXTRA]' : ''}`,
+          referenciaId: order.id,
+          referenciaCodigo: order.consecutivo,
+          coords,
+          gpsEstado,
+          config,
+          fecha: nowIso
+        });
       });
       showToast(`Orden ${order.consecutivo} aceptada · Envía el saludo por WhatsApp para ver la ubicación`);
     } catch (err) {
@@ -3543,8 +3557,8 @@ export default function DeliveriesView({
               ) : (
                 <p className="text-xs text-slate-400">
                   {shiftControls?.isTrackingGps
-                    ? 'GPS en vivo activo (domi extra / conectado). Inicia tu turno solo si deseas registrar jornada con base.'
-                    : 'Inicia tu turno para registrar tu jornada y activar el seguimiento GPS en tiempo real.'}
+                    ? 'GPS en vivo activo desde inicio de sesión (visible en panel GPS para turno o domi extra). Inicia tu turno solo si deseas registrar jornada con base.'
+                    : 'Inicia sesión con permisos de ubicación para mantener el seguimiento GPS en tiempo real.'}
                 </p>
               )}
             </div>

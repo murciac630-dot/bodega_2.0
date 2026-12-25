@@ -21,7 +21,6 @@ export function useCourierShiftAndLocation({
   const [lastFixAt, setLastFixAt] = useState(null);
   const [accuracy, setAccuracy] = useState(null);
   const [shiftBusy, setShiftBusy] = useState(false);
-  const [pausedAfterShiftEnd, setPausedAfterShiftEnd] = useState(false);
 
   const watchIdRef = useRef(null);
   const wakeLockRef = useRef(null);
@@ -53,24 +52,28 @@ export function useCourierShiftAndLocation({
     );
   }, [shifts, isDomiciliario, activeOperator]);
 
-  const hasActiveOrder = useMemo(() => {
-    if (!isDomiciliario || !activeOperator) return false;
-    return orders.some(
+  const activeCourierOrders = useMemo(() => {
+    if (!isDomiciliario || !activeOperator) return [];
+    return orders.filter(
       (o) =>
         o.domiciliarioId === activeOperator.id &&
         (o.estado === 'Pendiente' || o.estado === 'En Ruta')
     );
   }, [orders, isDomiciliario, activeOperator]);
 
-  useEffect(() => {
-    if (!user?.uid || !isDomiciliario || activeShift || hasActiveOrder) {
-      setPausedAfterShiftEnd(false);
-    }
-  }, [user?.uid, isDomiciliario, activeShift, hasActiveOrder]);
+  const hasActiveOrder = activeCourierOrders.length > 0;
 
-  const shouldTrackGps = Boolean(
-    isDomiciliario && user?.uid && !pausedAfterShiftEnd && (activeShift || hasActiveOrder)
+  const activeOrdersSignature = useMemo(
+    () =>
+      activeCourierOrders
+        .map((o) => `${o.id}:${o.estado}:${o.esDomiExtra ? '1' : '0'}`)
+        .sort()
+        .join('|'),
+    [activeCourierOrders]
   );
+
+  // Registrar y actualizar GPS en vivo desde que el domiciliario inicia sesión hasta que cierra sesión
+  const shouldTrackGps = Boolean(isDomiciliario && user?.uid && activeOperator);
 
   const markLocationInactive = useCallback(async () => {
     if (!user?.uid || !isDomiciliario) return;
@@ -92,7 +95,7 @@ export function useCourierShiftAndLocation({
   }, [user?.uid, isDomiciliario, activeOperator?.nombre]);
 
   const publishLocationCoords = useCallback(
-    async (rawCoords, { shiftOverride = null, active = true } = {}) => {
+    async (rawCoords, { shiftOverride, active = true } = {}) => {
       if (!user?.uid || !isDomiciliario || !rawCoords) return;
       const lat = Number(rawCoords.latitude ?? rawCoords.lat);
       const lng = Number(rawCoords.longitude ?? rawCoords.lng);
@@ -114,7 +117,7 @@ export function useCourierShiftAndLocation({
         : 0;
       const speedVal = Number(rawCoords.speed);
       const headingVal = Number(rawCoords.heading);
-      const shiftMeta = shiftOverride || activeShift || null;
+      const shiftMeta = shiftOverride !== undefined ? shiftOverride : activeShift || null;
 
       lastFixMsRef.current = now;
       lastKnownCoordsRef.current = { lat, lng, accuracy: roundedAccuracy, at: now };
@@ -422,6 +425,24 @@ export function useCourierShiftAndLocation({
     markLocationInactive
   ]);
 
+  // Refrescar de inmediato la ubicación activa cuando toma o le asignan un domicilio (incluyendo Domi Extra)
+  useEffect(() => {
+    if (!shouldTrackGps || !activeOrdersSignature) return undefined;
+    let cancelled = false;
+    const cached = getCachedCoords();
+    if (cached) {
+      publishLocationCoords(cached, { active: true });
+    }
+    captureCurrentPosition({ fallbackCoords: cached, timeoutMs: 4000 }).then(({ coords }) => {
+      if (!cancelled && coords) {
+        publishLocationCoords(coords, { active: true });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldTrackGps, activeOrdersSignature, getCachedCoords, publishLocationCoords]);
+
   const startShift = useCallback(
     async (tipoTurno) => {
       if (!isDomiciliario || !activeOperator || !user?.uid) return;
@@ -536,12 +557,14 @@ export function useCourierShiftAndLocation({
         fecha: nowIso
       });
 
-      if (!hasActiveOrder) {
-        setPausedAfterShiftEnd(true);
-        stopGpsWatch();
-        await markLocationInactive();
+      const latestCoords = coords || getCachedCoords();
+      if (latestCoords) {
+        await publishLocationCoords(latestCoords, {
+          shiftOverride: null,
+          active: true
+        });
       }
-      showToast('Turno finalizado correctamente');
+      showToast('Turno finalizado correctamente (tu GPS sigue activo mientras mantengas sesión iniciada)');
     } catch (err) {
       console.error(err);
       showToast(formatFirestoreError(err, 'No fue posible finalizar el turno', 'Finalizar turno'), 'error');
@@ -552,10 +575,8 @@ export function useCourierShiftAndLocation({
     activeShift,
     activeOperator,
     config,
-    hasActiveOrder,
     getCachedCoords,
-    stopGpsWatch,
-    markLocationInactive,
+    publishLocationCoords,
     showToast
   ]);
 
