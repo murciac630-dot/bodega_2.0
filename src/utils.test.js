@@ -39,10 +39,14 @@ import {
   compareClientsByNameDesc,
   compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
+  computeAdminStockDeduction,
   computeCourierRouteMap,
   computeDailyGoalIncomeBreakdown,
   computeFinancialKpis,
+  computeOrderCancelStockRestore,
+  computeOrderEditStockDelta,
   computePayrollAdvanceDeduction,
+  computeStockReplenishment,
   convertQuickNotesToBulkRows,
   doesDeliveryConfirmationRequireProof,
   escapeHtml,
@@ -3478,6 +3482,194 @@ describe('Auditoría Nómina (Malla vs. Real), filtro de fechas y Notas Rápidas
     });
     expect(rows[0].observaciones).toContain('Entregar rápido en portería');
     expect(rows[0].observaciones).toContain('Nota de Laura');
+  });
+});
+
+describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => {
+  it('permite al Admin despachar con stock 0 o parcial manteniendo stock >= 0 y registrando pendientes', () => {
+    expect(
+      computeAdminStockDeduction({ liveStock: 0, livePending: 0, qty: 3, allowZeroStock: true })
+    ).toEqual({
+      allowed: true,
+      stockUsed: 0,
+      pendingAdded: 3,
+      nextStock: 0,
+      nextPending: 3
+    });
+
+    expect(
+      computeAdminStockDeduction({ liveStock: 2, livePending: 1, qty: 5, allowZeroStock: true })
+    ).toEqual({
+      allowed: true,
+      stockUsed: 2,
+      pendingAdded: 3,
+      nextStock: 0,
+      nextPending: 4
+    });
+
+    expect(
+      computeAdminStockDeduction({ liveStock: 0, livePending: 0, qty: 1, allowZeroStock: false })
+    ).toEqual({
+      allowed: false,
+      stockUsed: 0,
+      pendingAdded: 0,
+      nextStock: 0,
+      nextPending: 0
+    });
+  });
+
+  it('cubre primero unidades pendientes de ingresar al reponer inventario y suma el excedente a stock', () => {
+    expect(
+      computeStockReplenishment({ liveStock: 0, livePending: 5, addedQty: 2, coverPendingFirst: true })
+    ).toEqual({
+      pendingCovered: 2,
+      stockAdded: 0,
+      nextStock: 0,
+      nextPending: 3
+    });
+
+    expect(
+      computeStockReplenishment({ liveStock: 0, livePending: 5, addedQty: 8, coverPendingFirst: true })
+    ).toEqual({
+      pendingCovered: 5,
+      stockAdded: 3,
+      nextStock: 3,
+      nextPending: 0
+    });
+  });
+
+  it('conserva el inventario exacto al anular pedidos con stock parcial/pendiente (antes o después de reponer)', () => {
+    expect(
+      computeOrderCancelStockRestore({
+        liveStock: 0,
+        livePending: 3,
+        totalQty: 5,
+        stockReduction: 2,
+        stockPendingAddition: 3
+      })
+    ).toEqual({
+      pendingReduced: 3,
+      stockRestored: 2,
+      nextStock: 2,
+      nextPending: 0
+    });
+
+    expect(
+      computeOrderCancelStockRestore({
+        liveStock: 0,
+        livePending: 1,
+        totalQty: 5,
+        stockReduction: 2,
+        stockPendingAddition: 3
+      })
+    ).toEqual({
+      pendingReduced: 1,
+      stockRestored: 4,
+      nextStock: 4,
+      nextPending: 0
+    });
+  });
+
+  it('ajusta stock y pendientes al editar cantidades de un pedido', () => {
+    expect(
+      computeOrderEditStockDelta({
+        liveStock: 0,
+        livePending: 3,
+        delta: 2,
+        prevStockReduction: 0,
+        prevPendingAdded: 3,
+        allowZeroStock: true
+      })
+    ).toEqual({
+      allowed: true,
+      nextStock: 0,
+      nextPending: 5,
+      nextStockReduction: 0,
+      nextPendingAdded: 5
+    });
+
+    expect(
+      computeOrderEditStockDelta({
+        liveStock: 0,
+        livePending: 5,
+        delta: -4,
+        prevStockReduction: 0,
+        prevPendingAdded: 5,
+        allowZeroStock: true
+      })
+    ).toEqual({
+      allowed: true,
+      nextStock: 0,
+      nextPending: 1,
+      nextStockReduction: 0,
+      nextPendingAdded: 1
+    });
+  });
+
+  it('valida carga masiva de despachos permitiendo stock 0 solo para Admin y bloqueando a Despachador', () => {
+    const products = [
+      { id: 'p1', sku: 'FER-001', nombre: 'Producto Sin Stock', precio: 25000, costo: 15000, stock: 0, activo: true }
+    ];
+    const rows = [
+      {
+        cliente: 'Cliente Prueba',
+        producto: 'FER-001',
+        cantidad: 2,
+        medioPago: 'Efectivo',
+        estado: 'Entregado'
+      }
+    ];
+
+    const adminRes = validateBulkDispatchRows(rows, {
+      existingProducts: products,
+      existingClients: [],
+      staff: [],
+      isAdmin: true
+    });
+    expect(adminRes.errors).toEqual([]);
+    expect(adminRes.validOrders).toHaveLength(1);
+    expect(adminRes.validOrders[0].pendingStockUnits).toBe(2);
+    expect(adminRes.summary.ordersWithPendingStockCount).toBe(1);
+    expect(adminRes.summary.pendingStockUnitsTotal).toBe(2);
+
+    const dispatcherRes = validateBulkDispatchRows(rows, {
+      existingProducts: products,
+      existingClients: [],
+      staff: [],
+      isAdmin: false
+    });
+    expect(dispatcherRes.validOrders).toHaveLength(0);
+    expect(dispatcherRes.errors).toHaveLength(1);
+    expect(dispatcherRes.errors[0].message).toContain('stock acumulado insuficiente');
+  });
+
+  it('descuenta unidades pendientes al sumar stock en carga masiva de productos', () => {
+    const res = validateBulkImportRows(
+      'products',
+      [{ sku: 'FER-001', nombre: 'Producto A', stock: '7' }],
+      {
+        existingProducts: [
+          {
+            id: 'p1',
+            sku: 'FER-001',
+            nombre: 'Producto A',
+            costo: 10000,
+            precio: 20000,
+            stock: 0,
+            unidadesPendientesIngreso: 4,
+            minStock: 2,
+            activo: true
+          }
+        ],
+        isAdmin: true,
+        stockMode: 'add'
+      }
+    );
+    expect(res.errors).toEqual([]);
+    expect(res.toUpdate).toHaveLength(1);
+    expect(res.toUpdate[0].pendingCovered).toBe(4);
+    expect(res.toUpdate[0].payload.unidadesPendientesIngreso).toBe(0);
+    expect(res.toUpdate[0].payload.stock).toBe(3);
   });
 });
 

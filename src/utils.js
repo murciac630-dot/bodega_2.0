@@ -289,7 +289,11 @@ export const formatFirestoreError = (
     }
     return FIREBASE_ERROR_MESSAGES[code];
   }
-  return err.message || fallback;
+  const rawMessage = typeof err.message === 'string' ? err.message : '';
+  if (rawMessage.includes('INTERNAL ASSERTION FAILED')) {
+    return 'Error temporal de sincronización con Firestore. Recarga la página e intenta nuevamente.';
+  }
+  return rawMessage || fallback;
 };
 
 export const computeFinancialKpis = (movements = [], clients = [], suppliers = []) => {
@@ -1924,18 +1928,34 @@ export const validateBulkImportRows = (
         }
 
         const currentStock = roundQuantity(existing.stock);
-        const nextStock =
-          stockMode === 'add' ? roundQuantity(currentStock + stockInput) : stockInput;
+        const currentPending = roundQuantity(existing.unidadesPendientesIngreso || 0);
+        const replenish =
+          stockMode === 'add'
+            ? computeStockReplenishment({
+                liveStock: currentStock,
+                livePending: currentPending,
+                addedQty: stockInput,
+                coverPendingFirst: true
+              })
+            : {
+                nextStock: stockInput,
+                nextPending: currentPending,
+                pendingCovered: 0,
+                stockAdded: roundQuantity(stockInput - currentStock)
+              };
 
         toUpdate.push({
           id: existing.id,
           currentStock,
+          currentPending,
+          pendingCovered: replenish.pendingCovered,
           payload: {
             sku: sku || existing.sku || '',
             nombre,
             costo,
             precio,
-            stock: nextStock,
+            stock: replenish.nextStock,
+            unidadesPendientesIngreso: replenish.nextPending,
             minStock,
             activo: existing.activo !== false
           }
@@ -4310,12 +4330,23 @@ export const validateBulkDispatchRows = (
     }
 
     let stockError = null;
+    const orderPendingItems = [];
     for (const item of mergedItems) {
       if (item.esManual) continue;
       const avail = remainingStockByProductId.get(item.productId) ?? 0;
       if (avail + 1e-6 < item.cantidad) {
-        stockError = `${rowTag}: stock acumulado insuficiente para "${item.nombre}" (disponible: ${formatQuantity(avail)}, requerido: ${formatQuantity(item.cantidad)}).`;
-        break;
+        if (!isAdmin) {
+          stockError = `${rowTag}: stock acumulado insuficiente para "${item.nombre}" (disponible: ${formatQuantity(avail)}, requerido: ${formatQuantity(item.cantidad)}).`;
+          break;
+        }
+        const pendingAdded = roundQuantity(Math.max(0, item.cantidad - avail));
+        if (pendingAdded > 0) {
+          orderPendingItems.push({
+            productId: item.productId,
+            nombre: item.nombre,
+            cantidadPendiente: pendingAdded
+          });
+        }
       }
     }
     if (stockError) {
@@ -4446,7 +4477,11 @@ export const validateBulkDispatchRows = (
       estado: resolvedStatus,
       fechaIso: parsedDate,
       observaciones,
-      totals
+      totals,
+      pendingStockItems: orderPendingItems,
+      pendingStockUnits: roundQuantity(
+        orderPendingItems.reduce((acc, p) => acc + (p.cantidadPendiente || 0), 0)
+      )
     });
   }
 
@@ -4460,6 +4495,10 @@ export const validateBulkDispatchRows = (
     manualItemsCount: validOrders.reduce(
       (acc, o) => acc + o.items.filter((it) => it.esManual).length,
       0
+    ),
+    ordersWithPendingStockCount: validOrders.filter((o) => (o.pendingStockUnits || 0) > 0).length,
+    pendingStockUnitsTotal: roundQuantity(
+      validOrders.reduce((acc, o) => acc + (o.pendingStockUnits || 0), 0)
     )
   };
 
@@ -5020,6 +5059,173 @@ export const convertQuickNotesToBulkRows = (notes = []) => {
         observaciones: obsParts.join(' · ').slice(0, 500)
       };
     });
+};
+
+/**
+ * Pure inventory conservation helpers for Admin zero-stock / deficit dispatches
+ * ("unidades pendientes de ingresar"). Keeps `stock >= 0` at all times while
+ * recording any deficit in `unidadesPendientesIngreso >= 0`.
+ */
+export const computeAdminStockDeduction = ({
+  liveStock = 0,
+  livePending = 0,
+  qty = 0,
+  allowZeroStock = false
+} = {}) => {
+  const safeStock = roundQuantity(Math.max(0, Number(liveStock) || 0));
+  const safePending = roundQuantity(Math.max(0, Number(livePending) || 0));
+  const safeQty = roundQuantity(Math.max(0, Number(qty) || 0));
+
+  if (!allowZeroStock && safeStock + 1e-6 < safeQty) {
+    return {
+      allowed: false,
+      stockUsed: 0,
+      pendingAdded: 0,
+      nextStock: safeStock,
+      nextPending: safePending
+    };
+  }
+
+  const stockUsed = roundQuantity(Math.min(safeStock, safeQty));
+  const pendingAdded = roundQuantity(Math.max(0, safeQty - stockUsed));
+  const nextStock = roundQuantity(Math.max(0, safeStock - stockUsed));
+  const nextPending = roundQuantity(safePending + pendingAdded);
+
+  return {
+    allowed: true,
+    stockUsed,
+    pendingAdded,
+    nextStock,
+    nextPending
+  };
+};
+
+export const computeStockReplenishment = ({
+  liveStock = 0,
+  livePending = 0,
+  addedQty = 0,
+  coverPendingFirst = true
+} = {}) => {
+  const safeStock = roundQuantity(Math.max(0, Number(liveStock) || 0));
+  const safePending = roundQuantity(Math.max(0, Number(livePending) || 0));
+  const safeAdded = roundQuantity(Math.max(0, Number(addedQty) || 0));
+
+  const pendingCovered = coverPendingFirst
+    ? roundQuantity(Math.min(safePending, safeAdded))
+    : 0;
+  const stockAdded = roundQuantity(Math.max(0, safeAdded - pendingCovered));
+  const nextPending = roundQuantity(Math.max(0, safePending - pendingCovered));
+  const nextStock = roundQuantity(safeStock + stockAdded);
+
+  return {
+    pendingCovered,
+    stockAdded,
+    nextStock,
+    nextPending
+  };
+};
+
+export const computeOrderCancelStockRestore = ({
+  liveStock = 0,
+  livePending = 0,
+  totalQty = 0,
+  stockReduction = null,
+  stockPendingAddition = 0
+} = {}) => {
+  const safeStock = roundQuantity(Math.max(0, Number(liveStock) || 0));
+  const safePending = roundQuantity(Math.max(0, Number(livePending) || 0));
+  const safeTotalQty = roundQuantity(Math.max(0, Number(totalQty) || 0));
+  const safePendingAdded = roundQuantity(Math.max(0, Number(stockPendingAddition) || 0));
+
+  if (safePendingAdded <= 0) {
+    return {
+      pendingReduced: 0,
+      stockRestored: safeTotalQty,
+      nextStock: roundQuantity(safeStock + safeTotalQty),
+      nextPending: safePending
+    };
+  }
+
+  const safeStockUsed =
+    stockReduction !== null && stockReduction !== undefined
+      ? roundQuantity(Math.max(0, Number(stockReduction) || 0))
+      : roundQuantity(Math.max(0, safeTotalQty - safePendingAdded));
+
+  const pendingReduced = roundQuantity(Math.min(safePending, safePendingAdded));
+  const alreadyCoveredPending = roundQuantity(Math.max(0, safePendingAdded - pendingReduced));
+  const stockRestored = roundQuantity(safeStockUsed + alreadyCoveredPending);
+
+  return {
+    pendingReduced,
+    stockRestored,
+    nextStock: roundQuantity(safeStock + stockRestored),
+    nextPending: roundQuantity(Math.max(0, safePending - pendingReduced))
+  };
+};
+
+export const computeOrderEditStockDelta = ({
+  liveStock = 0,
+  livePending = 0,
+  delta = 0,
+  prevStockReduction = 0,
+  prevPendingAdded = 0,
+  allowZeroStock = false
+} = {}) => {
+  const safeStock = roundQuantity(Math.max(0, Number(liveStock) || 0));
+  const safePending = roundQuantity(Math.max(0, Number(livePending) || 0));
+  const safeDelta = roundQuantity(Number(delta) || 0);
+  const safePrevReduction = roundQuantity(Math.max(0, Number(prevStockReduction) || 0));
+  const safePrevPending = roundQuantity(Math.max(0, Number(prevPendingAdded) || 0));
+
+  if (safeDelta === 0) {
+    return {
+      allowed: true,
+      nextStock: safeStock,
+      nextPending: safePending,
+      nextStockReduction: safePrevReduction,
+      nextPendingAdded: safePrevPending
+    };
+  }
+
+  if (safeDelta > 0) {
+    const ded = computeAdminStockDeduction({
+      liveStock: safeStock,
+      livePending: safePending,
+      qty: safeDelta,
+      allowZeroStock
+    });
+    if (!ded.allowed) {
+      return {
+        allowed: false,
+        nextStock: safeStock,
+        nextPending: safePending,
+        nextStockReduction: safePrevReduction,
+        nextPendingAdded: safePrevPending
+      };
+    }
+    return {
+      allowed: true,
+      nextStock: ded.nextStock,
+      nextPending: ded.nextPending,
+      nextStockReduction: roundQuantity(safePrevReduction + ded.stockUsed),
+      nextPendingAdded: roundQuantity(safePrevPending + ded.pendingAdded)
+    };
+  }
+
+  const returnQty = roundQuantity(-safeDelta);
+  const pendingToClear = roundQuantity(Math.min(returnQty, safePrevPending));
+  const pendingReduced = roundQuantity(Math.min(safePending, pendingToClear));
+  const alreadyCoveredPending = roundQuantity(Math.max(0, pendingToClear - pendingReduced));
+  const directStockReturn = roundQuantity(Math.max(0, returnQty - pendingToClear));
+  const stockRestored = roundQuantity(directStockReturn + alreadyCoveredPending);
+
+  return {
+    allowed: true,
+    nextStock: roundQuantity(safeStock + stockRestored),
+    nextPending: roundQuantity(Math.max(0, safePending - pendingReduced)),
+    nextStockReduction: roundQuantity(Math.max(0, safePrevReduction - directStockReturn)),
+    nextPendingAdded: roundQuantity(Math.max(0, safePrevPending - pendingToClear))
+  };
 };
 
 

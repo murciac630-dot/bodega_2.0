@@ -232,6 +232,20 @@ export default function App() {
     return { ...ownProfile, rol: selectedSessionRole, roles: ownAssignedRoles };
   }, [user, profileReady, ownProfile, ownAssignedRoles, selectedSessionRole]);
 
+  // Ingreso directo para usuarios con 1 solo rol asignado (evita pantalla redundante de selección)
+  useEffect(() => {
+    if (
+      user &&
+      profileReady &&
+      ownProfile &&
+      !selectedSessionRole &&
+      ownAssignedRoles.length === 1 &&
+      ownProfile.rol === ownAssignedRoles[0]
+    ) {
+      setSelectedSessionRole(ownAssignedRoles[0]);
+    }
+  }, [user, profileReady, ownProfile, ownAssignedRoles, selectedSessionRole]);
+
   const isAdmin = activeOperator?.rol === 'Administrador';
   const isDespachador = activeOperator?.rol === 'Despachador';
   const isDomiciliario = activeOperator?.rol === 'Domiciliario';
@@ -357,6 +371,8 @@ export default function App() {
               porcentajeUtilidad: 40,
               tarifaTurnoNoche: 50000,
               tarifaTurnoMadrugada: 70000,
+              tarifaHoraDespachador: DEFAULT_DISPATCHER_HOURLY_RATE,
+              metaVentasDiaria: DEFAULT_DAILY_SALES_GOAL,
               bodegaLat: DEFAULT_DISPATCH_CENTER.lat,
               bodegaLng: DEFAULT_DISPATCH_CENTER.lng,
               radioCentroDespachoMetros: DEFAULT_DISPATCH_CENTER.radioMetros,

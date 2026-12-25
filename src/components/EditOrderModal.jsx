@@ -13,6 +13,7 @@ import {
   calcularRepartoFinanciero,
   calculatePosTotals,
   compareProductsBySkuAsc,
+  computeOrderEditStockDelta,
   formatCOP,
   formatFirestoreError,
   formatQuantity,
@@ -250,22 +251,24 @@ export default function EditOrderModal({
       return showToast('Producto no disponible para agregar', 'warning');
     }
     const maxAvail = getAvailableLimitForProduct(prod.id);
-    if (maxAvail <= 0) {
+    if (!isAdmin && maxAvail <= 0) {
       return showToast('Producto sin stock disponible', 'warning');
     }
     const current = cart.find((item) => item.productId === prod.id);
-    if (current && current.cantidad >= maxAvail - 1e-6) {
+    if (!isAdmin && current && current.cantidad >= maxAvail - 1e-6) {
       return showToast(`Stock insuficiente (máx disponible: ${formatQuantity(maxAvail)})`, 'warning');
     }
 
     setCart((prev) => {
       if (current) {
-        const nextQty = Math.min(maxAvail, roundQuantity(current.cantidad + 1));
+        const nextQty = isAdmin
+          ? roundQuantity(current.cantidad + 1)
+          : Math.min(maxAvail, roundQuantity(current.cantidad + 1));
         return prev.map((i) =>
           i.productId === prod.id ? { ...i, cantidad: nextQty } : i
         );
       }
-      const initialQty = Math.min(1, maxAvail);
+      const initialQty = isAdmin ? 1 : Math.min(1, maxAvail);
       return [
         ...prev,
         {
@@ -329,7 +332,7 @@ export default function EditOrderModal({
       setCart((prev) => prev.filter((i) => i.productId !== productId));
       return true;
     }
-    if (!item.esManual) {
+    if (!item.esManual && !isAdmin) {
       const maxAvail = getAvailableLimitForProduct(productId);
       if (nextQty > maxAvail + 1e-6) {
         showToast(`Solo hay ${formatQuantity(maxAvail)} unidades disponibles`, 'warning');
@@ -492,8 +495,20 @@ export default function EditOrderModal({
           }
         }
 
-        // Validar stock por cada producto modificado
+        // Validar stock y pendientes por cada producto modificado
         const stockPatches = [];
+        const nextStockReductionsObj = {};
+        const nextStockPendingAdditionsObj = {};
+        for (const [pid, qty] of nextQtyMap.entries()) {
+          const prevRed =
+            liveOrder.stockReductions && pid in liveOrder.stockReductions
+              ? roundQuantity(Number(liveOrder.stockReductions[pid]) || 0)
+              : roundQuantity(livePrevQtyMap.get(pid) || 0);
+          const prevPend = roundQuantity(Number(liveOrder.stockPendingAdditions?.[pid]) || 0);
+          nextStockReductionsObj[pid] = prevRed;
+          if (prevPend > 0) nextStockPendingAdditionsObj[pid] = prevPend;
+        }
+
         for (const [pid, snap] of productSnaps.entries()) {
           if (!snap.exists()) {
             throw new Error(`Un producto del pedido ya no existe en el inventario`);
@@ -503,19 +518,56 @@ export default function EditOrderModal({
           const nextQ = roundQuantity(nextQtyMap.get(pid) || 0);
           const delta = roundQuantity(nextQ - prevQ);
           const liveStock = roundQuantity(currentProd.stock);
-          if (delta > 0) {
-            if (currentProd.activo === false) {
-              throw new Error(`El producto ${currentProd.nombre} está archivado`);
-            }
-            if (liveStock + 1e-6 < delta) {
-              throw new Error(
-                `Stock insuficiente para ${currentProd.nombre} (disponible: ${formatQuantity(liveStock)}, faltan: ${formatQuantity(delta)})`
-              );
-            }
+          const livePending = roundQuantity(currentProd.unidadesPendientesIngreso || 0);
+          const prevStockReduction =
+            liveOrder.stockReductions && pid in liveOrder.stockReductions
+              ? roundQuantity(Number(liveOrder.stockReductions[pid]) || 0)
+              : prevQ;
+          const prevPendingAdded = roundQuantity(
+            Number(liveOrder.stockPendingAdditions?.[pid]) || 0
+          );
+
+          if (delta > 0 && currentProd.activo === false) {
+            throw new Error(`El producto ${currentProd.nombre} está archivado`);
           }
+
+          const editStock = computeOrderEditStockDelta({
+            liveStock,
+            livePending,
+            delta,
+            prevStockReduction,
+            prevPendingAdded,
+            allowZeroStock: isAdmin
+          });
+          if (!editStock.allowed) {
+            throw new Error(
+              `Stock insuficiente para ${currentProd.nombre} (disponible: ${formatQuantity(liveStock)}, faltan: ${formatQuantity(delta)})`
+            );
+          }
+
+          if (nextQ > 0) {
+            nextStockReductionsObj[pid] = editStock.nextStockReduction;
+            if (editStock.nextPendingAdded > 0) {
+              nextStockPendingAdditionsObj[pid] = editStock.nextPendingAdded;
+            } else {
+              delete nextStockPendingAdditionsObj[pid];
+            }
+          } else {
+            delete nextStockReductionsObj[pid];
+            delete nextStockPendingAdditionsObj[pid];
+          }
+
+          if (!isAdmin && editStock.nextPending !== livePending) {
+            throw new Error(
+              `El producto ${currentProd.nombre} tiene unidades pendientes de ingresar en este pedido; solo el Administrador puede modificar su cantidad.`
+            );
+          }
+
           stockPatches.push({
             ref: snap.ref,
-            nextStock: roundQuantity(Math.max(0, liveStock - delta))
+            nextStock: editStock.nextStock,
+            nextPending: editStock.nextPending,
+            updatePending: editStock.nextPending !== livePending
           });
         }
 
@@ -771,10 +823,6 @@ export default function EditOrderModal({
           : {};
 
         const cleanObs = observaciones.trim().slice(0, 500);
-        const stockReductionsObj = {};
-        for (const [pid, qty] of nextQtyMap.entries()) {
-          stockReductionsObj[pid] = qty;
-        }
 
         // Escribir actualizaciones en orden limpio tras lecturas
         tx.update(orderRef, {
@@ -786,7 +834,9 @@ export default function EditOrderModal({
           items: cart,
           tieneProductosManuales: cart.some((item) => Boolean(item.esManual)),
           productIds: [...nextQtyMap.keys()],
-          stockReductions: stockReductionsObj,
+          stockReductions: nextStockReductionsObj,
+          stockPendingAdditions: nextStockPendingAdditionsObj,
+          tieneStockPendienteIngreso: Object.keys(nextStockPendingAdditionsObj).length > 0,
           subtotal: liveTotals.subtotal,
           descuentoTarifa: liveTotals.descuentoTarifa,
           descuentoUnico: liveTotals.descuentoUnico,
@@ -833,10 +883,14 @@ export default function EditOrderModal({
         });
 
         for (const sp of stockPatches) {
-          tx.update(sp.ref, {
+          const prodPatch = {
             stock: sp.nextStock,
             ultimoPedidoId: orderRef.id
-          });
+          };
+          if (sp.updatePending) {
+            prodPatch.unidadesPendientesIngreso = sp.nextPending;
+          }
+          tx.update(sp.ref, prodPatch);
         }
 
         for (const cu of clientUpdates) {

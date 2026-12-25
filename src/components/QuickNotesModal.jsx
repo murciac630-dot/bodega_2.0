@@ -175,7 +175,7 @@ export default function QuickNotesModal({
         cliente: String(form.cliente || '').trim().slice(0, 200),
         telefono: String(form.telefono || '').trim().slice(0, 40),
         direccion: String(form.direccion || '').trim().slice(0, 250),
-        ubicacionUrl: sanitizeLocationUrl(form.ubicacionUrl).slice(0, 500),
+        ubicacionUrl: (sanitizeLocationUrl(form.ubicacionUrl) || '').slice(0, 500),
         producto: String(form.producto || '').trim().slice(0, 200),
         cantidad: parsedQty,
         precioUnitario: parsedPrice,
@@ -186,6 +186,9 @@ export default function QuickNotesModal({
         observaciones: String(form.observaciones || '').trim().slice(0, 500)
       });
 
+      if (permissionDenied && typeof onRetrySync === 'function') {
+        onRetrySync();
+      }
       setForm({
         ...INITIAL_FORM,
         tipo: form.tipo
@@ -365,6 +368,12 @@ export default function QuickNotesModal({
               rows={2}
               value={form.texto}
               onChange={(e) => setForm((prev) => ({ ...prev, texto: e.target.value }))}
+              onKeyDown={(e) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && form.texto.trim() && !saving) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }}
               placeholder={
                 form.tipo === 'DESPACHO'
                   ? 'Ej: Juan Pérez 3001234567 - 2 cajas Acetaminofén - $24.000 efectivo - Calle 10 #5-20 - Domi Carlos'

@@ -370,14 +370,16 @@ export default function CourierPayrollView({
     setBusy(true);
     try {
       const nowIso = new Date().toISOString();
+      const shiftStartIso = `${manualShiftDate}T${manualShiftType === 'MADRUGADA_00_06' ? '00:00:00' : '18:00:00'}-05:00`;
+      const shiftEndIso = `${manualShiftDate}T${manualShiftType === 'MADRUGADA_00_06' ? '06:00:00' : '23:59:00'}-05:00`;
       const shiftRef = await addDoc(getColRef('shifts'), {
         domiciliarioId: manualModalCourier.id,
         domiciliarioNombre: manualModalCourier.nombre,
         tipoTurno: manualShiftType,
         valorTurno: rate,
         estado: 'FINALIZADO',
-        inicioAt: `${manualShiftDate}T${manualShiftType === 'MADRUGADA_00_06' ? '00:00:00' : '18:00:00'}-05:00`,
-        finAt: nowIso,
+        inicioAt: shiftStartIso,
+        finAt: shiftEndIso,
         fechaClave: manualShiftDate,
         liquidacionId: null,
         manual: true,

@@ -33,6 +33,7 @@ import {
   calculatePosTotals,
   compareOrdersForDeliveryRoute,
   compareProductsBySkuAsc,
+  computeAdminStockDeduction,
   findMatchingExistingClients,
   formatCOP,
   formatFirestoreError,
@@ -132,13 +133,18 @@ export default function DispatchPOSView({
 
       if (oldItem.esManual) {
         loadedItems.push({
-          productId: `manual-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          productId: `manual_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           sku: 'MANUAL',
           nombre: oldItem.nombre || 'Producto manual',
-          precio: Math.max(0, Math.round(Number(oldItem.precio) || 0)),
-          costo: Math.max(0, Math.round(Number(oldItem.costo) || 0)),
+          precioUnitario: Math.max(
+            0,
+            Math.round(Number(oldItem.precioUnitario ?? oldItem.precio) || 0)
+          ),
+          costoUnitario: Math.max(
+            0,
+            Math.round(Number(oldItem.costoUnitario ?? oldItem.costo) || 0)
+          ),
           cantidad: desiredQty,
-          stockMax: 999999,
           esManual: true
         });
         continue;
@@ -150,22 +156,21 @@ export default function DispatchPOSView({
         continue;
       }
       const liveStock = roundQuantity(Number(liveProd.stock) || 0);
-      if (liveStock <= 0) {
+      if (!isAdmin && liveStock <= 0) {
         skippedNames.push(`${liveProd.nombre} (sin stock)`);
         continue;
       }
-      const qtyToUse = Math.min(desiredQty, liveStock);
-      if (qtyToUse < desiredQty) {
+      const qtyToUse = isAdmin ? desiredQty : Math.min(desiredQty, liveStock);
+      if (!isAdmin && qtyToUse < desiredQty) {
         adjustedNames.push(`${liveProd.nombre} (${formatQuantity(qtyToUse)}/${formatQuantity(desiredQty)})`);
       }
       loadedItems.push({
         productId: liveProd.id,
         sku: liveProd.sku || '',
         nombre: liveProd.nombre,
-        precio: Math.max(0, Math.round(Number(liveProd.precio) || 0)),
-        costo: Math.max(0, Math.round(Number(liveProd.costo) || 0)),
+        precioUnitario: Number(liveProd.precio) || 0,
+        costoUnitario: Number(liveProd.costo) || 0,
         cantidad: qtyToUse,
-        stockMax: liveStock,
         esManual: false
       });
     }
@@ -444,29 +449,48 @@ export default function DispatchPOSView({
     showToast(`Producto manual "${cleanName}" agregado al despacho`);
   };
 
+  const cartPendingSummary = useMemo(() => {
+    if (!isAdmin) return { totalPendingUnits: 0, itemsCount: 0 };
+    let totalPendingUnits = 0;
+    let itemsCount = 0;
+    for (const item of cart) {
+      if (item.esManual) continue;
+      const liveProd = productsById.get(item.productId);
+      const liveStock = roundQuantity(Number(liveProd?.stock) || 0);
+      const deficit = roundQuantity(Math.max(0, (Number(item.cantidad) || 0) - liveStock));
+      if (deficit > 0) {
+        totalPendingUnits = roundQuantity(totalPendingUnits + deficit);
+        itemsCount += 1;
+      }
+    }
+    return { totalPendingUnits, itemsCount };
+  }, [cart, productsById, isAdmin]);
+
   const addToCart = (prod) => {
     if (prod.activo === false) {
       return showToast('Producto archivado: no se puede vender', 'warning');
     }
     const liveStock = roundQuantity(prod.stock);
-    if (liveStock <= 0) {
+    if (!isAdmin && liveStock <= 0) {
       return showToast('Producto sin stock disponible', 'warning');
     }
 
     const existing = cart.find((item) => item.productId === prod.id);
-    if (existing && existing.cantidad >= liveStock - 1e-6) {
+    if (!isAdmin && existing && existing.cantidad >= liveStock - 1e-6) {
       return showToast(`Stock máximo alcanzado (${formatQuantity(liveStock)})`, 'warning');
     }
 
     setCart((prev) => {
       const current = prev.find((i) => i.productId === prod.id);
       if (current) {
-        const nextQty = Math.min(liveStock, roundQuantity(current.cantidad + 1));
+        const nextQty = isAdmin
+          ? roundQuantity(current.cantidad + 1)
+          : Math.min(liveStock, roundQuantity(current.cantidad + 1));
         return prev.map((i) =>
           i.productId === prod.id ? { ...i, cantidad: nextQty } : i
         );
       }
-      const initialQty = Math.min(1, liveStock);
+      const initialQty = isAdmin ? 1 : Math.min(1, liveStock);
       return [
         ...prev,
         {
@@ -491,7 +515,7 @@ export default function DispatchPOSView({
       return true;
     }
 
-    if (!currentItem.esManual) {
+    if (!currentItem.esManual && !isAdmin) {
       const liveProduct = productsById.get(productId);
       const liveStock = roundQuantity(liveProduct?.stock);
       if (nextQty > liveStock + 1e-6) {
@@ -798,15 +822,26 @@ export default function DispatchPOSView({
           routeOrderSnaps.push(await tx.get(entry.ref));
         }
 
+        const stockDeductions = [];
+        const stockReductionsObj = {};
+        const stockPendingAdditionsObj = {};
+
         productSnaps.forEach((snap, index) => {
-          const item = productRefs[index].item;
+          const { ref, item } = productRefs[index];
           if (!snap.exists()) throw new Error(`El producto ${item.nombre} ya no existe`);
           const current = snap.data();
           if (current.activo === false) {
             throw new Error(`El producto ${item.nombre} está archivado y no se puede vender`);
           }
           const liveStock = roundQuantity(current.stock);
-          if (liveStock + 1e-6 < item.cantidad) {
+          const livePending = roundQuantity(current.unidadesPendientesIngreso || 0);
+          const ded = computeAdminStockDeduction({
+            liveStock,
+            livePending,
+            qty: item.cantidad,
+            allowZeroStock: isAdmin
+          });
+          if (!ded.allowed) {
             throw new Error(
               `Stock insuficiente para ${item.nombre}. Disponible: ${formatQuantity(liveStock)}`
             );
@@ -816,6 +851,11 @@ export default function DispatchPOSView({
             Number(current.costo) !== Number(item.costoUnitario)
           ) {
             throw new Error(`El precio o costo de ${item.nombre} cambió. Actualiza el carrito.`);
+          }
+          stockDeductions.push({ ref, item, ded });
+          stockReductionsObj[item.productId] = ded.stockUsed;
+          if (ded.pendingAdded > 0) {
+            stockPendingAdditionsObj[item.productId] = ded.pendingAdded;
           }
         });
 
@@ -928,9 +968,13 @@ export default function DispatchPOSView({
           despachadorId: activeOperator.id,
           movimientoId: movRef.id,
           productIds: inventoryItems.map((item) => item.productId),
-          stockReductions: Object.fromEntries(
-            inventoryItems.map((item) => [item.productId, roundQuantity(item.cantidad)])
-          ),
+          stockReductions: stockReductionsObj,
+          ...(Object.keys(stockPendingAdditionsObj).length > 0
+            ? {
+                stockPendingAdditions: stockPendingAdditionsObj,
+                tieneStockPendienteIngreso: true
+              }
+            : {}),
           tieneSoportePago: hasBodegaProof,
           soportePagoIds: allocatedProofIds,
           soportePagoCount: allocatedProofIds.length,
@@ -957,15 +1001,15 @@ export default function DispatchPOSView({
           });
         }
 
-        productSnaps.forEach((snap, index) => {
-          const { ref, item } = productRefs[index];
-          const nextStock = roundQuantity(
-            Math.max(0, Number(snap.data().stock || 0) - Number(item.cantidad || 0))
-          );
-          tx.update(ref, {
-            stock: nextStock,
+        stockDeductions.forEach(({ ref, ded }) => {
+          const prodPatch = {
+            stock: ded.nextStock,
             ultimoPedidoId: orderRef.id
-          });
+          };
+          if (ded.pendingAdded > 0) {
+            prodPatch.unidadesPendientesIngreso = ded.nextPending;
+          }
+          tx.update(ref, prodPatch);
         });
 
         if (clientRef) {
@@ -1162,45 +1206,68 @@ export default function DispatchPOSView({
               </button>
             </div>
           ) : (
-            filteredProducts.map((p) => (
-              <button
-                key={p.id}
-                type="button"
-                onClick={() => addToCart(p)}
-                disabled={p.stock <= 0}
-                className={`w-full text-left px-3.5 py-3 rounded-xl border transition flex items-center justify-between gap-3 ${
-                  p.stock <= 0
-                    ? 'bg-[#0f1229]/40 border-slate-800 opacity-50 cursor-not-allowed'
-                    : 'bg-[#0f1229] border-purple-500/20 hover:border-purple-400/60 hover:bg-[#161a38] active:scale-[0.99]'
-                }`}
-              >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-[11px] font-mono font-bold text-purple-300 bg-purple-500/15 border border-purple-500/25 px-2 py-0.5 rounded-md shrink-0">
-                      {p.sku || 'SIN-SKU'}
+            filteredProducts.map((p) => {
+              const pendingUnits = roundQuantity(Number(p.unidadesPendientesIngreso) || 0);
+              const isOutOfStock = p.stock <= 0;
+              const isBlocked = !isAdmin && isOutOfStock;
+              return (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => addToCart(p)}
+                  disabled={isBlocked}
+                  className={`w-full text-left px-3.5 py-3 rounded-xl border transition flex items-center justify-between gap-3 ${
+                    isBlocked
+                      ? 'bg-[#0f1229]/40 border-slate-800 opacity-50 cursor-not-allowed'
+                      : isOutOfStock && isAdmin
+                        ? 'bg-amber-950/20 border-amber-500/40 hover:border-amber-400/70 hover:bg-amber-950/35 active:scale-[0.99]'
+                        : 'bg-[#0f1229] border-purple-500/20 hover:border-purple-400/60 hover:bg-[#161a38] active:scale-[0.99]'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[11px] font-mono font-bold text-purple-300 bg-purple-500/15 border border-purple-500/25 px-2 py-0.5 rounded-md shrink-0">
+                        {p.sku || 'SIN-SKU'}
+                      </span>
+                      <span
+                        className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
+                          p.stock <= (p.minStock || 5)
+                            ? 'bg-rose-500/20 text-rose-300'
+                            : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        Stock: {formatQuantity(p.stock)}
+                      </span>
+                      {isAdmin && isOutOfStock && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/35 shrink-0">
+                          Permitido Admin · Pendiente de ingresar
+                        </span>
+                      )}
+                      {pendingUnits > 0 && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-500/25 text-amber-200 border border-amber-400/40 shrink-0">
+                          {formatQuantity(pendingUnits)} pend. ingresar
+                        </span>
+                      )}
+                    </div>
+                    <p className="font-bold text-sm text-white mt-1 truncate">{p.nombre}</p>
+                  </div>
+                  <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 sm:gap-3 shrink-0">
+                    <span className="text-base font-black text-orange-400 whitespace-nowrap">
+                      {formatCOP(p.precio)}
                     </span>
                     <span
-                      className={`text-[11px] font-bold px-2 py-0.5 rounded-full shrink-0 ${
-                        p.stock <= (p.minStock || 5)
-                          ? 'bg-rose-500/20 text-rose-300'
-                          : 'bg-emerald-500/20 text-emerald-300'
+                      className={`text-xs font-semibold px-2.5 py-1 rounded-lg whitespace-nowrap border ${
+                        isOutOfStock && isAdmin
+                          ? 'text-amber-200 bg-amber-600/25 border-amber-500/40'
+                          : 'text-purple-200 bg-purple-600/30 border-purple-500/30'
                       }`}
                     >
-                      Stock: {p.stock}
+                      + Agregar
                     </span>
                   </div>
-                  <p className="font-bold text-sm text-white mt-1 truncate">{p.nombre}</p>
-                </div>
-                <div className="flex flex-col sm:flex-row items-end sm:items-center gap-1.5 sm:gap-3 shrink-0">
-                  <span className="text-base font-black text-orange-400 whitespace-nowrap">
-                    {formatCOP(p.precio)}
-                  </span>
-                  <span className="text-xs font-semibold text-purple-200 bg-purple-600/30 border border-purple-500/30 px-2.5 py-1 rounded-lg whitespace-nowrap">
-                    + Agregar
-                  </span>
-                </div>
-              </button>
-            ))
+                </button>
+              );
+            })
           )}
         </div>
       </div>
@@ -1454,52 +1521,69 @@ export default function DispatchPOSView({
                 Toca los productos para agregarlos al pedido o usa &quot;Producto Manual&quot;
               </p>
             ) : (
-              cart.map((item) => (
-                <div
-                  key={item.productId}
-                  className="flex items-center justify-between gap-2 bg-[#161a38] p-2.5 rounded-xl text-sm border border-purple-500/15"
-                >
-                  <div className="min-w-0 flex-1">
-                    <p className="font-semibold text-white truncate flex items-center gap-1.5">
-                      <span className="truncate">{item.nombre}</span>
-                      {item.esManual && (
-                        <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/30">
-                          Manual
+              cart.map((item) => {
+                const liveProd = !item.esManual ? productsById.get(item.productId) : null;
+                const liveStock = liveProd ? roundQuantity(Number(liveProd.stock) || 0) : 0;
+                const itemPendingDeficit =
+                  isAdmin && !item.esManual
+                    ? roundQuantity(Math.max(0, (Number(item.cantidad) || 0) - liveStock))
+                    : 0;
+                return (
+                  <div
+                    key={item.productId}
+                    className={`flex items-center justify-between gap-2 p-2.5 rounded-xl text-sm border ${
+                      itemPendingDeficit > 0
+                        ? 'bg-amber-950/25 border-amber-500/40'
+                        : 'bg-[#161a38] border-purple-500/15'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <p className="font-semibold text-white truncate flex items-center gap-1.5 flex-wrap">
+                        <span className="truncate">{item.nombre}</span>
+                        {item.esManual && (
+                          <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-300 border border-orange-500/30">
+                            Manual
+                          </span>
+                        )}
+                        {itemPendingDeficit > 0 && (
+                          <span className="shrink-0 text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 border border-amber-400/45">
+                            +{formatQuantity(itemPendingDeficit)} pend. ingresar
+                          </span>
+                        )}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        {formatCOP(item.precioUnitario)} x {formatQuantity(item.cantidad)} ·{' '}
+                        <span className="text-slate-200 font-semibold">
+                          {formatCOP(Math.round((Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0)))}
                         </span>
-                      )}
-                    </p>
-                    <p className="text-xs text-slate-400">
-                      {formatCOP(item.precioUnitario)} x {formatQuantity(item.cantidad)} ·{' '}
-                      <span className="text-slate-200 font-semibold">
-                        {formatCOP(Math.round((Number(item.precioUnitario) || 0) * (Number(item.cantidad) || 0)))}
-                      </span>
-                    </p>
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => updateQty(item.productId, -1)}
+                        className="w-7 h-7 rounded-lg bg-[#0f1229] border border-purple-500/30 font-bold text-white hover:bg-purple-600/30"
+                      >
+                        -
+                      </button>
+                      <DecimalQtyInput
+                        value={item.cantidad}
+                        ariaLabel={`Cantidad de ${item.nombre}`}
+                        onChange={(nextQty) => setItemQty(item.productId, nextQty)}
+                        onZeroOrEmpty={() => setItemQty(item.productId, 0)}
+                        className="w-14 sm:w-16 px-1.5 py-1 text-center font-bold text-orange-300 bg-[#0f1229] border border-purple-500/30 focus:border-purple-400 focus:outline-none rounded-lg text-xs sm:text-sm"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => updateQty(item.productId, 1)}
+                        className="w-7 h-7 rounded-lg bg-[#0f1229] border border-purple-500/30 font-bold text-white hover:bg-purple-600/30"
+                      >
+                        +
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => updateQty(item.productId, -1)}
-                      className="w-7 h-7 rounded-lg bg-[#0f1229] border border-purple-500/30 font-bold text-white hover:bg-purple-600/30"
-                    >
-                      -
-                    </button>
-                    <DecimalQtyInput
-                      value={item.cantidad}
-                      ariaLabel={`Cantidad de ${item.nombre}`}
-                      onChange={(nextQty) => setItemQty(item.productId, nextQty)}
-                      onZeroOrEmpty={() => setItemQty(item.productId, 0)}
-                      className="w-14 sm:w-16 px-1.5 py-1 text-center font-bold text-orange-300 bg-[#0f1229] border border-purple-500/30 focus:border-purple-400 focus:outline-none rounded-lg text-xs sm:text-sm"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => updateQty(item.productId, 1)}
-                      className="w-7 h-7 rounded-lg bg-[#0f1229] border border-purple-500/30 font-bold text-white hover:bg-purple-600/30"
-                    >
-                      +
-                    </button>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
 
@@ -1899,6 +1983,23 @@ export default function DispatchPOSView({
               </div>
             )}
           </div>
+
+          {isAdmin && cartPendingSummary.totalPendingUnits > 0 && (
+            <div className="bg-amber-500/15 border border-amber-500/45 rounded-xl p-3 text-xs text-amber-100 flex items-start gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+              <div>
+                <p className="font-bold text-amber-200">
+                  Despacho con stock en 0 o insuficiente ({formatQuantity(cartPendingSummary.totalPendingUnits)}{' '}
+                  {cartPendingSummary.totalPendingUnits === 1 ? 'unidad' : 'unidades'})
+                </p>
+                <p className="text-[11px] text-amber-100/85 mt-0.5">
+                  Como Administrador puedes registrar esta entrega. El faltante quedará resaltado en
+                  Inventario como <strong>&quot;unidades pendientes de ingresar&quot;</strong> hasta que
+                  se reponga mercancía.
+                </p>
+              </div>
+            </div>
+          )}
 
           <button
             type="button"

@@ -58,6 +58,7 @@ import {
   calculateCourierSettlement,
   compareOrdersForDeliveryRoute,
   computeCourierRouteMap,
+  computeOrderCancelStockRestore,
   doesDeliveryConfirmationRequireProof,
   formatCOP,
   formatDateTime,
@@ -2797,9 +2798,25 @@ export default function DeliveriesView({
         });
 
         productSnaps.forEach(({ ref, entry, snap }) => {
-          tx.update(ref, {
-            stock: roundQuantity((Number(snap.data().stock) || 0) + entry.cantidad)
+          const liveProd = snap.data();
+          const pid = ref.id;
+          const prevStockReduction =
+            liveOrder.stockReductions && pid in liveOrder.stockReductions
+              ? Number(liveOrder.stockReductions[pid])
+              : null;
+          const prevPendingAddition = Number(liveOrder.stockPendingAdditions?.[pid]) || 0;
+          const restore = computeOrderCancelStockRestore({
+            liveStock: Number(liveProd.stock) || 0,
+            livePending: Number(liveProd.unidadesPendientesIngreso) || 0,
+            totalQty: entry.cantidad,
+            stockReduction: prevStockReduction,
+            stockPendingAddition: prevPendingAddition
           });
+          const prodPatch = { stock: restore.nextStock };
+          if (prevPendingAddition > 0 || restore.pendingReduced > 0) {
+            prodPatch.unidadesPendientesIngreso = restore.nextPending;
+          }
+          tx.update(ref, prodPatch);
         });
 
         if (clientRef) {

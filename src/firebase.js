@@ -5,8 +5,7 @@ import {
   doc,
   getFirestore,
   initializeFirestore,
-  persistentLocalCache,
-  persistentMultipleTabManager
+  memoryLocalCache
 } from 'firebase/firestore';
 
 const env = import.meta.env;
@@ -61,9 +60,8 @@ const createFirestore = (firebaseApp) => {
   if (!isNewApp) return getFirestore(firebaseApp);
   try {
     return initializeFirestore(firebaseApp, {
-      localCache: persistentLocalCache({
-        tabManager: persistentMultipleTabManager()
-      })
+      localCache: memoryLocalCache(),
+      experimentalAutoDetectLongPolling: true
     });
   } catch {
     return getFirestore(firebaseApp);

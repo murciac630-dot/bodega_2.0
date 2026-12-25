@@ -160,6 +160,7 @@ service cloud.firestore {
           && (!('precio' in d) || d.precio == null || (d.precio is number && d.precio >= 0))
           && d.get('stock', null) is number
           && d.stock >= 0
+          && (!('unidadesPendientesIngreso' in d) || d.unidadesPendientesIngreso == null || (d.unidadesPendientesIngreso is number && d.unidadesPendientesIngreso >= 0))
           && (!('minStock' in d) || d.minStock == null || (d.minStock is number && d.minStock >= 0))
           && (!('activo' in d) || d.activo == null || d.activo is bool);
       }
@@ -168,6 +169,7 @@ service cloud.firestore {
         let d = request.resource.data;
         return isValidProductPayload()
           && d.get('costo', 0) == 0
+          && numOrZero(d.get('unidadesPendientesIngreso', 0)) == 0
           && d.get('activo', true) == true
           && d.get('creadoPorId', '') == request.auth.uid;
       }
@@ -219,7 +221,9 @@ service cloud.firestore {
       allow read: if callerRole() in ['Administrador', 'Despachador'];
       allow create: if canCreateProduct();
       allow update: if canUpdateProduct(productId);
-      allow delete: if callerRole() == 'Administrador' && numOrZero(resource.data.get('stock', 0)) == 0;
+      allow delete: if callerRole() == 'Administrador'
+        && numOrZero(resource.data.get('stock', 0)) == 0
+        && numOrZero(resource.data.get('unidadesPendientesIngreso', 0)) == 0;
     }
 
     // =========================================================================
@@ -549,7 +553,7 @@ service cloud.firestore {
             && getAfter(orderPath).data.get('despachadorId', '') == request.auth.uid)
           || (exists(orderPath) && dispatcherCanWriteOrderProof(orderPath))
           || (existsAfter(movPath)
-            && getAfter(movPath).data.get('tipo', '') == 'ABONO_CLIENTE'
+            && getAfter(movPath).data.get('tipo', '') in ['ABONO_CLIENTE', 'SALDO_A_FAVOR']
             && getAfter(movPath).data.get('rol', '') == 'Despachador');
       }
 

@@ -185,17 +185,21 @@ export default function BulkImportModal({
             } else {
               const productRef = getDocRef('products', op.id);
               batch.update(productRef, op.payload);
-              if (op.payload.stock !== op.currentStock) {
+              const pendingChanged =
+                (Number(op.payload.unidadesPendientesIngreso) || 0) !== (Number(op.currentPending) || 0);
+              if (op.payload.stock !== op.currentStock || pendingChanged) {
                 const auditRef = doc(getColRef('movements'));
                 batch.set(auditRef, {
                   consecutivo: nextConsecutivo('MOV'),
                   tipo: 'AJUSTE_INVENTARIO',
-                  descripcion: `Carga masiva de stock: ${op.payload.nombre}`,
+                  descripcion: `Carga masiva de stock: ${op.payload.nombre}${op.pendingCovered > 0 ? ` (cubre ${op.pendingCovered} u. pendientes de ingresar)` : ''}`,
                   referenciaId: op.id,
                   productoId: op.id,
                   stockAnterior: op.currentStock,
                   stockNuevo: op.payload.stock,
                   diferencia: op.payload.stock - op.currentStock,
+                  pendientesAnterior: Number(op.currentPending) || 0,
+                  pendientesNuevo: Number(op.payload.unidadesPendientesIngreso) || 0,
                   monto: 0,
                   costoReposicion: 0,
                   montoOperativo: 0,

@@ -30,6 +30,7 @@ import {
   calcularRepartoFinanciero,
   compareClientsByNameDesc,
   compareProductsBySkuAsc,
+  computeStockReplenishment,
   formatCOP,
   formatDateTime,
   formatFirestoreError,
@@ -546,6 +547,7 @@ export default function CreditsAndCrossingsView({
     setSaving(true);
     try {
       const nowIso = new Date().toISOString();
+      let purchasePendingCovered = 0;
       await runTransaction(db, async (tx) => {
         const [supplierSnap, productSnap] = await Promise.all([
           tx.get(supplierRef),
@@ -569,16 +571,28 @@ export default function CreditsAndCrossingsView({
         }
         const unitCost = qty > 0 ? Math.round(total / qty) : Math.round(Number(currentProduct.costo) || 0);
 
-        tx.update(productRef, {
-          stock: roundQuantity((Number(currentProduct.stock) || 0) + qty)
+        const liveStock = roundQuantity(Number(currentProduct.stock) || 0);
+        const livePending = roundQuantity(Number(currentProduct.unidadesPendientesIngreso) || 0);
+        const rep = computeStockReplenishment({
+          liveStock,
+          livePending,
+          addedQty: qty,
+          coverPendingFirst: true
         });
+        purchasePendingCovered = rep.pendingCovered;
+
+        const productPatch = { stock: rep.nextStock };
+        if (livePending > 0) {
+          productPatch.unidadesPendientesIngreso = rep.nextPending;
+        }
+        tx.update(productRef, productPatch);
         if (buyTipo === 'Crédito') {
           tx.update(supplierRef, { saldoCxP: (Number(currentSupplier.saldoCxP) || 0) + total });
         }
         tx.set(movementRef, {
           consecutivo: nextConsecutivo('MOV'),
           tipo: buyTipo === 'Contado' ? 'COMPRA_PROVEEDOR' : 'COMPRA_CREDITO',
-          descripcion: `Entrada ${formatQuantity(qty)}x ${currentProduct.nombre} de ${currentSupplier.nombre} (${buyTipo}) · Total ${formatCOP(total)}`,
+          descripcion: `Entrada ${formatQuantity(qty)}x ${currentProduct.nombre} de ${currentSupplier.nombre} (${buyTipo}) · Total ${formatCOP(total)}${rep.pendingCovered > 0 ? ` · Cubre ${formatQuantity(rep.pendingCovered)} u. pendientes de ingresar` : ''}`,
           monto: buyTipo === 'Contado' ? total : 0,
           costoReposicion: buyTipo === 'Contado' ? -total : 0,
           montoOperativo: 0,
@@ -593,6 +607,7 @@ export default function CreditsAndCrossingsView({
           proveedorId: supplierRef.id,
           proveedorNombre: currentSupplier.nombre,
           cantidad: qty,
+          unidadesPendientesCubiertas: rep.pendingCovered,
           costoUnitarioCompra: unitCost,
           valorTotalCompra: total,
           saldoPendienteCompra: buyTipo === 'Crédito' ? total : 0,
@@ -604,7 +619,7 @@ export default function CreditsAndCrossingsView({
         operator: activeOperator,
         accion: 'COMPRA_PROVEEDOR',
         categoria: 'CARTERA',
-        descripcion: `Compra a ${sup.nombre}: ${formatQuantity(qty)}x ${prod.nombre} (${buyTipo}) por ${formatCOP(resolvedTotal)}`,
+        descripcion: `Compra a ${sup.nombre}: ${formatQuantity(qty)}x ${prod.nombre} (${buyTipo}) por ${formatCOP(resolvedTotal)}${purchasePendingCovered > 0 ? ` (cubrió ${formatQuantity(purchasePendingCovered)} u. pendientes de ingresar)` : ''}`,
         referenciaId: productRef.id,
         config,
         fecha: nowIso
@@ -612,9 +627,9 @@ export default function CreditsAndCrossingsView({
       setBuyQty('1');
       setBuyTotalValor('');
       showToast(
-        buyTipo === 'Crédito'
+        `${buyTipo === 'Crédito'
           ? `Compra a crédito registrada (${formatCOP(resolvedTotal)} cargados a CxP)`
-          : `Compra de contado registrada (${formatCOP(resolvedTotal)})`
+          : `Compra de contado registrada (${formatCOP(resolvedTotal)})`}${purchasePendingCovered > 0 ? ` · Se saldaron ${formatQuantity(purchasePendingCovered)} u. pendientes de ingresar` : ''}`
       );
     } catch (err) {
       console.error(err);

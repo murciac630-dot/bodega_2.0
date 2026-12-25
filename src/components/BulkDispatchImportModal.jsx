@@ -13,6 +13,7 @@ import { Modal, StatusBadge } from './ui';
 import { db, getColRef, getDocRef } from '../firebase';
 import {
   calcularRepartoFinanciero,
+  computeAdminStockDeduction,
   formatCOP,
   formatFirestoreError,
   formatQuantity,
@@ -316,18 +317,34 @@ export default function BulkDispatchImportModal({
             }
             const currentClient = clientRef ? await tx.get(clientRef) : null;
 
+            const stockDeductions = [];
+            const stockReductionsObj = {};
+            const stockPendingAdditionsObj = {};
+
             productSnaps.forEach((snap, index) => {
-              const item = productRefs[index].item;
+              const { ref, item } = productRefs[index];
               if (!snap.exists()) throw new Error(`El producto ${item.nombre} ya no existe`);
               const current = snap.data();
               if (current.activo === false) {
                 throw new Error(`El producto ${item.nombre} está archivado`);
               }
               const liveStock = roundQuantity(current.stock);
-              if (liveStock + 1e-6 < item.cantidad) {
+              const livePending = roundQuantity(current.unidadesPendientesIngreso || 0);
+              const ded = computeAdminStockDeduction({
+                liveStock,
+                livePending,
+                qty: item.cantidad,
+                allowZeroStock: isAdmin
+              });
+              if (!ded.allowed) {
                 throw new Error(
                   `Stock insuficiente para ${item.nombre} (disponible: ${formatQuantity(liveStock)})`
                 );
+              }
+              stockDeductions.push({ ref, item, ded });
+              stockReductionsObj[item.productId] = ded.stockUsed;
+              if (ded.pendingAdded > 0) {
+                stockPendingAdditionsObj[item.productId] = ded.pendingAdded;
               }
             });
 
@@ -409,9 +426,13 @@ export default function BulkDispatchImportModal({
               despachadorId: activeOperator.id,
               movimientoId: movRef.id,
               productIds: inventoryItems.map((item) => item.productId),
-              stockReductions: Object.fromEntries(
-                inventoryItems.map((item) => [item.productId, roundQuantity(item.cantidad)])
-              ),
+              stockReductions: stockReductionsObj,
+              ...(Object.keys(stockPendingAdditionsObj).length > 0
+                ? {
+                    stockPendingAdditions: stockPendingAdditionsObj,
+                    tieneStockPendienteIngreso: true
+                  }
+                : {}),
               tieneSoportePago: false,
               soportePagoIds: [],
               soportePagoCount: 0,
@@ -436,15 +457,15 @@ export default function BulkDispatchImportModal({
 
             tx.set(orderRef, orderPayload);
 
-            productSnaps.forEach((snap, index) => {
-              const { ref, item } = productRefs[index];
-              const nextStock = roundQuantity(
-                Math.max(0, Number(snap.data().stock || 0) - Number(item.cantidad || 0))
-              );
-              tx.update(ref, {
-                stock: nextStock,
+            stockDeductions.forEach(({ ref, ded }) => {
+              const prodPatch = {
+                stock: ded.nextStock,
                 ultimoPedidoId: orderRef.id
-              });
+              };
+              if (ded.pendingAdded > 0) {
+                prodPatch.unidadesPendientesIngreso = ded.nextPending;
+              }
+              tx.update(ref, prodPatch);
             });
 
             if (clientRef) {
@@ -707,12 +728,30 @@ export default function BulkDispatchImportModal({
                   </span>
                 </div>
 
+                {isAdmin && (preview.summary.pendingStockUnitsTotal || 0) > 0 && (
+                  <div className="bg-amber-500/15 border border-amber-500/40 rounded-xl p-3 text-xs text-amber-100 flex items-start gap-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                    <p>
+                      <strong>Permiso de Administrador:</strong>{' '}
+                      {preview.summary.ordersWithPendingStockCount}{' '}
+                      {preview.summary.ordersWithPendingStockCount === 1 ? 'pedido' : 'pedidos'} suman{' '}
+                      <strong>
+                        {formatQuantity(preview.summary.pendingStockUnitsTotal)} unidades sin stock
+                      </strong>{' '}
+                      que quedarán resaltadas en Inventario como{' '}
+                      <strong>&quot;unidades pendientes de ingresar&quot;</strong>.
+                    </p>
+                  </div>
+                )}
+
                 <div className="border border-purple-500/20 rounded-xl overflow-hidden bg-[#121633]">
                   <div className="max-h-56 overflow-y-auto divide-y divide-purple-500/15">
                     {preview.validOrders.map((ord, idx) => (
                       <div
                         key={`${ord.groupLabel}-${idx}`}
-                        className="p-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                        className={`p-2.5 text-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 ${
+                          (ord.pendingStockUnits || 0) > 0 ? 'bg-amber-950/20' : ''
+                        }`}
                       >
                         <div className="min-w-0 space-y-0.5">
                           <div className="flex flex-wrap items-center gap-1.5">
@@ -732,6 +771,11 @@ export default function BulkDispatchImportModal({
                               {ord.clienteRegistrado ? 'Registrado' : 'Manual'}
                             </span>
                             <StatusBadge status={ord.estado} />
+                            {(ord.pendingStockUnits || 0) > 0 && (
+                              <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-500/25 text-amber-200 border border-amber-400/40">
+                                +{formatQuantity(ord.pendingStockUnits)} u. pend. ingresar
+                              </span>
+                            )}
                           </div>
                           <p className="text-[11px] text-slate-300 truncate flex items-center gap-1.5">
                             <Package className="w-3 h-3 text-purple-300 shrink-0" />

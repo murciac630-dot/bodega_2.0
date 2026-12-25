@@ -6,6 +6,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   GitMerge,
+  PackagePlus,
   Plus,
   Search,
   UserCheck,
@@ -20,12 +21,15 @@ import { db, getColRef, getDocRef } from '../firebase';
 import {
   compareClientsByNameDesc,
   compareProductsBySkuAsc,
+  computeStockReplenishment,
   findDuplicateClientGroups,
   findMatchingExistingClients,
   formatCOP,
   formatFirestoreError,
+  formatQuantity,
   nextConsecutivo,
   parseQuantityInput,
+  roundQuantity,
   sanitizeLocationUrl
 } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
@@ -52,8 +56,26 @@ export default function MastersView({
   const [duplicateClientPrompt, setDuplicateClientPrompt] = useState(null);
   const [mergeModalOpen, setMergeModalOpen] = useState(false);
   const [mergeInitialIds, setMergeInitialIds] = useState([]);
+  const [onlyPendingIngress, setOnlyPendingIngress] = useState(false);
+  const [ingressModalProduct, setIngressModalProduct] = useState(null);
+  const [ingressQty, setIngressQty] = useState('');
+  const [ingressNote, setIngressNote] = useState('');
+  const [coverPendingOnEdit, setCoverPendingOnEdit] = useState(true);
 
   const queryText = searchTerm.trim().toLowerCase();
+
+  const pendingIngressSummary = useMemo(() => {
+    let count = 0;
+    let totalUnits = 0;
+    for (const p of products) {
+      const pending = roundQuantity(Number(p.unidadesPendientesIngreso) || 0);
+      if (pending > 0) {
+        count += 1;
+        totalUnits = roundQuantity(totalUnits + pending);
+      }
+    }
+    return { count, totalUnits };
+  }, [products]);
 
   const clientFormMatches = useMemo(() => {
     if (!modalOpen || tab !== 'clients') return [];
@@ -78,17 +100,28 @@ export default function MastersView({
     setMergeModalOpen(true);
   };
 
+  const openIngressModal = (product) => {
+    const pending = roundQuantity(Number(product?.unidadesPendientesIngreso) || 0);
+    setIngressModalProduct(product);
+    setIngressQty(pending > 0 ? String(pending) : '1');
+    setIngressNote('');
+  };
+
   const filteredProducts = useMemo(
     () =>
       products
-        .filter(
-          (p) =>
+        .filter((p) => {
+          if (onlyPendingIngress && roundQuantity(Number(p.unidadesPendientesIngreso) || 0) <= 0) {
+            return false;
+          }
+          return (
             !queryText ||
             (p.nombre || '').toLowerCase().includes(queryText) ||
             (p.sku || '').toLowerCase().includes(queryText)
-        )
+          );
+        })
         .sort(compareProductsBySkuAsc),
-    [products, queryText]
+    [products, queryText, onlyPendingIngress]
   );
 
   const filteredClients = useMemo(
@@ -145,6 +178,12 @@ export default function MastersView({
       if (Number(record.stock || 0) !== 0) {
         return showToast(
           'Ajusta primero el stock a cero; no se elimina un producto con existencias',
+          'warning'
+        );
+      }
+      if (Number(record.unidadesPendientesIngreso || 0) > 0) {
+        return showToast(
+          'Este producto tiene unidades pendientes de ingresar. Registra primero su ingreso antes de eliminarlo.',
           'warning'
         );
       }
@@ -303,6 +342,87 @@ export default function MastersView({
     }
   };
 
+  const handleConfirmIngress = async (event) => {
+    event.preventDefault();
+    if (!isAdmin || !ingressModalProduct) return;
+    const qty = parseQuantityInput(ingressQty);
+    if (!Number.isFinite(qty) || qty <= 0) {
+      return showToast('Ingresa una cantidad válida mayor a cero', 'warning');
+    }
+
+    const productRef = getDocRef('products', ingressModalProduct.id);
+    const auditRef = doc(getColRef('movements'));
+    const cleanNote = ingressNote.trim().slice(0, 200);
+    setSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      let summaryResult = null;
+      await runTransaction(db, async (tx) => {
+        const snap = await tx.get(productRef);
+        if (!snap.exists()) throw new Error('El producto ya no existe');
+        const live = snap.data();
+        const liveStock = roundQuantity(Number(live.stock) || 0);
+        const livePending = roundQuantity(Number(live.unidadesPendientesIngreso) || 0);
+        const rep = computeStockReplenishment({
+          liveStock,
+          livePending,
+          addedQty: qty,
+          coverPendingFirst: true
+        });
+        tx.update(productRef, {
+          stock: rep.nextStock,
+          unidadesPendientesIngreso: rep.nextPending
+        });
+        tx.set(auditRef, {
+          consecutivo: nextConsecutivo('MOV'),
+          tipo: 'AJUSTE_INVENTARIO',
+          descripcion: `Ingreso unidades pendientes (${live.nombre}): +${formatQuantity(qty)} u. (cubre ${formatQuantity(rep.pendingCovered)} pend.${rep.stockAdded > 0 ? `, +${formatQuantity(rep.stockAdded)} a stock` : ''})${cleanNote ? ` · ${cleanNote}` : ''}`,
+          referenciaId: productRef.id,
+          productoId: productRef.id,
+          stockAnterior: liveStock,
+          stockNuevo: rep.nextStock,
+          diferencia: rep.stockAdded,
+          pendientesAnterior: livePending,
+          pendientesNuevo: rep.nextPending,
+          pendientesCubiertas: rep.pendingCovered,
+          monto: 0,
+          costoReposicion: 0,
+          montoOperativo: 0,
+          montoUtilidad: 0,
+          medioPago: 'Sistema',
+          usuario: activeOperator?.nombre || 'Administrador',
+          rol: activeOperator?.rol || 'Administrador',
+          fecha: nowIso
+        });
+        summaryResult = { nombre: live.nombre, ...rep };
+      });
+
+      if (summaryResult) {
+        logSystemActivity({
+          operator: activeOperator,
+          accion: 'INGRESO_PENDIENTES_INVENTARIO',
+          categoria: 'INVENTARIO',
+          descripcion: `Ingreso de ${formatQuantity(qty)} u. a ${summaryResult.nombre} (cubiertas: ${formatQuantity(summaryResult.pendingCovered)}, stock final: ${formatQuantity(summaryResult.nextStock)}, pendientes restantes: ${formatQuantity(summaryResult.nextPending)})`,
+          referenciaId: ingressModalProduct.id,
+          config
+        });
+        showToast(
+          summaryResult.nextPending === 0
+            ? `Unidades ingresadas: pendientes de "${summaryResult.nombre}" saldadas${summaryResult.stockAdded > 0 ? ` (+${formatQuantity(summaryResult.stockAdded)} a stock)` : ''}.`
+            : `Ingreso registrado: quedan ${formatQuantity(summaryResult.nextPending)} unidades pendientes de ingresar.`
+        );
+      }
+      setIngressModalProduct(null);
+      setIngressQty('');
+      setIngressNote('');
+    } catch (err) {
+      console.error(err);
+      showToast(formatFirestoreError(err, 'Error registrando ingreso de unidades'), 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const persistRecord = async (payload) => {
     setSaving(true);
     try {
@@ -314,18 +434,47 @@ export default function MastersView({
           await runTransaction(db, async (tx) => {
             const currentSnap = await tx.get(productRef);
             if (!currentSnap.exists()) throw new Error('El producto ya no existe');
-            const currentStock = Number(currentSnap.data().stock) || 0;
-            tx.update(productRef, rest);
-            if (payload.stock !== currentStock) {
+            const liveData = currentSnap.data();
+            const currentStock = roundQuantity(Number(liveData.stock) || 0);
+            const currentPending = roundQuantity(Number(liveData.unidadesPendientesIngreso) || 0);
+
+            let finalStock = roundQuantity(rest.stock);
+            let finalPending =
+              rest.unidadesPendientesIngreso !== undefined
+                ? roundQuantity(rest.unidadesPendientesIngreso)
+                : currentPending;
+            let pendingCovered = 0;
+
+            if (coverPendingOnEdit && currentPending > 0 && finalStock > currentStock) {
+              const addedDelta = roundQuantity(finalStock - currentStock);
+              const rep = computeStockReplenishment({
+                liveStock: currentStock,
+                livePending: currentPending,
+                addedQty: addedDelta,
+                coverPendingFirst: true
+              });
+              finalStock = rep.nextStock;
+              finalPending = rep.nextPending;
+              pendingCovered = rep.pendingCovered;
+            }
+
+            tx.update(productRef, {
+              ...rest,
+              stock: finalStock,
+              unidadesPendientesIngreso: finalPending
+            });
+            if (finalStock !== currentStock || finalPending !== currentPending) {
               tx.set(auditRef, {
                 consecutivo: nextConsecutivo('MOV'),
                 tipo: 'AJUSTE_INVENTARIO',
-                descripcion: `Ajuste manual de inventario: ${payload.nombre}`,
+                descripcion: `Ajuste manual de inventario: ${payload.nombre}${pendingCovered > 0 ? ` (cubre ${formatQuantity(pendingCovered)} u. pendientes de ingresar)` : ''}`,
                 referenciaId: id,
                 productoId: id,
                 stockAnterior: currentStock,
-                stockNuevo: payload.stock,
-                diferencia: payload.stock - currentStock,
+                stockNuevo: finalStock,
+                diferencia: roundQuantity(finalStock - currentStock),
+                pendientesAnterior: currentPending,
+                pendientesNuevo: finalPending,
                 monto: 0,
                 costoReposicion: 0,
                 montoOperativo: 0,
@@ -425,6 +574,15 @@ export default function MastersView({
       payload.stock = parseQuantityInput(payload.stock, { allowZero: true });
       payload.minStock = parseQuantityInput(payload.minStock, { allowZero: true });
       payload.activo = isAdmin ? payload.activo !== false : true;
+      if (form.id && isAdmin && payload.unidadesPendientesIngreso !== undefined) {
+        const parsedPending = parseQuantityInput(payload.unidadesPendientesIngreso, { allowZero: true });
+        if (!Number.isFinite(parsedPending) || parsedPending < 0) {
+          return showToast('Las unidades pendientes de ingresar deben ser un número válido >= 0', 'warning');
+        }
+        payload.unidadesPendientesIngreso = parsedPending;
+      } else if (!form.id) {
+        payload.unidadesPendientesIngreso = 0;
+      }
       if (
         ![payload.costo, payload.precio, payload.stock, payload.minStock].every(Number.isFinite) ||
         payload.costo < 0 ||
@@ -488,11 +646,19 @@ export default function MastersView({
           <button
             type="button"
             onClick={() => setTab('products')}
-            className={`px-3 py-2 rounded-lg ${
+            className={`px-3 py-2 rounded-lg inline-flex items-center gap-1.5 ${
               tab === 'products' ? 'bg-purple-600 text-white' : 'text-slate-400'
             }`}
           >
-            Inventario ({products.length})
+            <span>Inventario ({products.length})</span>
+            {pendingIngressSummary.count > 0 && (
+              <span
+                className="px-1.5 py-0.5 rounded-full bg-amber-400 text-[#0f1229] text-[10px] font-black leading-none"
+                title={`${pendingIngressSummary.count} productos con unidades pendientes de ingresar`}
+              >
+                {pendingIngressSummary.count}
+              </span>
+            )}
           </button>
           <button
             type="button"
@@ -572,6 +738,43 @@ export default function MastersView({
         </div>
       )}
 
+      {tab === 'products' && pendingIngressSummary.count > 0 && (
+        <div className="bg-amber-500/15 border border-amber-400/45 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+          <div className="flex items-start gap-2.5 text-xs text-amber-100">
+            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <p className="font-bold text-amber-200">
+                {pendingIngressSummary.count}{' '}
+                {pendingIngressSummary.count === 1 ? 'producto tiene' : 'productos tienen'}{' '}
+                <span className="underline decoration-amber-400/70">
+                  {formatQuantity(pendingIngressSummary.totalUnits)}{' '}
+                  {pendingIngressSummary.totalUnits === 1
+                    ? 'unidad pendiente de ingresar'
+                    : 'unidades pendientes de ingresar'}
+                </span>
+              </p>
+              <p className="text-[11px] text-amber-100/85 mt-0.5">
+                Corresponden a entregas registradas por el Administrador cuando el stock estaba en 0
+                o era insuficiente. Se descontarán automáticamente al ingresar mercancía o registrar compras.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setOnlyPendingIngress((prev) => !prev)}
+            className={`shrink-0 inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-extrabold transition ${
+              onlyPendingIngress
+                ? 'bg-amber-400 text-[#0f1229] hover:bg-amber-300'
+                : 'bg-amber-500/25 hover:bg-amber-500/35 border border-amber-400/50 text-amber-100'
+            }`}
+          >
+            {onlyPendingIngress
+              ? 'Ver todo el inventario'
+              : `Solo pendientes de ingresar (${pendingIngressSummary.count})`}
+          </button>
+        </div>
+      )}
+
       {isAdmin && tab === 'clients' && duplicateClientGroups.length > 0 && (
         <div className="bg-amber-500/10 border border-amber-500/35 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
           <div className="flex items-start gap-2.5 text-xs text-amber-100">
@@ -636,68 +839,101 @@ export default function MastersView({
                   </td>
                 </tr>
               ) : (
-                filteredProducts.map((p) => (
-                  <tr key={p.id} className="hover:bg-[#161a38]/60">
-                    <td className="p-3.5">
-                      <p className="font-bold text-white">{p.nombre}</p>
-                      <p className="text-xs text-purple-300 font-mono">{p.sku}</p>
-                      {p.activo === false && (
-                        <span className="inline-block mt-1 text-[10px] rounded bg-slate-700 px-2 py-0.5 text-slate-300">
-                          Archivado
-                        </span>
-                      )}
-                    </td>
-                    {isAdmin && <td className="p-3.5 text-slate-300">{formatCOP(p.costo)}</td>}
-                    <td className="p-3.5 font-bold text-orange-400">{formatCOP(p.precio)}</td>
-                    <td className="p-3.5">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-xs font-bold ${
-                          p.stock <= (p.minStock || 5)
-                            ? 'bg-rose-500/20 text-rose-300'
-                            : 'bg-emerald-500/20 text-emerald-300'
-                        }`}
-                      >
-                        {p.stock}
-                      </span>
-                    </td>
-                    {isAdmin && (
-                      <td className="p-3.5 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setForm(p);
-                            setModalOpen(true);
-                          }}
-                          className="p-1.5 text-slate-400 hover:text-orange-400"
-                          title="Editar producto / inventario"
-                        >
-                          <Edit3 className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busyId === p.id}
-                          onClick={() => handleToggleProductActive(p)}
-                          className="p-1.5 text-amber-300 hover:text-amber-200 disabled:opacity-40"
-                          title={p.activo === false ? 'Reactivar producto' : 'Archivar producto'}
-                        >
-                          {p.activo === false ? (
-                            <UserCheck className="w-4 h-4" />
-                          ) : (
-                            <UserX className="w-4 h-4" />
-                          )}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => requestDelete(p)}
-                          className="p-1.5 text-rose-400 hover:text-rose-300"
-                          title="Eliminar producto"
-                        >
-                          <Delete className="w-4 h-4" />
-                        </button>
+                filteredProducts.map((p) => {
+                  const pendingUnits = roundQuantity(Number(p.unidadesPendientesIngreso) || 0);
+                  const hasPending = pendingUnits > 0;
+                  return (
+                    <tr
+                      key={p.id}
+                      className={
+                        hasPending
+                          ? 'bg-amber-500/10 hover:bg-amber-500/15 border-l-4 border-l-amber-400'
+                          : 'hover:bg-[#161a38]/60'
+                      }
+                    >
+                      <td className="p-3.5">
+                        <p className="font-bold text-white">{p.nombre}</p>
+                        <p className="text-xs text-purple-300 font-mono">{p.sku}</p>
+                        {p.activo === false && (
+                          <span className="inline-block mt-1 text-[10px] rounded bg-slate-700 px-2 py-0.5 text-slate-300">
+                            Archivado
+                          </span>
+                        )}
                       </td>
-                    )}
-                  </tr>
-                ))
+                      {isAdmin && <td className="p-3.5 text-slate-300">{formatCOP(p.costo)}</td>}
+                      <td className="p-3.5 font-bold text-orange-400">{formatCOP(p.precio)}</td>
+                      <td className="p-3.5">
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-xs font-bold ${
+                              p.stock <= (p.minStock || 5)
+                                ? 'bg-rose-500/20 text-rose-300'
+                                : 'bg-emerald-500/20 text-emerald-300'
+                            }`}
+                          >
+                            {formatQuantity(p.stock)}
+                          </span>
+                          {hasPending && (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/25 border border-amber-400/50 text-[11px] font-extrabold text-amber-200">
+                              <AlertTriangle className="w-3 h-3 text-amber-300 shrink-0" />
+                              {formatQuantity(pendingUnits)}{' '}
+                              {pendingUnits === 1
+                                ? 'unidad pendiente de ingresar'
+                                : 'unidades pendientes de ingresar'}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      {isAdmin && (
+                        <td className="p-3.5 text-right whitespace-nowrap">
+                          {hasPending && (
+                            <button
+                              type="button"
+                              onClick={() => openIngressModal(p)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1 mr-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 text-[#0f1229] text-[11px] font-extrabold transition align-middle"
+                              title="Ingresar unidades pendientes a inventario"
+                            >
+                              <PackagePlus className="w-3.5 h-3.5" /> Ingresar
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCoverPendingOnEdit(true);
+                              setForm(p);
+                              setModalOpen(true);
+                            }}
+                            className="p-1.5 text-slate-400 hover:text-orange-400 align-middle"
+                            title="Editar producto / inventario"
+                          >
+                            <Edit3 className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => handleToggleProductActive(p)}
+                            className="p-1.5 text-amber-300 hover:text-amber-200 disabled:opacity-40 align-middle"
+                            title={p.activo === false ? 'Reactivar producto' : 'Archivar producto'}
+                          >
+                            {p.activo === false ? (
+                              <UserCheck className="w-4 h-4" />
+                            ) : (
+                              <UserX className="w-4 h-4" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => requestDelete(p)}
+                            className="p-1.5 text-rose-400 hover:text-rose-300 align-middle"
+                            title="Eliminar producto"
+                          >
+                            <Delete className="w-4 h-4" />
+                          </button>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })
               ))}
 
             {tab === 'clients' &&
@@ -899,7 +1135,9 @@ export default function MastersView({
               )}
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="text-[11px] text-slate-400 block mb-1">Stock inicial</label>
+                  <label className="text-[11px] text-slate-400 block mb-1">
+                    {form.id ? 'Stock actual' : 'Stock inicial'}
+                  </label>
                   <input
                     type="number"
                     inputMode="decimal"
@@ -925,6 +1163,38 @@ export default function MastersView({
                   />
                 </div>
               </div>
+              {form.id && isAdmin && roundQuantity(Number(form.unidadesPendientesIngreso) || 0) > 0 && (
+                <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 space-y-2 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-bold text-amber-200 flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                      Unidades pendientes de ingresar
+                    </span>
+                    <input
+                      type="number"
+                      inputMode="decimal"
+                      min="0"
+                      step="any"
+                      value={form.unidadesPendientesIngreso ?? 0}
+                      onChange={(e) =>
+                        setForm({ ...form, unidadesPendientesIngreso: e.target.value })
+                      }
+                      className="w-24 p-1.5 bg-[#0f1229] border border-amber-400/40 rounded-lg text-xs font-bold text-amber-200 text-right"
+                    />
+                  </div>
+                  <label className="flex items-start gap-2 text-[11px] text-amber-100/90 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={coverPendingOnEdit}
+                      onChange={(e) => setCoverPendingOnEdit(e.target.checked)}
+                      className="mt-0.5 rounded border-amber-400/50 bg-[#0f1229] text-amber-500"
+                    />
+                    <span>
+                      Al aumentar el stock aquí, descontar primero estas unidades pendientes de ingresar.
+                    </span>
+                  </label>
+                </div>
+              )}
             </>
           )}
 
@@ -1053,6 +1323,63 @@ export default function MastersView({
             {saving ? 'Guardando...' : 'Guardar'}
           </button>
         </form>
+      </Modal>
+
+      <Modal
+        isOpen={!!ingressModalProduct}
+        onClose={() => !saving && setIngressModalProduct(null)}
+        title="Ingresar Unidades Pendientes"
+      >
+        {ingressModalProduct && (
+          <form onSubmit={handleConfirmIngress} className="space-y-3 text-sm">
+            <div className="bg-amber-500/15 border border-amber-400/40 rounded-xl p-3 text-xs text-amber-100 space-y-1">
+              <p className="font-bold text-white text-sm">{ingressModalProduct.nombre}</p>
+              <p className="text-amber-200 font-semibold">
+                Stock actual: {formatQuantity(ingressModalProduct.stock)} · Pendientes de ingresar:{' '}
+                {formatQuantity(ingressModalProduct.unidadesPendientesIngreso || 0)}
+              </p>
+              <p className="text-[11px] text-amber-100/80">
+                Las unidades ingresadas saldarán primero el pendiente y cualquier excedente se sumará
+                al stock disponible.
+              </p>
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-300 block mb-1">
+                Cantidad que ingresa a bodega
+              </label>
+              <input
+                type="number"
+                inputMode="decimal"
+                min="0"
+                step="any"
+                required
+                value={ingressQty}
+                onChange={(e) => setIngressQty(e.target.value)}
+                className="w-full p-2.5 bg-[#161a38] border border-amber-400/40 rounded-xl text-sm font-bold text-white"
+              />
+            </div>
+            <div>
+              <label className="text-xs font-semibold text-slate-400 block mb-1">
+                Nota / Referencia (opcional)
+              </label>
+              <input
+                type="text"
+                maxLength={200}
+                placeholder="Ej: Factura proveedor, conteo físico..."
+                value={ingressNote}
+                onChange={(e) => setIngressNote(e.target.value)}
+                className="w-full p-2.5 bg-[#161a38] border border-purple-500/25 rounded-xl text-xs text-white"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={saving}
+              className="w-full py-3 bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-[#0f1229] font-extrabold rounded-xl transition"
+            >
+              {saving ? 'Registrando ingreso...' : 'Confirmar ingreso de unidades'}
+            </button>
+          </form>
+        )}
       </Modal>
 
       <ConfirmModal
