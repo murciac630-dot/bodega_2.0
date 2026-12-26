@@ -166,13 +166,57 @@ export const buildActivityLogPayload = ({
 };
 
 let activityLogPermissionWarned = false;
+let activityLogQuotaBackoffUntil = 0;
+const recentActivityLogKeys = new Map();
+const ACTIVITY_LOG_DEDUPE_WINDOW_MS = 30000;
+const ACTIVITY_LOG_QUOTA_BACKOFF_MS = 15 * 60 * 1000;
+
+// Acciones de micro-paso o que ya generan documento propio con fecha/usuario en orders, movements o maestros
+const REDUNDANT_ACTIVITY_ACTIONS = new Set([
+  'ORDEN_ACEPTADA',
+  'SALUDO_WHATSAPP_ENVIADO',
+  'RUTA_REORDENADA',
+  'CAMBIO_ESTADO',
+  'SOPORTE_CARGADO',
+  'GASTO_OPERATIVO',
+  'GASTO_REGISTRADO',
+  'ABONO_REGISTRADO',
+  'COMPRA_PROVEEDOR',
+  'CRUCE_CUENTAS',
+  'ADELANTO_NOMINA',
+  'MOVIMIENTO_EDITADO',
+  'PRODUCTO_CREADO',
+  'PRODUCTO_EDITADO',
+  'PRODUCTO_ESTADO',
+  'CLIENTE_CREADO',
+  'CLIENTE_EDITADO',
+  'PROVEEDOR_CREADO',
+  'PROVEEDOR_EDITADO'
+]);
 
 export const logSystemActivity = async (params) => {
   if (!params?.operator?.id && !params?.operator?.uid) return null;
+  const accionKey = String(params.accion || 'ACCION').slice(0, 60);
+  if (REDUNDANT_ACTIVITY_ACTIONS.has(accionKey)) return null;
+
+  const now = Date.now();
+  if (now < activityLogQuotaBackoffUntil) return null;
+
+  const dedupeKey = `${accionKey}|${params.operator?.id || params.operator?.uid || ''}|${params.referenciaId || ''}`;
+  const lastLoggedAt = recentActivityLogKeys.get(dedupeKey) || 0;
+  if (now - lastLoggedAt < ACTIVITY_LOG_DEDUPE_WINDOW_MS) return null;
+  recentActivityLogKeys.set(dedupeKey, now);
+  if (recentActivityLogKeys.size > 100) {
+    for (const [k, ts] of recentActivityLogKeys.entries()) {
+      if (now - ts >= ACTIVITY_LOG_DEDUPE_WINDOW_MS) recentActivityLogKeys.delete(k);
+    }
+  }
+
   try {
     const payload = buildActivityLogPayload(params);
     await addDoc(getColRef('activityLogs'), payload);
     activityLogPermissionWarned = false;
+    activityLogQuotaBackoffUntil = 0;
     return payload;
   } catch (err) {
     if (err?.code === 'permission-denied') {
@@ -182,6 +226,11 @@ export const logSystemActivity = async (params) => {
           'Historial de tiempos (activityLogs) pendiente de permisos en Firestore Rules. Publica firestore.rules en Firebase Console.'
         );
       }
+      return null;
+    }
+    const msg = typeof err?.message === 'string' ? err.message : '';
+    if (err?.code === 'resource-exhausted' || /quota\s*exceeded/i.test(msg)) {
+      activityLogQuotaBackoffUntil = Date.now() + ACTIVITY_LOG_QUOTA_BACKOFF_MS;
       return null;
     }
     console.warn('No fue posible registrar historial de tiempos:', err?.message || err);

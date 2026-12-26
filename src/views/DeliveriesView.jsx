@@ -4,6 +4,8 @@ import {
   ArrowDown,
   ArrowLeftRight,
   ArrowUp,
+  Bell,
+  BellOff,
   Camera,
   CheckCircle2,
   ChevronRight,
@@ -30,7 +32,7 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { doc, getDocs, increment, query, runTransaction, where, writeBatch } from 'firebase/firestore';
+import { doc, increment, runTransaction, writeBatch } from 'firebase/firestore';
 import BulkDispatchImportModal from '../components/BulkDispatchImportModal';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import EditOrderModal from '../components/EditOrderModal';
@@ -115,7 +117,9 @@ export default function DeliveriesView({
   shiftControls,
   courierShifts = [],
   focusedOrderId = null,
-  onConsumeFocusedOrder = null
+  onConsumeFocusedOrder = null,
+  deliveryTimeAlertsEnabled = true,
+  onToggleDeliveryTimeAlerts = null
 }) {
   const isDom = activeOperator.rol === 'Domiciliario';
   const isDesp = activeOperator.rol === 'Despachador';
@@ -410,20 +414,27 @@ export default function DeliveriesView({
   // Keep optimistic courier step overrides synced when Firestore persists or remotely resets/reassigns orders
   useEffect(() => {
     const byId = new Map(scopedOrders.map((o) => [o.id, o]));
-    const shouldDropLocal = (orderId, field) => {
+    const shouldDropLocal = (orderId, field, localTs) => {
       const live = byId.get(orderId);
       if (!live || !isActiveDeliveryOrder(live)) return true;
       if (live[field]) return true;
+      if (field === 'llegadaClienteAt' && live.estado === 'Pendiente') {
+        return true;
+      }
       if (
         live.estado === 'Pendiente' &&
         !live[field] &&
         live.ultimoCambioPorId &&
         live.ultimoCambioPorId !== activeOperator.id
       ) {
-        return true;
-      }
-      if (field === 'llegadaClienteAt' && live.estado === 'Pendiente') {
-        return true;
+        const localMs = Date.parse(localTs || '');
+        const serverTouchMs = Math.max(
+          Date.parse(live.ultimaEdicionAt || '') || 0,
+          Date.parse(live.asignadoAt || '') || 0
+        );
+        if (Number.isFinite(localMs) && serverTouchMs > localMs) {
+          return true;
+        }
       }
       return false;
     };
@@ -434,7 +445,7 @@ export default function DeliveriesView({
       let changed = false;
       const next = { ...prev };
       keys.forEach((id) => {
-        if (shouldDropLocal(id, 'ordenAceptadaAt')) {
+        if (shouldDropLocal(id, 'ordenAceptadaAt', prev[id])) {
           delete next[id];
           changed = true;
         }
@@ -448,7 +459,7 @@ export default function DeliveriesView({
       let changed = false;
       const next = { ...prev };
       keys.forEach((id) => {
-        if (shouldDropLocal(id, 'saludoWhatsappAt')) {
+        if (shouldDropLocal(id, 'saludoWhatsappAt', prev[id])) {
           delete next[id];
           changed = true;
         }
@@ -462,7 +473,7 @@ export default function DeliveriesView({
       let changed = false;
       const next = { ...prev };
       keys.forEach((id) => {
-        if (shouldDropLocal(id, 'llegadaClienteAt')) {
+        if (shouldDropLocal(id, 'llegadaClienteAt', prev[id])) {
           delete next[id];
           changed = true;
         }
@@ -537,27 +548,9 @@ export default function DeliveriesView({
       localWhatsappOrderIds
     });
 
-  const verifyNoBlockingCourierOrder = async (order) => {
-    const localBlock = getOrderBlockingInfo(order);
-    if (localBlock) return localBlock;
-    if (!order?.domiciliarioId || !isOrderAssignedToCourier(order, order.domiciliarioId)) {
-      return null;
-    }
-    try {
-      const snap = await getDocs(
-        query(getColRef('orders'), where('domiciliarioId', '==', order.domiciliarioId))
-      );
-      const liveCourierOrders = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
-      const liveTarget = liveCourierOrders.find((o) => o.id === order.id) || order;
-      return getBlockingCourierOrder(liveTarget, liveCourierOrders, {
-        localAcceptedOrderIds,
-        localWhatsappOrderIds
-      });
-    } catch (err) {
-      console.error('Error verificando pedido anterior en Firestore:', err);
-      return localBlock;
-    }
-  };
+  // Los pedidos del domiciliario ya llegan sincronizados en tiempo real vía onSnapshot;
+  // evitar getDocs redundante sobre todo el historial de entregas del domiciliario.
+  const verifyNoBlockingCourierOrder = async (order) => getOrderBlockingInfo(order);
 
   useEffect(() => {
     if (!focusedOrderId || !scopedOrders.length) return;
@@ -664,74 +657,30 @@ export default function DeliveriesView({
       return;
     }
 
-    if (order.ordenAceptadaAt || order.estado !== 'Pendiente') {
+    if (order.ordenAceptadaAt || localAcceptedOrderIds[order.id] || order.estado !== 'Pendiente') {
       if (openModal) openGuidedOrderModal(order);
       return;
     }
 
+    // Guardar marca local y consolidarla en Firestore al pasar a "En Ruta" (ahorra 2-3 escrituras por pedido)
     const nowIso = new Date().toISOString();
-    setBusyOrderId(order.id);
-    try {
-      const serverBlock = await verifyNoBlockingCourierOrder(order);
-      if (serverBlock) {
-        showToast(serverBlock.message, 'warning');
-        return;
-      }
+    setLocalAcceptedOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
+    if (openModal) {
+      openGuidedOrderModal(order);
+    }
 
-      setLocalAcceptedOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
-      if (openModal) {
-        openGuidedOrderModal(order);
-      }
-
-      const gpsPromise = isDom
-        ? captureCurrentPosition({
-            fallbackCoords: shiftControls?.getCachedCoords?.(),
-            timeoutMs: 3000
-          })
-        : Promise.resolve({ coords: null, gpsEstado: null });
-
-      await runTransaction(db, async (tx) => {
-        const ref = getDocRef('orders', order.id);
-        const snap = await tx.get(ref);
-        if (!snap.exists()) throw new Error('El pedido ya no existe');
-        const live = snap.data();
-        if (live.estado !== 'Pendiente' || live.ordenAceptadaAt) return;
-        tx.update(ref, {
-          ordenAceptadaAt: nowIso,
-          ultimoCambioPor: activeOperator.nombre,
-          ultimoCambioPorId: activeOperator.id
-        });
-      });
-
-      gpsPromise.then(({ coords, gpsEstado }) => {
-        if (isDom && coords) {
+    if (isDom && order.esDomiExtra) {
+      captureCurrentPosition({
+        fallbackCoords: shiftControls?.getCachedCoords?.(),
+        timeoutMs: 3000
+      }).then(({ coords }) => {
+        if (coords) {
           shiftControls?.publishLocationCoords?.(coords, { active: true });
         }
-        logSystemActivity({
-          operator: activeOperator,
-          accion: 'ORDEN_ACEPTADA',
-          categoria: 'DESPACHOS',
-          descripcion: `Domiciliario ${activeOperator.nombre} aceptó la orden ${order.consecutivo} (${order.clienteNombre || 'Cliente'})${order.esDomiExtra ? ' [DOMI EXTRA]' : ''}`,
-          referenciaId: order.id,
-          referenciaCodigo: order.consecutivo,
-          coords,
-          gpsEstado,
-          config,
-          fecha: nowIso
-        });
       });
-      showToast(`Orden ${order.consecutivo} aceptada · Envía el saludo por WhatsApp para ver la ubicación`);
-    } catch (err) {
-      console.error(err);
-      setLocalAcceptedOrderIds((prev) => {
-        const next = { ...prev };
-        delete next[order.id];
-        return next;
-      });
-      showToast(formatFirestoreError(err, 'No fue posible aceptar la orden', 'Aceptar orden'), 'error');
-    } finally {
-      setBusyOrderId(null);
     }
+
+    showToast(`Orden ${order.consecutivo} aceptada · Envía el saludo por WhatsApp para ver la ubicación`);
   };
 
   const handleCourierWhatsappGreeting = async (order, { openWhatsapp = true } = {}) => {
@@ -743,70 +692,21 @@ export default function DeliveriesView({
     }
 
     const whatsappUrl = buildClientWhatsAppChatUrl(order.clienteTelefono, COURIER_WHATSAPP_MESSAGE);
-    if (order.saludoWhatsappAt || order.estado !== 'Pendiente') {
+    if (order.saludoWhatsappAt || localWhatsappOrderIds[order.id] || order.estado !== 'Pendiente') {
       if (openWhatsapp && whatsappUrl) {
         triggerExternalNavigation(whatsappUrl);
       }
       return;
     }
 
+    // Consolidar ordenAceptadaAt + saludoWhatsappAt en una sola escritura al iniciar ruta
     const nowIso = new Date().toISOString();
-    setBusyOrderId(order.id);
-    try {
-      const serverBlock = await verifyNoBlockingCourierOrder(order);
-      if (serverBlock) {
-        showToast(serverBlock.message, 'warning');
-        return;
-      }
-
-      if (openWhatsapp && whatsappUrl) {
-        triggerExternalNavigation(whatsappUrl);
-      }
-      setLocalAcceptedOrderIds((prev) => ({ ...prev, [order.id]: prev[order.id] || nowIso }));
-      setLocalWhatsappOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
-
-      await runTransaction(db, async (tx) => {
-        const ref = getDocRef('orders', order.id);
-        const snap = await tx.get(ref);
-        if (!snap.exists()) throw new Error('El pedido ya no existe');
-        const live = snap.data();
-        if (live.estado !== 'Pendiente' || live.saludoWhatsappAt) return;
-        const patch = {
-          saludoWhatsappAt: nowIso,
-          ultimoCambioPor: activeOperator.nombre,
-          ultimoCambioPorId: activeOperator.id
-        };
-        if (!live.ordenAceptadaAt) {
-          patch.ordenAceptadaAt = localAcceptedOrderIds[order.id] || nowIso;
-        }
-        tx.update(ref, patch);
-      });
-
-      logSystemActivity({
-        operator: activeOperator,
-        accion: 'SALUDO_WHATSAPP_ENVIADO',
-        categoria: 'DESPACHOS',
-        descripcion: `Domiciliario ${activeOperator.nombre} envió saludo al cliente (${order.clienteNombre || 'Cliente'}) en ${order.consecutivo} · Ubicación habilitada`,
-        referenciaId: order.id,
-        referenciaCodigo: order.consecutivo,
-        config,
-        fecha: nowIso
-      });
-      showToast('Saludo registrado · Ubicación del cliente habilitada');
-    } catch (err) {
-      console.error(err);
-      setLocalWhatsappOrderIds((prev) => {
-        const next = { ...prev };
-        delete next[order.id];
-        return next;
-      });
-      showToast(
-        formatFirestoreError(err, 'No fue posible registrar el saludo por WhatsApp', 'Saludo WhatsApp'),
-        'error'
-      );
-    } finally {
-      setBusyOrderId(null);
+    if (openWhatsapp && whatsappUrl) {
+      triggerExternalNavigation(whatsappUrl);
     }
+    setLocalAcceptedOrderIds((prev) => ({ ...prev, [order.id]: prev[order.id] || nowIso }));
+    setLocalWhatsappOrderIds((prev) => ({ ...prev, [order.id]: nowIso }));
+    showToast('Saludo registrado · Ubicación del cliente habilitada');
   };
 
   const handleCourierMarkArrived = async (order) => {
@@ -3436,6 +3336,31 @@ export default function DeliveriesView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {typeof onToggleDeliveryTimeAlerts === 'function' && (
+            <button
+              type="button"
+              onClick={onToggleDeliveryTimeAlerts}
+              title={
+                deliveryTimeAlertsEnabled
+                  ? 'Desactivar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
+                  : 'Activar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold whitespace-nowrap transition ${
+                deliveryTimeAlertsEnabled
+                  ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/40 text-amber-200'
+                  : 'bg-[#0f1229] hover:bg-[#161a38] border-slate-600/50 text-slate-400'
+              }`}
+            >
+              {deliveryTimeAlertsEnabled ? (
+                <Bell className="w-3.5 h-3.5 text-amber-300" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5 text-slate-400" />
+              )}
+              <span>
+                Alertas tiempo: {deliveryTimeAlertsEnabled ? 'Activas' : 'Desactivadas'}
+              </span>
+            </button>
+          )}
           {isDom && (
             <button
               type="button"

@@ -94,6 +94,7 @@ export default function BulkImportModal({
       return {
         toCreate: [],
         toUpdate: [],
+        unchangedCount: 0,
         errors: [],
         negativeStockReconciliation: {
           items: [],
@@ -170,7 +171,12 @@ export default function BulkImportModal({
       ...preview.toUpdate.map((entry) => ({ kind: 'update', ...entry }))
     ];
     if (operations.length === 0) {
-      return showToast('No hay filas válidas para importar', 'warning');
+      return showToast(
+        preview.unchangedCount > 0
+          ? `Todas las filas (${preview.unchangedCount}) ya están actualizadas sin cambios (0 escrituras en Firestore)`
+          : 'No hay filas válidas para importar',
+        'warning'
+      );
     }
 
     setImporting(true);
@@ -271,8 +277,10 @@ export default function BulkImportModal({
         });
       }
 
+      const skippedNote =
+        preview.unchangedCount > 0 ? `, ${preview.unchangedCount} sin cambios omitidos` : '';
       showToast(
-        `Importación completada: ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados${negNote}`
+        `Importación completada: ${preview.toCreate.length} creados, ${preview.toUpdate.length} actualizados${skippedNote}${negNote}`
       );
       onClose();
     } catch (err) {
@@ -389,7 +397,7 @@ export default function BulkImportModal({
 
         {rawRows.length > 0 && (
           <div className="space-y-3">
-            <div className="grid grid-cols-3 gap-2 text-center text-xs">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
               <div className="bg-emerald-500/15 border border-emerald-500/30 rounded-xl p-2.5">
                 <p className="font-black text-lg text-emerald-300">{preview.toCreate.length}</p>
                 <p className="text-emerald-200">Nuevos</p>
@@ -398,9 +406,13 @@ export default function BulkImportModal({
                 <p className="font-black text-lg text-purple-300">{preview.toUpdate.length}</p>
                 <p className="text-purple-200">Actualizaciones</p>
               </div>
+              <div className="bg-slate-500/15 border border-slate-500/30 rounded-xl p-2.5">
+                <p className="font-black text-lg text-slate-200">{preview.unchangedCount || 0}</p>
+                <p className="text-slate-300">Sin cambios</p>
+              </div>
               <div className="bg-amber-500/15 border border-amber-500/30 rounded-xl p-2.5">
                 <p className="font-black text-lg text-amber-300">{preview.errors.length}</p>
-                <p className="text-amber-200">Errores / Omitidos</p>
+                <p className="text-amber-200">Errores</p>
               </div>
             </div>
 

@@ -428,6 +428,21 @@ export default function MastersView({
     try {
       if (form.id) {
         const { id, ...rest } = payload;
+        const currentList = tab === 'products' ? products : tab === 'clients' ? clients : suppliers;
+        const existingRec = currentList.find((item) => item.id === id);
+        if (existingRec) {
+          const hasChanges = Object.entries(rest).some(([k, v]) => {
+            const cur = existingRec[k];
+            if (typeof v === 'number') return Number(cur ?? 0) !== v;
+            if (typeof v === 'boolean') return Boolean(cur) !== v;
+            return String(cur ?? '') !== String(v ?? '');
+          });
+          if (!hasChanges) {
+            showToast('No se detectaron cambios para guardar', 'warning');
+            setModalOpen(false);
+            return;
+          }
+        }
         if (tab === 'products') {
           const productRef = getDocRef('products', id);
           const auditRef = doc(getColRef('movements'));

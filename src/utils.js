@@ -268,6 +268,8 @@ const FIREBASE_ERROR_MESSAGES = {
   'auth/too-many-requests': 'Demasiados intentos fallidos. Espera unos minutos e intenta nuevamente.',
   'auth/network-request-failed': 'No hay conexión con Firebase. Verifica tu red.',
   'permission-denied': 'No tienes permisos en Firestore para realizar esta acción.',
+  'resource-exhausted':
+    'Se alcanzó el límite diario gratuito de Firebase Firestore (cuota agotada). La cuota se restablece a medianoche hora Pacífico o ampliando el proyecto al plan Blaze en Firebase Console.',
   'unavailable': 'Firestore no está disponible temporalmente. Intenta nuevamente.',
   'aborted': 'Conflicto por operación simultánea. Por favor reintenta.',
   'failed-precondition': 'Falta una condición requerida o un índice en Firestore.',
@@ -290,6 +292,9 @@ export const formatFirestoreError = (
     return FIREBASE_ERROR_MESSAGES[code];
   }
   const rawMessage = typeof err.message === 'string' ? err.message : '';
+  if (/quota\s*exceeded|resource[\s-]*exhausted/i.test(rawMessage)) {
+    return FIREBASE_ERROR_MESSAGES['resource-exhausted'];
+  }
   if (rawMessage.includes('INTERNAL ASSERTION FAILED')) {
     return 'Error temporal de sincronización con Firestore. Recarga la página e intenta nuevamente.';
   }
@@ -2090,6 +2095,7 @@ export const validateBulkImportRows = (
   const toCreate = [];
   const toUpdate = [];
   const errors = [];
+  let unchangedCount = 0;
   const negativeStockItems = [];
   const updatedProductIds = new Set();
 
@@ -2097,6 +2103,7 @@ export const validateBulkImportRows = (
     return {
       toCreate,
       toUpdate,
+      unchangedCount,
       errors: [{ rowNumber: 0, message: 'Solo el Administrador puede importar proveedores.' }],
       negativeStockReconciliation: {
         items: [],
@@ -2223,6 +2230,32 @@ export const validateBulkImportRows = (
           });
         }
 
+        const nextPayload = {
+          sku: sku || existing.sku || '',
+          nombre,
+          costo,
+          precio,
+          stock: replenish.nextStock,
+          unidadesPendientesIngreso: replenish.nextPending,
+          minStock,
+          activo: existing.activo !== false
+        };
+
+        const isUnchangedProduct =
+          String(existing.sku || '') === nextPayload.sku &&
+          String(existing.nombre || '') === nextPayload.nombre &&
+          (Number(existing.costo) || 0) === nextPayload.costo &&
+          (Number(existing.precio) || 0) === nextPayload.precio &&
+          currentStock === nextPayload.stock &&
+          currentPending === nextPayload.unidadesPendientesIngreso &&
+          roundQuantity(existing.minStock ?? 5) === nextPayload.minStock &&
+          (existing.activo !== false) === nextPayload.activo;
+
+        if (isUnchangedProduct) {
+          unchangedCount += 1;
+          return;
+        }
+
         toUpdate.push({
           id: existing.id,
           currentStock,
@@ -2231,16 +2264,7 @@ export const validateBulkImportRows = (
           uploadedStock: stockInput,
           pendingCovered: replenish.pendingCovered,
           finalNetStock,
-          payload: {
-            sku: sku || existing.sku || '',
-            nombre,
-            costo,
-            precio,
-            stock: replenish.nextStock,
-            unidadesPendientesIngreso: replenish.nextPending,
-            minStock,
-            activo: existing.activo !== false
-          }
+          payload: nextPayload
         });
       } else {
         const costo = isAdmin ? parseOptionalMoney(rawCosto, 0) : 0;
@@ -2323,17 +2347,30 @@ export const validateBulkImportRows = (
           });
           return;
         }
+        const nextClientPayload = {
+          nombre,
+          telefono: telefono || existing.telefono || '',
+          direccion: direccion || existing.direccion || '',
+          ubicacionUrl: cleanUrl || existing.ubicacionUrl || '',
+          tarifaTipo,
+          descuentoFijo: descuentoParsed,
+          limiteCredito
+        };
+        const isUnchangedClient =
+          String(existing.nombre || '') === nextClientPayload.nombre &&
+          String(existing.telefono || '') === nextClientPayload.telefono &&
+          String(existing.direccion || '') === nextClientPayload.direccion &&
+          String(existing.ubicacionUrl || '') === nextClientPayload.ubicacionUrl &&
+          String(existing.tarifaTipo || 'Estándar') === nextClientPayload.tarifaTipo &&
+          (Number(existing.descuentoFijo) || 0) === nextClientPayload.descuentoFijo &&
+          (Number(existing.limiteCredito) || 0) === nextClientPayload.limiteCredito;
+        if (isUnchangedClient) {
+          unchangedCount += 1;
+          return;
+        }
         toUpdate.push({
           id: existing.id,
-          payload: {
-            nombre,
-            telefono: telefono || existing.telefono || '',
-            direccion: direccion || existing.direccion || '',
-            ubicacionUrl: cleanUrl || existing.ubicacionUrl || '',
-            tarifaTipo,
-            descuentoFijo: descuentoParsed,
-            limiteCredito
-          }
+          payload: nextClientPayload
         });
       } else {
         const newClient = {
@@ -2364,13 +2401,22 @@ export const validateBulkImportRows = (
 
       const existing = supplierByName.get(normalizeTextKey(nombre)) || null;
       if (existing) {
+        const nextSupplierPayload = {
+          nombre,
+          contacto: contacto || existing.contacto || '',
+          telefono: telefono || existing.telefono || ''
+        };
+        const isUnchangedSupplier =
+          String(existing.nombre || '') === nextSupplierPayload.nombre &&
+          String(existing.contacto || '') === nextSupplierPayload.contacto &&
+          String(existing.telefono || '') === nextSupplierPayload.telefono;
+        if (isUnchangedSupplier) {
+          unchangedCount += 1;
+          return;
+        }
         toUpdate.push({
           id: existing.id,
-          payload: {
-            nombre,
-            contacto: contacto || existing.contacto || '',
-            telefono: telefono || existing.telefono || ''
-          }
+          payload: nextSupplierPayload
         });
       } else {
         const newSupplier = { nombre, contacto, telefono, saldoCxP: 0 };
@@ -2419,6 +2465,7 @@ export const validateBulkImportRows = (
   return {
     toCreate,
     toUpdate,
+    unchangedCount,
     errors,
     negativeStockReconciliation: {
       items: negativeStockItems,

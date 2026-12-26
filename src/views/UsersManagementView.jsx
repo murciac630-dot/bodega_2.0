@@ -150,6 +150,21 @@ export default function UsersManagementView({ staff, activeOperator, config, sho
       const rolesLabel = selectedRoles.join(', ');
 
       if (form.id) {
+        const existingMember = staff.find((m) => m.id === form.id);
+        if (existingMember) {
+          const existingRoles = getUserAssignedRoles(existingMember);
+          const sameUser =
+            String(existingMember.nombre || '') === payload.nombre &&
+            String(existingMember.rol || '') === payload.rol &&
+            (existingMember.activo !== false) === payload.activo &&
+            existingRoles.length === payload.roles.length &&
+            existingRoles.every((r, idx) => r === payload.roles[idx]);
+          if (sameUser) {
+            showToast('No se detectaron cambios en el usuario', 'warning');
+            setModalOpen(false);
+            return;
+          }
+        }
         await updateDoc(getDocRef('staff', form.id), payload);
         logSystemActivity({
           operator: activeOperator,

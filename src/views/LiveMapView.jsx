@@ -169,8 +169,8 @@ export default function LiveMapView({
         Boolean(activeShift) ||
         assignedOrders.length > 0 ||
         (Boolean(loc.active) && ageSec <= 1800);
-      const isLive = hasCoords && isShiftOpen && ageSec <= 300;
-      const isStale = hasCoords && isShiftOpen && ageSec > 300;
+      const isLive = hasCoords && isShiftOpen && ageSec <= 360;
+      const isStale = hasCoords && isShiftOpen && ageSec > 360;
       const scheduleStatus = activeShift
         ? isShiftPastAssignedSchedule(activeShift, nowDate)
         : { isOverdue: false, expectedEndLabel: '' };

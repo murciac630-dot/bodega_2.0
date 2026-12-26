@@ -566,6 +566,8 @@ describe('buildCsvContent, compareByDateDesc, nextConsecutivo y formatFirestoreE
     expect(
       formatFirestoreError({ code: 'permission-denied' }, 'Fallo', 'Confirmar entrega')
     ).toContain(APP_VERSION);
+    expect(formatFirestoreError({ code: 'resource-exhausted' })).toContain('cuota agotada');
+    expect(formatFirestoreError({ message: 'Quota exceeded.' })).toContain('plan Blaze');
     expect(formatFirestoreError({ message: 'Error personalizado' })).toBe('Error personalizado');
     expect(formatFirestoreError(null, 'Fallo genérico')).toBe('Fallo genérico');
   });
@@ -733,6 +735,32 @@ describe('importación masiva y malla de turnos', () => {
     expect(res.toCreate).toHaveLength(1);
     expect(res.toCreate[0].saldoCxC).toBe(0);
     expect(res.errors).toHaveLength(1);
+  });
+
+  it('omite filas sin cambios reales en carga masiva para evitar escrituras innecesarias en Firestore', () => {
+    const existingProducts = [
+      {
+        id: 'p1',
+        sku: 'FER-001',
+        nombre: 'Vitamina C',
+        costo: 5000,
+        precio: 10000,
+        stock: 10,
+        unidadesPendientesIngreso: 0,
+        minStock: 5,
+        activo: true
+      }
+    ];
+    const res = validateBulkImportRows(
+      'products',
+      [
+        { SKU: 'FER-001', Nombre: 'Vitamina C', Costo: 5000, Precio: 10000, Stock: 10, MinStock: 5 }
+      ],
+      { existingProducts, isAdmin: true, stockMode: 'replace' }
+    );
+    expect(res.toUpdate).toHaveLength(0);
+    expect(res.unchangedCount).toBe(1);
+    expect(res.errors).toHaveLength(0);
   });
 
   it('asocia filas de malla de turnos en modo regular (Mié–Dom) y festivo (Mié–Mar)', () => {

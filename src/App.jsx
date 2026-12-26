@@ -5,11 +5,12 @@ import {
   signInWithEmailAndPassword,
   signOut
 } from 'firebase/auth';
-import { onSnapshot, query, updateDoc, where } from 'firebase/firestore';
+import { limit, onSnapshot, orderBy, query, updateDoc, where, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   ArrowLeftRight,
   Bell,
+  BellOff,
   CalendarDays,
   Clock,
   Coins,
@@ -31,7 +32,7 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { auth, ensureMemoryAuthPersistence, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
+import { auth, db, ensureMemoryAuthPersistence, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
 import {
   APP_VERSION,
   DEFAULT_DAILY_SALES_GOAL,
@@ -250,6 +251,8 @@ export default function App() {
     }
   }, [user, profileReady, ownProfile, ownAssignedRoles, selectedSessionRole]);
 
+  const userUid = user?.uid || null;
+  const activeOperatorId = activeOperator?.id || null;
   const isAdmin = activeOperator?.rol === 'Administrador';
   const isDespachador = activeOperator?.rol === 'Despachador';
   const isDomiciliario = activeOperator?.rol === 'Domiciliario';
@@ -350,7 +353,7 @@ export default function App() {
 
   // 3. Suscripciones en tiempo real según el rol autorizado en Firestore
   useEffect(() => {
-    if (!user || !activeOperator || !isFirebaseConfigured) {
+    if (!userUid || !activeOperatorId || !isFirebaseConfigured) {
       setStaffList([]);
       setProducts([]);
       setClients([]);
@@ -433,11 +436,11 @@ export default function App() {
       knownSchedulesRef.current = null;
       unsubs.push(
         onSnapshot(
-          query(getColRef('orders'), where('domiciliarioId', '==', user.uid)),
+          query(getColRef('orders'), where('domiciliarioId', '==', userUid)),
           (snap) => {
             const assigned = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
-              .filter((order) => isOrderAssignedToCourier(order, user.uid))
+              .filter((order) => isOrderAssignedToCourier(order, userUid))
               .sort(compareByDateDesc);
 
             const prevMap = knownCourierOrdersRef.current;
@@ -495,7 +498,7 @@ export default function App() {
       );
       unsubs.push(
         onSnapshot(
-          query(getColRef('shifts'), where('domiciliarioId', '==', user.uid)),
+          query(getColRef('shifts'), where('domiciliarioId', '==', userUid)),
           (snap) =>
             setShifts(
               snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
@@ -505,7 +508,7 @@ export default function App() {
       );
       unsubs.push(
         onSnapshot(
-          query(getColRef('schedules'), where('uid', '==', user.uid)),
+          query(getColRef('schedules'), where('uid', '==', userUid)),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
             const prevMap = knownSchedulesRef.current;
@@ -545,10 +548,10 @@ export default function App() {
               });
               if (!prevMap) continue;
               const prev = prevMap.get(order.id);
-              if (order.ultimoCambioPorId === user.uid) continue;
+              if (order.ultimoCambioPorId === userUid) continue;
 
               if (!prev) {
-                if (order.despachadorId !== user.uid) {
+                if (order.despachadorId !== userUid) {
                   notifyStaffOrderUpdate(order, 'NUEVO_DESPACHO');
                   showToast(
                     `📦 Nuevo despacho ${order.consecutivo} (${order.clienteNombre}) por ${order.despachador || 'Bodega'}`
@@ -607,7 +610,7 @@ export default function App() {
       knownSchedulesRef.current = null;
       unsubs.push(
         onSnapshot(
-          query(getColRef('schedules'), where('uid', '==', user.uid)),
+          query(getColRef('schedules'), where('uid', '==', userUid)),
           (snap) => {
             const list = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
             const prevMap = knownSchedulesRef.current;
@@ -645,7 +648,7 @@ export default function App() {
       );
       unsubs.push(
         onSnapshot(
-          query(getColRef('shifts'), where('domiciliarioId', '==', user.uid)),
+          query(getColRef('shifts'), where('domiciliarioId', '==', userUid)),
           (snap) =>
             setShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)),
           (err) => {
@@ -699,13 +702,6 @@ export default function App() {
       );
       unsubs.push(
         onSnapshot(
-          getColRef('courierLocations'),
-          (snap) => setCourierLocations(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
-          onErr('ubicaciones GPS')
-        )
-      );
-      unsubs.push(
-        onSnapshot(
           getColRef('shifts'),
           (snap) => {
             const list = snap.docs
@@ -731,23 +727,6 @@ export default function App() {
           onErr('turnos')
         )
       );
-      unsubs.push(
-        onSnapshot(
-          getColRef('settlements'),
-          (snap) =>
-            setSettlements(
-              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
-            ),
-          onErr('liquidaciones')
-        )
-      );
-      unsubs.push(
-        onSnapshot(
-          getColRef('schedules'),
-          (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
-          onErr('malla de turnos')
-        )
-      );
     } else {
       setSuppliers([]);
       if (!isDespachador) setMovements([]);
@@ -757,18 +736,88 @@ export default function App() {
     }
 
     return () => unsubs.forEach((unsubscribe) => unsubscribe());
-  }, [user, activeOperator, isAdmin, isDespachador, isDomiciliario, showToast]);
+  }, [userUid, activeOperatorId, isAdmin, isDespachador, isDomiciliario, showToast]);
 
-  // 3b. Suscripción independiente para historial de tiempos (activityLogs) con manejo resiliente de permisos
+  // 3a. Suscripciones bajo demanda por pestaña para Administrador (ahorra cuota diaria de lecturas Firestore)
   useEffect(() => {
-    if (!user || !activeOperator || !isAdmin || !isFirebaseConfigured) {
+    if (!userUid || !activeOperatorId || !isAdmin || !isFirebaseConfigured) {
+      setCourierLocations([]);
+      return undefined;
+    }
+    if (activeTab !== 'livemap') return undefined;
+
+    const unsubscribe = onSnapshot(
+      getColRef('courierLocations'),
+      (snap) => setCourierLocations(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      (err) => {
+        console.error('Error leyendo ubicaciones GPS:', err);
+        showToast(
+          `${formatFirestoreError(err, 'Error sincronizando ubicaciones GPS')} (ubicaciones GPS)`,
+          'error'
+        );
+      }
+    );
+
+    return () => unsubscribe();
+  }, [userUid, activeOperatorId, isAdmin, activeTab, showToast]);
+
+  useEffect(() => {
+    if (!userUid || !activeOperatorId || !isAdmin || !isFirebaseConfigured) {
+      setSettlements([]);
+      return undefined;
+    }
+    if (activeTab !== 'payroll') return undefined;
+
+    const unsubscribe = onSnapshot(
+      getColRef('settlements'),
+      (snap) =>
+        setSettlements(
+          snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+        ),
+      (err) => {
+        console.error('Error leyendo liquidaciones:', err);
+        showToast(
+          `${formatFirestoreError(err, 'Error sincronizando liquidaciones')} (liquidaciones)`,
+          'error'
+        );
+      }
+    );
+
+    return () => unsubscribe();
+  }, [userUid, activeOperatorId, isAdmin, activeTab, showToast]);
+
+  useEffect(() => {
+    if (!userUid || !activeOperatorId || !isAdmin || !isFirebaseConfigured) {
+      return undefined;
+    }
+    if (activeTab !== 'payroll' && activeTab !== 'schedules') return undefined;
+
+    const unsubscribe = onSnapshot(
+      getColRef('schedules'),
+      (snap) => setSchedules(snap.docs.map((d) => ({ id: d.id, ...d.data() }))),
+      (err) => {
+        console.error('Error leyendo malla de turnos:', err);
+        showToast(
+          `${formatFirestoreError(err, 'Error sincronizando malla de turnos')} (malla de turnos)`,
+          'error'
+        );
+      }
+    );
+
+    return () => unsubscribe();
+  }, [userUid, activeOperatorId, isAdmin, activeTab, showToast]);
+
+  // 3b. Suscripción independiente y acotada para historial de tiempos (activityLogs) solo cuando se abre la vista
+  useEffect(() => {
+    if (!userUid || !activeOperatorId || !isAdmin || !isFirebaseConfigured) {
       setActivityLogs([]);
       setActivityLogsPermissionDenied(false);
       return undefined;
     }
+    if (activeTab !== 'timehistory') return undefined;
 
     const unsubscribe = onSnapshot(
-      getColRef('activityLogs'),
+      query(getColRef('activityLogs'), orderBy('fecha', 'desc'), limit(400)),
       (snap) => {
         setActivityLogsPermissionDenied(false);
         setActivityLogs(
@@ -790,19 +839,19 @@ export default function App() {
     );
 
     return () => unsubscribe();
-  }, [user, activeOperator, isAdmin, activityLogsRetryTick, showToast]);
+  }, [userUid, activeOperatorId, isAdmin, activeTab, activityLogsRetryTick, showToast]);
 
-  // 3c. Suscripción independiente para Notas Rápidas de operación (resiliente si aún no se publican las nuevas firestore.rules)
+  // 3c. Suscripción independiente y acotada para Notas Rápidas de operación
   useEffect(() => {
-    if (!user || !activeOperator || !isFirebaseConfigured) {
+    if (!userUid || !activeOperatorId || !isFirebaseConfigured) {
       setQuickNotes([]);
       setQuickNotesPermissionDenied(false);
       return undefined;
     }
 
     const qNotes = isDomiciliario
-      ? query(getColRef('quickNotes'), where('creadoPorId', '==', user.uid))
-      : getColRef('quickNotes');
+      ? query(getColRef('quickNotes'), where('creadoPorId', '==', userUid), limit(100))
+      : query(getColRef('quickNotes'), orderBy('fecha', 'desc'), limit(200));
 
     const unsubscribe = onSnapshot(
       qNotes,
@@ -823,7 +872,7 @@ export default function App() {
     );
 
     return () => unsubscribe();
-  }, [user, activeOperator, isDomiciliario, quickNotesRetryTick]);
+  }, [userUid, activeOperatorId, isDomiciliario, quickNotesRetryTick]);
 
   // 3d. Reloj + Notificación automática al Administrador cuando la jornada 24h (8:00 a.m.) supera la meta mínima diaria
   useEffect(() => {
@@ -866,19 +915,51 @@ export default function App() {
   }, [isAdmin, activeOperator, movements, orders, goalClockTick, config?.metaVentasDiaria, showToast]);
 
   // Alerta recurrente cada 15 min por cada entrega pendiente desde su asignación hasta confirmar entrega
+  const DELIVERY_TIME_ALERTS_PREF_KEY = 'ferco_delivery_time_alerts_enabled_v1';
+  const [deliveryTimeAlertsEnabled, setDeliveryTimeAlertsEnabled] = useState(() => {
+    try {
+      if (typeof window !== 'undefined') {
+        const saved = window.localStorage.getItem(DELIVERY_TIME_ALERTS_PREF_KEY);
+        if (saved === 'false') return false;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    return true;
+  });
   const [deliveryAlertClockTick, setDeliveryAlertClockTick] = useState(0);
   const deliveryAlertNotifiedRef = useRef(null);
 
+  const handleToggleDeliveryTimeAlerts = useCallback(() => {
+    setDeliveryTimeAlertsEnabled((prev) => {
+      const next = !prev;
+      try {
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(DELIVERY_TIME_ALERTS_PREF_KEY, String(next));
+        }
+      } catch {
+        // Ignore storage restrictions
+      }
+      showToast(
+        next
+          ? 'Alertas de tiempo de entrega activadas (cada 15 min)'
+          : 'Alertas de tiempo de entrega desactivadas',
+        next ? 'success' : 'warning'
+      );
+      return next;
+    });
+  }, [showToast]);
+
   useEffect(() => {
-    if (!activeOperator) return undefined;
+    if (!activeOperator || !deliveryTimeAlertsEnabled) return undefined;
     const timer = setInterval(() => {
       setDeliveryAlertClockTick((t) => t + 1);
     }, 15000);
     return () => clearInterval(timer);
-  }, [activeOperator]);
+  }, [activeOperator, deliveryTimeAlertsEnabled]);
 
   const overduePendingAlerts = useMemo(() => {
-    if (!activeOperator) return [];
+    if (!activeOperator || !deliveryTimeAlertsEnabled) return [];
     const { overdueOrders } = collectDueDeliveryPendingAlerts(orders, {
       nowMs: Date.now(),
       notifiedMap: {},
@@ -887,10 +968,10 @@ export default function App() {
       operatorId: activeOperator.id
     });
     return overdueOrders;
-  }, [activeOperator, orders, isDomiciliario, deliveryAlertClockTick]);
+  }, [activeOperator, deliveryTimeAlertsEnabled, orders, isDomiciliario, deliveryAlertClockTick]);
 
   useEffect(() => {
-    if (!activeOperator || orders.length === 0) return;
+    if (!activeOperator || !deliveryTimeAlertsEnabled || orders.length === 0) return;
     const STORAGE_KEY = 'ferco_delivery_15m_alerts_v1';
     let notifiedMap = deliveryAlertNotifiedRef.current;
     if (!notifiedMap) {
@@ -951,7 +1032,7 @@ export default function App() {
         // Ignore storage restrictions
       }
     }
-  }, [activeOperator, orders, isDomiciliario, deliveryAlertClockTick, showToast]);
+  }, [activeOperator, deliveryTimeAlertsEnabled, orders, isDomiciliario, deliveryAlertClockTick, showToast]);
 
   const pendingQuickNotesCount = useMemo(
     () => quickNotes.filter((n) => n.estado !== 'PROCESADA').length,
@@ -972,19 +1053,28 @@ export default function App() {
   }, []);
 
   const handleBulkBridgeComplete = useCallback(async () => {
-    const ids = bulkBridgeState.noteIds || [];
-    if (!activeOperator || ids.length === 0) return;
+    const rawIds = bulkBridgeState.noteIds || [];
+    if (!activeOperator || rawIds.length === 0) return;
+    const pendingIdSet = new Set(
+      quickNotes.filter((n) => n.estado !== 'PROCESADA').map((n) => n.id)
+    );
+    const ids = rawIds.filter((id) => pendingIdSet.has(id));
+    if (ids.length === 0) return;
     const nowIso = new Date().toISOString();
-    await Promise.all(
-      ids.map((id) =>
-        updateDoc(getDocRef('quickNotes', id), {
+    try {
+      const batch = writeBatch(db);
+      ids.forEach((id) => {
+        batch.update(getDocRef('quickNotes', id), {
           estado: 'PROCESADA',
           procesadaAt: nowIso,
           procesadaPor: String(activeOperator.nombre || 'Operador').slice(0, 120)
-        }).catch((err) => console.warn('No se pudo marcar nota rápida procesada:', id, err))
-      )
-    );
-  }, [bulkBridgeState.noteIds, activeOperator]);
+        });
+      });
+      await batch.commit();
+    } catch (err) {
+      console.warn('No se pudieron marcar notas rápidas como procesadas:', err);
+    }
+  }, [bulkBridgeState.noteIds, activeOperator, quickNotes]);
 
   const shiftControls = useCourierShiftAndLocation({
     user,
@@ -1322,6 +1412,38 @@ export default function App() {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            onClick={handleToggleDeliveryTimeAlerts}
+            title={
+              deliveryTimeAlertsEnabled
+                ? 'Desactivar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
+                : 'Activar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
+            }
+            className={`w-full py-1.5 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-1.5 transition ${
+              deliveryTimeAlertsEnabled
+                ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/35 text-amber-200'
+                : 'bg-slate-800/70 hover:bg-slate-800 border-slate-600/50 text-slate-400'
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5 truncate">
+              {deliveryTimeAlertsEnabled ? (
+                <Bell className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+              ) : (
+                <BellOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+              )}
+              <span className="truncate">Alertas tiempo (15m)</span>
+            </span>
+            <span
+              className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
+                deliveryTimeAlertsEnabled
+                  ? 'bg-amber-400 text-slate-950'
+                  : 'bg-slate-700 text-slate-300'
+              }`}
+            >
+              {deliveryTimeAlertsEnabled ? 'ON' : 'OFF'}
+            </span>
+          </button>
           {notificationState === 'granted' && (
             <button
               type="button"
@@ -1365,6 +1487,31 @@ export default function App() {
               <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-slate-950 text-[9px] font-black flex items-center justify-center">
                 {pendingQuickNotesCount}
               </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={handleToggleDeliveryTimeAlerts}
+            title={
+              deliveryTimeAlertsEnabled
+                ? 'Alertas de tiempo de entrega activas (toca para desactivar)'
+                : 'Alertas de tiempo de entrega desactivadas (toca para activar)'
+            }
+            aria-label={
+              deliveryTimeAlertsEnabled
+                ? 'Desactivar alertas de tiempo de entrega'
+                : 'Activar alertas de tiempo de entrega'
+            }
+            className={`p-2 rounded-lg border transition ${
+              deliveryTimeAlertsEnabled
+                ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
+                : 'bg-slate-800/80 text-slate-400 border-slate-600/50'
+            }`}
+          >
+            {deliveryTimeAlertsEnabled ? (
+              <Clock className="w-4 h-4" />
+            ) : (
+              <BellOff className="w-4 h-4" />
             )}
           </button>
           {notificationState === 'granted' ? (
@@ -1462,6 +1609,33 @@ export default function App() {
               })}
             </div>
             <div className="pt-3 mt-3 border-t border-purple-500/15 space-y-2">
+              <button
+                type="button"
+                onClick={handleToggleDeliveryTimeAlerts}
+                className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 transition ${
+                  deliveryTimeAlertsEnabled
+                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
+                    : 'bg-slate-800/80 border-slate-600/50 text-slate-300'
+                }`}
+              >
+                <span className="inline-flex items-center gap-2">
+                  {deliveryTimeAlertsEnabled ? (
+                    <Bell className="w-4 h-4 text-amber-300" />
+                  ) : (
+                    <BellOff className="w-4 h-4 text-slate-400" />
+                  )}
+                  Alertas tiempo (15m)
+                </span>
+                <span
+                  className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                    deliveryTimeAlertsEnabled
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-slate-700 text-slate-300'
+                  }`}
+                >
+                  {deliveryTimeAlertsEnabled ? 'ACTIVO' : 'INACTIVO'}
+                </span>
+              </button>
               <p className="text-[11px] text-slate-400 flex items-center justify-between">
                 <span className="flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full bg-emerald-400" />
@@ -1638,15 +1812,24 @@ export default function App() {
                 </div>
               </div>
             </div>
-            {activeTab !== 'deliveries' && (
+            <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
               <button
                 type="button"
-                onClick={() => setActiveTab('deliveries')}
-                className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black shrink-0 self-start sm:self-center"
+                onClick={handleToggleDeliveryTimeAlerts}
+                className="px-3 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-amber-400/35 text-amber-200 text-xs font-bold inline-flex items-center gap-1.5 transition"
               >
-                Ver Entregas
+                <BellOff className="w-3.5 h-3.5" /> Desactivar alertas
               </button>
-            )}
+              {activeTab !== 'deliveries' && (
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('deliveries')}
+                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black"
+                >
+                  Ver Entregas
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -1709,6 +1892,8 @@ export default function App() {
             courierShifts={shifts}
             focusedOrderId={focusedOrderId}
             onConsumeFocusedOrder={() => setFocusedOrderId(null)}
+            deliveryTimeAlertsEnabled={deliveryTimeAlertsEnabled}
+            onToggleDeliveryTimeAlerts={handleToggleDeliveryTimeAlerts}
           />
         )}
 

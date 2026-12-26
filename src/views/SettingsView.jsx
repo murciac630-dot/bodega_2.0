@@ -132,6 +132,14 @@ export default function SettingsView({ config, activeOperator, showToast }) {
         radioCentroDespachoMetros: radio,
         inactividadMinutos: inact
       };
+      const hasSettingsChanges = Object.entries(nextPatch).some(
+        ([key, val]) => (config?.[key] ?? '') !== val
+      );
+      if (!hasSettingsChanges) {
+        showToast('No se detectaron cambios en la configuración', 'warning');
+        setSaving(false);
+        return;
+      }
       await setDoc(getDocRef('config', 'settings'), nextPatch, { merge: true });
       if (activeOperator) {
         logSystemActivity({

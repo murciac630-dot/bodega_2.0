@@ -557,6 +557,15 @@ export default function SchedulesView({
       const nowIso = new Date().toISOString();
       const operations = [];
 
+      const existingByDocId = new Map();
+      for (const sch of schedules) {
+        if (!sch) continue;
+        const key = sch.id || (sch.weekStart && sch.uid ? `${sch.weekStart}_${sch.uid}` : '');
+        if (key) existingByDocId.set(key, sch);
+      }
+
+      let skippedUnchanged = 0;
+
       for (const weekDraft of weeksToSave) {
         const weekEndKey = addDaysToDateKey(weekDraft.weekStart, 6);
         for (const row of Object.values(weekDraft.rows || {})) {
@@ -568,9 +577,28 @@ export default function SchedulesView({
             Boolean(weekDraft.incluyeLunesFestivo) ||
             !isRestOrEmptyScheduleValue(cleanDias.lunes) ||
             !isRestOrEmptyScheduleValue(cleanDias.martes);
+          const cleanNotas = String(row.notas || '').trim().slice(0, 500);
+          const docId = `${weekDraft.weekStart}_${row.uid}`;
+          const existing = existingByDocId.get(docId);
+
+          if (existing) {
+            const sameDias = WEEK_DAYS.every(
+              (d) => String(existing.dias?.[d.key] ?? '').trim() === cleanDias[d.key]
+            );
+            const sameRow =
+              sameDias &&
+              Boolean(existing.incluyeLunesFestivo) === holidayFlag &&
+              String(existing.notas || '').trim() === cleanNotas &&
+              String(existing.nombre || '') === String(row.nombre || '') &&
+              String(existing.rol || '') === String(row.rol || '');
+            if (sameRow) {
+              skippedUnchanged += 1;
+              continue;
+            }
+          }
 
           operations.push({
-            docId: `${weekDraft.weekStart}_${row.uid}`,
+            docId,
             payload: {
               weekStart: weekDraft.weekStart,
               weekEnd: weekEndKey,
@@ -579,7 +607,7 @@ export default function SchedulesView({
               nombre: row.nombre,
               rol: row.rol,
               dias: cleanDias,
-              notas: String(row.notas || '').trim().slice(0, 500),
+              notas: cleanNotas,
               updatedAt: nowIso,
               updatedBy: activeOperator.nombre
             }
@@ -588,7 +616,13 @@ export default function SchedulesView({
       }
 
       if (operations.length === 0) {
-        showToast('No hay colaboradores en esta semana para guardar', 'warning');
+        setPendingWeeksMap({});
+        showToast(
+          skippedUnchanged > 0
+            ? 'No hubo cambios nuevos en la malla (0 escrituras en Firestore)'
+            : 'No hay colaboradores en esta semana para guardar',
+          'warning'
+        );
         setSaving(false);
         return;
       }
@@ -610,8 +644,8 @@ export default function SchedulesView({
         categoria: 'HORARIOS',
         descripcion:
           weeksToSave.length === 1
-            ? `Malla de turnos actualizada (semana ${weeksToSave[0].weekStart}, ${operations.length} registros)`
-            : `Malla de turnos actualizada (${weeksToSave.length} semanas desde ${weeksToSave[0].weekStart}, ${operations.length} registros)`,
+            ? `Malla de turnos actualizada (semana ${weeksToSave[0].weekStart}, ${operations.length} registros modificados)`
+            : `Malla de turnos actualizada (${weeksToSave.length} semanas desde ${weeksToSave[0].weekStart}, ${operations.length} registros modificados)`,
         referenciaId: weeksToSave[0].weekStart,
         config,
         fecha: nowIso
@@ -620,8 +654,8 @@ export default function SchedulesView({
       setPendingWeeksMap({});
       showToast(
         weeksToSave.length === 1
-          ? `Malla de turnos (${formatScheduleWeekOptionLabel(weeksToSave[0].weekStart)}) publicada`
-          : `${weeksToSave.length} semanas de turnos publicadas correctamente`
+          ? `Malla de turnos (${formatScheduleWeekOptionLabel(weeksToSave[0].weekStart)}) publicada (${operations.length} ${operations.length === 1 ? 'cambio' : 'cambios'})`
+          : `${weeksToSave.length} semanas de turnos publicadas (${operations.length} cambios)`
       );
     } catch (err) {
       console.error(err);
