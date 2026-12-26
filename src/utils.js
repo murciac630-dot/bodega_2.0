@@ -5610,6 +5610,440 @@ export const computeOrderEditStockDelta = ({
   };
 };
 
+// =========================================================================
+// Rango semanal acumulado (Lunes -> Hoy en hora Bogotá UTC-5) para ahorro de cuota Firestore
+// =========================================================================
+const SHORT_WEEKDAY_LABELS = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
+const SHORT_MONTH_LABELS = ['ene', 'feb', 'mar', 'abr', 'may', 'jun', 'jul', 'ago', 'sep', 'oct', 'nov', 'dic'];
+
+export const formatShortBogotaDateKey = (dateKey) => {
+  if (!dateKey || typeof dateKey !== 'string') return '';
+  const dt = new Date(`${dateKey}T12:00:00Z`);
+  if (Number.isNaN(dt.getTime())) return dateKey;
+  const wd = SHORT_WEEKDAY_LABELS[dt.getUTCDay()] || '';
+  const day = dt.getUTCDate();
+  const mon = SHORT_MONTH_LABELS[dt.getUTCMonth()] || '';
+  return `${wd} ${day} ${mon}`;
+};
+
+export const getBogotaDateRangeIso = (startDateKey, endDateKey) => {
+  const safeStart = String(startDateKey || getBogotaDateKey()).slice(0, 10);
+  const safeEnd = String(endDateKey || safeStart).slice(0, 10);
+  const orderedStart = safeStart <= safeEnd ? safeStart : safeEnd;
+  const orderedEnd = safeStart <= safeEnd ? safeEnd : safeStart;
+  const startDt = new Date(`${orderedStart}T00:00:00.000-05:00`);
+  const endDt = new Date(`${orderedEnd}T23:59:59.999-05:00`);
+  return {
+    startDateKey: orderedStart,
+    endDateKey: orderedEnd,
+    startIso: Number.isNaN(startDt.getTime()) ? new Date().toISOString() : startDt.toISOString(),
+    endIso: Number.isNaN(endDt.getTime()) ? new Date().toISOString() : endDt.toISOString()
+  };
+};
+
+export const getMondayToTodayRange = (referenceDate = new Date()) => {
+  const startDateKey = getMondayOfWeek(referenceDate);
+  const endDateKey = getBogotaDateKey(referenceDate);
+  const iso = getBogotaDateRangeIso(startDateKey, endDateKey);
+  const startNoon = new Date(`${startDateKey}T12:00:00Z`).getTime();
+  const endNoon = new Date(`${endDateKey}T12:00:00Z`).getTime();
+  const dayCount =
+    Number.isFinite(startNoon) && Number.isFinite(endNoon)
+      ? Math.max(1, Math.round((endNoon - startNoon) / 86400000) + 1)
+      : 1;
+
+  return {
+    ...iso,
+    dayCount,
+    label:
+      startDateKey === endDateKey
+        ? `${formatShortBogotaDateKey(startDateKey)} (Hoy)`
+        : `${formatShortBogotaDateKey(startDateKey)} → ${formatShortBogotaDateKey(endDateKey)}`
+  };
+};
+
+export const getPreviousMondayWeekRange = (anchorStartDateKey) => {
+  const baseMonday = anchorStartDateKey || getMondayOfWeek(new Date());
+  const prevMonday = addDaysToDateKey(baseMonday, -7);
+  const prevSunday = addDaysToDateKey(baseMonday, -1);
+  const iso = getBogotaDateRangeIso(prevMonday, prevSunday);
+  return {
+    ...iso,
+    dayCount: 7,
+    label: `${formatShortBogotaDateKey(prevMonday)} → ${formatShortBogotaDateKey(prevSunday)}`
+  };
+};
+
+export const isDateKeyCoveredByRange = (dateKey, loadedRange) => {
+  if (!loadedRange || loadedRange.mode === 'ALL') return true;
+  if (!dateKey || !loadedRange.startDateKey || !loadedRange.endDateKey) return false;
+  return dateKey >= loadedRange.startDateKey && dateKey <= loadedRange.endDateKey;
+};
+
+export const mergeDocsByIdDesc = (primaryDocs = [], extraDocs = []) => {
+  const map = new Map();
+  for (const docItem of Array.isArray(extraDocs) ? extraDocs : []) {
+    if (docItem?.id) map.set(docItem.id, docItem);
+  }
+  for (const docItem of Array.isArray(primaryDocs) ? primaryDocs : []) {
+    if (docItem?.id) map.set(docItem.id, docItem);
+  }
+  return Array.from(map.values()).sort(compareByDateDesc);
+};
+
+// =========================================================================
+// Cierre y Arqueo de Caja Diario (por Medio de Pago + por Domiciliario y Despachador)
+// =========================================================================
+const isExplicitFiniteNumber = (val) =>
+  val !== null && val !== undefined && val !== '' && Number.isFinite(Number(val));
+
+const extractCashChannelSplit = (movement) => {
+  const monto = Math.round(Number(movement?.monto) || 0);
+  const hasExplicitDeltas =
+    isExplicitFiniteNumber(movement?.deltaEfectivo) ||
+    isExplicitFiniteNumber(movement?.deltaTransferencia) ||
+    isExplicitFiniteNumber(movement?.deltaDatafono);
+
+  if (hasExplicitDeltas) {
+    const efectivo = Math.round(Number(movement.deltaEfectivo) || 0);
+    const transferencia = Math.round(Number(movement.deltaTransferencia) || 0);
+    const datafono = Math.round(Number(movement.deltaDatafono) || 0);
+    const sumD = efectivo + transferencia + datafono;
+    if (sumD !== 0 || monto === 0) {
+      const otros = Math.abs(monto - sumD) > 0 ? monto - sumD : 0;
+      return { efectivo, transferencia, datafono, otros, total: efectivo + transferencia + datafono + otros };
+    }
+  }
+
+  const method = String(movement?.medioPago || '').trim();
+  if (method === 'Efectivo') {
+    return { efectivo: monto, transferencia: 0, datafono: 0, otros: 0, total: monto };
+  }
+  if (
+    method === 'Transferencia' ||
+    method === 'Nequi / Daviplata' ||
+    method === 'Otro medio digital'
+  ) {
+    return { efectivo: 0, transferencia: monto, datafono: 0, otros: 0, total: monto };
+  }
+  if (method === 'Datáfono') {
+    return { efectivo: 0, transferencia: 0, datafono: monto, otros: 0, total: monto };
+  }
+  return { efectivo: 0, transferencia: 0, datafono: 0, otros: monto, total: monto };
+};
+
+export const computeDailyCashCloseBreakdown = ({
+  movements = [],
+  orders = [],
+  dateKey = getBogotaDateKey()
+} = {}) => {
+  const targetKey = String(dateKey || getBogotaDateKey()).slice(0, 10);
+  const ordersById = new Map();
+  for (const o of Array.isArray(orders) ? orders : []) {
+    if (o?.id) ordersById.set(o.id, o);
+  }
+
+  const ingresos = { efectivo: 0, transferencia: 0, datafono: 0, otros: 0, total: 0 };
+  const egresos = { efectivo: 0, transferencia: 0, datafono: 0, otros: 0, total: 0 };
+  const anulaciones = { efectivo: 0, transferencia: 0, datafono: 0, otros: 0, total: 0 };
+
+  let creditoOtorgado = 0;
+  let saldoAFavorAplicado = 0;
+  let totalOrdersDay = 0;
+  let deliveredOrdersDay = 0;
+  let pendingOrdersDay = 0;
+  let movementsCount = 0;
+
+  const courierMap = new Map();
+  const dispatcherMap = new Map();
+
+  const ensureCourierRow = (key, nombre) => {
+    const cleanKey = key || `name:${nombre || 'Sin asignar'}`;
+    if (!courierMap.has(cleanKey)) {
+      courierMap.set(cleanKey, {
+        key: cleanKey,
+        nombre: nombre || 'Domiciliario',
+        efectivo: 0,
+        transferencia: 0,
+        datafono: 0,
+        otros: 0,
+        totalRecaudado: 0,
+        credito: 0,
+        entregasConfirmadas: 0,
+        entregasPendientes: 0,
+        valorPedidos: 0,
+        movimientosCount: 0
+      });
+    }
+    return courierMap.get(cleanKey);
+  };
+
+  const ensureDispatcherRow = (nombre, rol) => {
+    const cleanName = String(nombre || 'Bodega').trim() || 'Bodega';
+    const cleanRole = String(rol || 'Despachador').trim() || 'Despachador';
+    const key = cleanName.toLowerCase();
+    if (!dispatcherMap.has(key)) {
+      dispatcherMap.set(key, {
+        key,
+        nombre: cleanName,
+        rol: cleanRole,
+        ingresosEfectivo: 0,
+        ingresosTransferencia: 0,
+        ingresosDatafono: 0,
+        ingresosOtros: 0,
+        totalIngresos: 0,
+        egresosEfectivo: 0,
+        egresosTransferencia: 0,
+        egresosDatafono: 0,
+        egresosOtros: 0,
+        totalEgresos: 0,
+        netoEfectivo: 0,
+        netoTotal: 0,
+        despachosRegistrados: 0,
+        movimientosCount: 0
+      });
+    } else if (cleanRole === 'Administrador') {
+      dispatcherMap.get(key).rol = 'Administrador';
+    }
+    return dispatcherMap.get(key);
+  };
+
+  const addSplit = (target, split, sign = 1) => {
+    target.efectivo += sign * split.efectivo;
+    target.transferencia += sign * split.transferencia;
+    target.datafono += sign * split.datafono;
+    target.otros += sign * split.otros;
+    target.total += sign * split.total;
+  };
+
+  for (const m of Array.isArray(movements) ? movements : []) {
+    if (!m?.fecha) continue;
+    const mDateKey = getBogotaDateKey(new Date(m.fecha));
+    if (mDateKey !== targetKey) continue;
+
+    const tipo = String(m.tipo || '');
+    const isInflow =
+      tipo === 'VENTA' ||
+      (tipo === 'ABONO_CLIENTE' && m.medioPago !== 'Saldo a Favor') ||
+      tipo === 'SALDO_A_FAVOR' ||
+      tipo === 'AJUSTE_PEDIDO';
+    const isOutflow =
+      tipo === 'GASTO_OPERATIVO' || tipo === 'COMPRA_PROVEEDOR' || tipo === 'ABONO_PROVEEDOR';
+    const isAnnulment = tipo === 'ANULACION';
+
+    if (!isInflow && !isOutflow && !isAnnulment) continue;
+    movementsCount += 1;
+
+    const rawSplit = extractCashChannelSplit(m);
+
+    if (isOutflow) {
+      const absSplit = {
+        efectivo: Math.abs(rawSplit.efectivo),
+        transferencia: Math.abs(rawSplit.transferencia),
+        datafono: Math.abs(rawSplit.datafono),
+        otros: Math.abs(rawSplit.otros),
+        total: Math.abs(rawSplit.total)
+      };
+      addSplit(egresos, absSplit, 1);
+      const disp = ensureDispatcherRow(m.usuario, m.rol || 'Administrador');
+      disp.egresosEfectivo += absSplit.efectivo;
+      disp.egresosTransferencia += absSplit.transferencia;
+      disp.egresosDatafono += absSplit.datafono;
+      disp.egresosOtros += absSplit.otros;
+      disp.totalEgresos += absSplit.total;
+      disp.movimientosCount += 1;
+      continue;
+    }
+
+    const sign = isAnnulment ? -1 : 1;
+    if (isAnnulment) {
+      addSplit(anulaciones, rawSplit, 1);
+    }
+    addSplit(ingresos, rawSplit, sign);
+
+    const linkedOrder = m.referenciaId ? ordersById.get(m.referenciaId) : null;
+    const isCourierCollection =
+      m.rol === 'Domiciliario' ||
+      Boolean(
+        linkedOrder &&
+          linkedOrder.tipoEntrega === 'DOMICILIARIO' &&
+          linkedOrder.domiciliario &&
+          m.id !== linkedOrder.movimientoId &&
+          (tipo === 'VENTA' || tipo === 'SALDO_A_FAVOR' || tipo === 'AJUSTE_PEDIDO')
+      );
+
+    if (isCourierCollection) {
+      const courierId = linkedOrder?.domiciliarioId || `name:${m.usuario || 'Domiciliario'}`;
+      const courierName =
+        m.rol === 'Domiciliario'
+          ? m.usuario || linkedOrder?.domiciliario || 'Domiciliario'
+          : linkedOrder?.domiciliario || m.usuario || 'Domiciliario';
+      const cRow = ensureCourierRow(courierId, courierName);
+      cRow.efectivo += sign * rawSplit.efectivo;
+      cRow.transferencia += sign * rawSplit.transferencia;
+      cRow.datafono += sign * rawSplit.datafono;
+      cRow.otros += sign * rawSplit.otros;
+      cRow.totalRecaudado += sign * rawSplit.total;
+      cRow.movimientosCount += 1;
+    } else {
+      const disp = ensureDispatcherRow(m.usuario, m.rol || 'Despachador');
+      disp.ingresosEfectivo += sign * rawSplit.efectivo;
+      disp.ingresosTransferencia += sign * rawSplit.transferencia;
+      disp.ingresosDatafono += sign * rawSplit.datafono;
+      disp.ingresosOtros += sign * rawSplit.otros;
+      disp.totalIngresos += sign * rawSplit.total;
+      disp.movimientosCount += 1;
+    }
+  }
+
+  for (const o of Array.isArray(orders) ? orders : []) {
+    if (!o || o.estado === 'Anulado') continue;
+    const createdKey = o.fecha ? getBogotaDateKey(new Date(o.fecha)) : '';
+    const deliveredKey = o.fechaEntrega ? getBogotaDateKey(new Date(o.fechaEntrega)) : '';
+
+    if (createdKey === targetKey) {
+      totalOrdersDay += 1;
+      const pendingCredit = Math.max(0, Math.round(Number(o.saldoPendiente) || 0));
+      const appliedFavor = Math.max(0, Math.round(Number(o.saldoAFavorAplicado) || 0));
+      creditoOtorgado += pendingCredit;
+      saldoAFavorAplicado += appliedFavor;
+
+      if (o.despachador) {
+        const disp = ensureDispatcherRow(o.despachador, 'Despachador');
+        disp.despachosRegistrados += 1;
+      }
+
+      if (o.estado === 'Pendiente' || o.estado === 'En Ruta') {
+        pendingOrdersDay += 1;
+        if (o.tipoEntrega === 'DOMICILIARIO' && (o.domiciliarioId || o.domiciliario)) {
+          const cRow = ensureCourierRow(o.domiciliarioId || `name:${o.domiciliario}`, o.domiciliario);
+          cRow.entregasPendientes += 1;
+        }
+      }
+    }
+
+    if (o.estado === 'Entregado' && (deliveredKey === targetKey || (!deliveredKey && createdKey === targetKey))) {
+      deliveredOrdersDay += 1;
+      if (o.tipoEntrega === 'DOMICILIARIO' && (o.domiciliarioId || o.domiciliario)) {
+        const cRow = ensureCourierRow(o.domiciliarioId || `name:${o.domiciliario}`, o.domiciliario);
+        cRow.entregasConfirmadas += 1;
+        cRow.valorPedidos += Math.round(Number(o.total) || 0);
+        cRow.credito += Math.max(0, Math.round(Number(o.saldoPendiente) || 0));
+      }
+    }
+  }
+
+  const neto = {
+    efectivo: ingresos.efectivo - egresos.efectivo,
+    transferencia: ingresos.transferencia - egresos.transferencia,
+    datafono: ingresos.datafono - egresos.datafono,
+    otros: ingresos.otros - egresos.otros,
+    total: ingresos.total - egresos.total
+  };
+
+  const byCourier = Array.from(courierMap.values()).sort(
+    (a, b) => b.efectivo - a.efectivo || b.totalRecaudado - a.totalRecaudado
+  );
+
+  const byDispatcher = Array.from(dispatcherMap.values())
+    .map((row) => ({
+      ...row,
+      netoEfectivo: row.ingresosEfectivo - row.egresosEfectivo,
+      netoTotal: row.totalIngresos - row.totalEgresos
+    }))
+    .sort((a, b) => b.totalIngresos - a.totalIngresos || b.totalEgresos - a.totalEgresos);
+
+  return {
+    dateKey: targetKey,
+    dateLabel: formatShortBogotaDateKey(targetKey),
+    ingresos,
+    egresos,
+    anulaciones,
+    neto,
+    creditoOtorgado,
+    saldoAFavorAplicado,
+    totalOrdersDay,
+    deliveredOrdersDay,
+    pendingOrdersDay,
+    movementsCount,
+    byCourier,
+    byDispatcher
+  };
+};
+
+export const buildDailyCashCloseTextSummary = (
+  report,
+  {
+    nombreBodega = 'FERCO FARMA',
+    countedCash = null,
+    countedTransfer = null,
+    countedDatafono = null
+  } = {}
+) => {
+  if (!report) return '';
+  const lines = [
+    `*CIERRE Y ARQUEO DE CAJA · ${nombreBodega}*`,
+    `Fecha: ${report.dateLabel} (${report.dateKey})`,
+    `Pedidos del día: ${report.totalOrdersDay} (${report.deliveredOrdersDay} entregados, ${report.pendingOrdersDay} pendientes)`,
+    '',
+    '*1. RESUMEN POR MEDIO DE PAGO*',
+    `• Efectivo: Ingresos ${formatCOP(report.ingresos.efectivo)} | Egresos -${formatCOP(report.egresos.efectivo)} | Neto ${formatCOP(report.neto.efectivo)}`,
+    `• Transferencia: Ingresos ${formatCOP(report.ingresos.transferencia)} | Egresos -${formatCOP(report.egresos.transferencia)} | Neto ${formatCOP(report.neto.transferencia)}`,
+    `• Datáfono: Ingresos ${formatCOP(report.ingresos.datafono)} | Egresos -${formatCOP(report.egresos.datafono)} | Neto ${formatCOP(report.neto.datafono)}`,
+    `• TOTAL RECAUDADO: ${formatCOP(report.ingresos.total)} | EGRESOS: -${formatCOP(report.egresos.total)} | NETO CAJA: ${formatCOP(report.neto.total)}`
+  ];
+
+  if (report.creditoOtorgado > 0 || report.saldoAFavorAplicado > 0) {
+    lines.push(
+      `• Informativo: Crédito otorgado ${formatCOP(report.creditoOtorgado)} | Saldo a favor aplicado ${formatCOP(report.saldoAFavorAplicado)}`
+    );
+  }
+
+  const hasCount =
+    countedCash !== null || countedTransfer !== null || countedDatafono !== null;
+  if (hasCount) {
+    lines.push('', '*2. ARQUEO FÍSICO VS SISTEMA*');
+    if (countedCash !== null) {
+      const diff = Math.round(countedCash) - report.neto.efectivo;
+      lines.push(
+        `• Efectivo contado: ${formatCOP(countedCash)} (Dif: ${diff >= 0 ? '+' : ''}${formatCOP(diff)})`
+      );
+    }
+    if (countedTransfer !== null) {
+      const diff = Math.round(countedTransfer) - report.neto.transferencia;
+      lines.push(
+        `• Transferencia verificada: ${formatCOP(countedTransfer)} (Dif: ${diff >= 0 ? '+' : ''}${formatCOP(diff)})`
+      );
+    }
+    if (countedDatafono !== null) {
+      const diff = Math.round(countedDatafono) - report.neto.datafono;
+      lines.push(
+        `• Datáfono verificado: ${formatCOP(countedDatafono)} (Dif: ${diff >= 0 ? '+' : ''}${formatCOP(diff)})`
+      );
+    }
+  }
+
+  if (report.byCourier.length > 0) {
+    lines.push('', '*3. RECAUDO POR DOMICILIARIO*');
+    report.byCourier.forEach((c) => {
+      lines.push(
+        `• ${c.nombre}: Efec ${formatCOP(c.efectivo)} | Transf ${formatCOP(c.transferencia)} | Datáf ${formatCOP(c.datafono)} | Total ${formatCOP(c.totalRecaudado)} (${c.entregasConfirmadas} ent.)`
+      );
+    });
+  }
+
+  if (report.byDispatcher.length > 0) {
+    lines.push('', '*4. MOVIMIENTO POR DESPACHADOR / BODEGA*');
+    report.byDispatcher.forEach((d) => {
+      lines.push(
+        `• ${d.nombre} (${d.rol}): Ing ${formatCOP(d.totalIngresos)} (Efec ${formatCOP(d.ingresosEfectivo)}) | Egr -${formatCOP(d.totalEgresos)} | Neto ${formatCOP(d.netoTotal)}`
+      );
+    });
+  }
+
+  return lines.join('\n');
+};
+
 
 
 

@@ -5,7 +5,7 @@ import {
   signInWithEmailAndPassword,
   signOut
 } from 'firebase/auth';
-import { limit, onSnapshot, orderBy, query, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { getDocs, limit, onSnapshot, orderBy, query, updateDoc, where, writeBatch } from 'firebase/firestore';
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -50,9 +50,14 @@ import {
   formatCOP,
   formatDateTime,
   formatFirestoreError,
+  formatShortBogotaDateKey,
+  getBogotaDateRangeIso,
+  getMondayToTodayRange,
+  getPreviousMondayWeekRange,
   getUserAssignedRoles,
   isOrderAssignedToCourier,
-  isWithinPeriod
+  isWithinPeriod,
+  mergeDocsByIdDesc
 } from './utils';
 import { captureCurrentPosition, logSystemActivity } from './utils/activityLog';
 import {
@@ -74,6 +79,7 @@ import { useInactivityLogout } from './hooks/useInactivityLogout';
 import { FercoLogo, Toast, ViewErrorBoundary } from './components/ui';
 import QuickNotesModal from './components/QuickNotesModal';
 import BulkDispatchImportModal from './components/BulkDispatchImportModal';
+import HistoryScopeBar from './components/HistoryScopeBar';
 import LoginScreen from './views/LoginScreen';
 import DispatchPOSView from './views/DispatchPOSView';
 import DeliveriesView from './views/DeliveriesView';
@@ -124,11 +130,36 @@ export default function App() {
   const [products, setProducts] = useState([]);
   const [clients, setClients] = useState([]);
   const [suppliers, setSuppliers] = useState([]);
-  const [orders, setOrders] = useState([]);
-  const [movements, setMovements] = useState([]);
+  const [liveWeekOrders, setLiveWeekOrders] = useState([]);
+  const [liveActiveOrders, setLiveActiveOrders] = useState([]);
+  const [extraHistoricalOrders, setExtraHistoricalOrders] = useState([]);
+  const [liveWeekMovements, setLiveWeekMovements] = useState([]);
+  const [extraHistoricalMovements, setExtraHistoricalMovements] = useState([]);
   const [courierLocations, setCourierLocations] = useState([]);
-  const [shifts, setShifts] = useState([]);
+  const [liveWeekShifts, setLiveWeekShifts] = useState([]);
+  const [liveActiveShifts, setLiveActiveShifts] = useState([]);
+  const [extraHistoricalShifts, setExtraHistoricalShifts] = useState([]);
   const [settlements, setSettlements] = useState([]);
+
+  const initialWeekRange = useMemo(() => getMondayToTodayRange(), []);
+  const [historyScope, setHistoryScope] = useState(() => ({
+    mode: 'WEEK',
+    ...initialWeekRange
+  }));
+  const [historyLoading, setHistoryLoading] = useState(false);
+
+  const orders = useMemo(
+    () => mergeDocsByIdDesc([...liveWeekOrders, ...liveActiveOrders], extraHistoricalOrders),
+    [liveWeekOrders, liveActiveOrders, extraHistoricalOrders]
+  );
+  const movements = useMemo(
+    () => mergeDocsByIdDesc(liveWeekMovements, extraHistoricalMovements),
+    [liveWeekMovements, extraHistoricalMovements]
+  );
+  const shifts = useMemo(
+    () => mergeDocsByIdDesc([...liveWeekShifts, ...liveActiveShifts], extraHistoricalShifts),
+    [liveWeekShifts, liveActiveShifts, extraHistoricalShifts]
+  );
   const [schedules, setSchedules] = useState([]);
   const [quickNotes, setQuickNotes] = useState([]);
   const [quickNotesOpen, setQuickNotesOpen] = useState(false);
@@ -351,25 +382,37 @@ export default function App() {
     };
   }, [activeOperator, config]);
 
-  // 3. Suscripciones en tiempo real según el rol autorizado en Firestore
+  // 3. Suscripciones en tiempo real acotadas desde el lunes de la semana en curso (ahorra cuota Firestore)
   useEffect(() => {
     if (!userUid || !activeOperatorId || !isFirebaseConfigured) {
       setStaffList([]);
       setProducts([]);
       setClients([]);
       setSuppliers([]);
-      setOrders([]);
-      setMovements([]);
+      setLiveWeekOrders([]);
+      setLiveActiveOrders([]);
+      setExtraHistoricalOrders([]);
+      setLiveWeekMovements([]);
+      setExtraHistoricalMovements([]);
       setCourierLocations([]);
-      setShifts([]);
+      setLiveWeekShifts([]);
+      setLiveActiveShifts([]);
+      setExtraHistoricalShifts([]);
       setSettlements([]);
       setSchedules([]);
+      setHistoryScope({ mode: 'WEEK', ...getMondayToTodayRange() });
       knownCourierOrdersRef.current = null;
       knownStaffOrdersRef.current = null;
       knownSchedulesRef.current = null;
       knownAdminShiftsRef.current = null;
       return undefined;
     }
+
+    const weekRange = getMondayToTodayRange();
+    setExtraHistoricalOrders([]);
+    setExtraHistoricalMovements([]);
+    setExtraHistoricalShifts([]);
+    setHistoryScope({ mode: 'WEEK', ...weekRange });
 
     const unsubs = [];
     const onErr = (name) => (err) => {
@@ -431,7 +474,9 @@ export default function App() {
     }
 
     if (isDomiciliario) {
-      setOrders([]);
+      setLiveWeekOrders([]);
+      setLiveActiveOrders([]);
+      setLiveActiveShifts([]);
       knownCourierOrdersRef.current = null;
       knownSchedulesRef.current = null;
       unsubs.push(
@@ -491,7 +536,7 @@ export default function App() {
               }
             }
             knownCourierOrdersRef.current = nextMap;
-            setOrders(assigned);
+            setLiveWeekOrders(assigned);
           },
           onErr('entregas asignadas')
         )
@@ -500,7 +545,7 @@ export default function App() {
         onSnapshot(
           query(getColRef('shifts'), where('domiciliarioId', '==', userUid)),
           (snap) =>
-            setShifts(
+            setLiveWeekShifts(
               snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
             ),
           onErr('turnos')
@@ -528,80 +573,108 @@ export default function App() {
       );
     } else {
       knownStaffOrdersRef.current = null;
+      let weekOrdersReady = false;
+      let activeOrdersReady = false;
+      let latestWeekOrders = [];
+      let latestActiveOrders = [];
+
+      const evaluateStaffOrderNotifications = () => {
+        if (!weekOrdersReady || !activeOrdersReady) return;
+        const list = mergeDocsByIdDesc(latestWeekOrders, latestActiveOrders);
+        const prevMap = knownStaffOrdersRef.current;
+        const nextMap = new Map();
+        for (const order of list) {
+          nextMap.set(order.id, {
+            estado: order.estado,
+            novedadPendiente: Boolean(order.novedadPendiente),
+            excedenteSaldoAFavor: Number(order.excedenteSaldoAFavor) || 0,
+            ultimaEdicionAt: order.ultimaEdicionAt || null,
+            soporteCargadoEnBodega: Boolean(order.soporteCargadoEnBodega)
+          });
+          if (!prevMap) continue;
+          const prev = prevMap.get(order.id);
+          if (order.ultimoCambioPorId === userUid) continue;
+
+          if (!prev) {
+            if (order.despachadorId !== userUid) {
+              notifyStaffOrderUpdate(order, 'NUEVO_DESPACHO');
+              showToast(
+                `📦 Nuevo despacho ${order.consecutivo} (${order.clienteNombre}) por ${order.despachador || 'Bodega'}`
+              );
+            }
+            continue;
+          }
+
+          if (order.novedadPendiente && !prev.novedadPendiente) {
+            notifyStaffOrderUpdate(order, 'NOVEDAD');
+            showToast(
+              `⚠️ Novedad en ${order.consecutivo} (${order.clienteNombre}). Revisa Entregas.`,
+              'warning'
+            );
+          } else if (
+            (Number(order.excedenteSaldoAFavor) || 0) > prev.excedenteSaldoAFavor &&
+            order.estado === 'Entregado'
+          ) {
+            notifyStaffOrderUpdate(order, 'SALDO_A_FAVOR');
+            showToast(
+              `Entrega ${order.consecutivo}: +${formatCOP(order.excedenteSaldoAFavor)} en saldo a favor de ${order.clienteNombre}`
+            );
+          } else if (order.estado !== prev.estado && order.estado === 'Entregado') {
+            notifyStaffOrderUpdate(order, 'ENTREGADO');
+            showToast(
+              `✅ Pedido Entregado: ${order.consecutivo} (${order.clienteNombre}) · ${order.domiciliario || 'Entrega'}`
+            );
+          } else if (order.estado !== prev.estado && order.estado === 'Anulado') {
+            notifyStaffOrderUpdate(order, 'ANULADO');
+            showToast(
+              `⛔ Pedido ${order.consecutivo} anulado por ${order.anuladoPor || 'Administrador'}`,
+              'warning'
+            );
+          } else if (order.soporteCargadoEnBodega && !prev.soporteCargadoEnBodega) {
+            notifyStaffOrderUpdate(order, 'SOPORTE_BODEGA');
+            showToast(`🧾 Soporte de transferencia cargado en ${order.consecutivo}`);
+          } else if (order.ultimaEdicionAt && order.ultimaEdicionAt !== prev.ultimaEdicionAt) {
+            notifyStaffOrderUpdate(order, 'EDITADO');
+            showToast(`✏️ Despacho ${order.consecutivo} fue editado por ${order.ultimaEdicionPor || 'Bodega'}`);
+          } else if (order.estado !== prev.estado) {
+            notifyStaffOrderUpdate(order, 'ESTADO');
+            showToast(
+              `Pedido ${order.consecutivo} cambió a ${order.estado} (${order.domiciliario || 'Entrega'})`
+            );
+          }
+        }
+        knownStaffOrdersRef.current = nextMap;
+      };
+
+      // Listener 1: Pedidos acumulados desde el lunes de la semana en curso (índice simple automático en fecha)
       unsubs.push(
         onSnapshot(
-          getColRef('orders'),
+          query(getColRef('orders'), where('fecha', '>=', weekRange.startIso)),
           (snap) => {
-            const list = snap.docs
+            latestWeekOrders = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
-
-            const prevMap = knownStaffOrdersRef.current;
-            const nextMap = new Map();
-            for (const order of list) {
-              nextMap.set(order.id, {
-                estado: order.estado,
-                novedadPendiente: Boolean(order.novedadPendiente),
-                excedenteSaldoAFavor: Number(order.excedenteSaldoAFavor) || 0,
-                ultimaEdicionAt: order.ultimaEdicionAt || null,
-                soporteCargadoEnBodega: Boolean(order.soporteCargadoEnBodega)
-              });
-              if (!prevMap) continue;
-              const prev = prevMap.get(order.id);
-              if (order.ultimoCambioPorId === userUid) continue;
-
-              if (!prev) {
-                if (order.despachadorId !== userUid) {
-                  notifyStaffOrderUpdate(order, 'NUEVO_DESPACHO');
-                  showToast(
-                    `📦 Nuevo despacho ${order.consecutivo} (${order.clienteNombre}) por ${order.despachador || 'Bodega'}`
-                  );
-                }
-                continue;
-              }
-
-              if (order.novedadPendiente && !prev.novedadPendiente) {
-                notifyStaffOrderUpdate(order, 'NOVEDAD');
-                showToast(
-                  `⚠️ Novedad en ${order.consecutivo} (${order.clienteNombre}). Revisa Entregas.`,
-                  'warning'
-                );
-              } else if (
-                (Number(order.excedenteSaldoAFavor) || 0) > prev.excedenteSaldoAFavor &&
-                order.estado === 'Entregado'
-              ) {
-                notifyStaffOrderUpdate(order, 'SALDO_A_FAVOR');
-                showToast(
-                  `Entrega ${order.consecutivo}: +${formatCOP(order.excedenteSaldoAFavor)} en saldo a favor de ${order.clienteNombre}`
-                );
-              } else if (order.estado !== prev.estado && order.estado === 'Entregado') {
-                notifyStaffOrderUpdate(order, 'ENTREGADO');
-                showToast(
-                  `✅ Pedido Entregado: ${order.consecutivo} (${order.clienteNombre}) · ${order.domiciliario || 'Entrega'}`
-                );
-              } else if (order.estado !== prev.estado && order.estado === 'Anulado') {
-                notifyStaffOrderUpdate(order, 'ANULADO');
-                showToast(
-                  `⛔ Pedido ${order.consecutivo} anulado por ${order.anuladoPor || 'Administrador'}`,
-                  'warning'
-                );
-              } else if (order.soporteCargadoEnBodega && !prev.soporteCargadoEnBodega) {
-                notifyStaffOrderUpdate(order, 'SOPORTE_BODEGA');
-                showToast(`🧾 Soporte de transferencia cargado en ${order.consecutivo}`);
-              } else if (order.ultimaEdicionAt && order.ultimaEdicionAt !== prev.ultimaEdicionAt) {
-                notifyStaffOrderUpdate(order, 'EDITADO');
-                showToast(`✏️ Despacho ${order.consecutivo} fue editado por ${order.ultimaEdicionPor || 'Bodega'}`);
-              } else if (order.estado !== prev.estado) {
-                notifyStaffOrderUpdate(order, 'ESTADO');
-                showToast(
-                  `Pedido ${order.consecutivo} cambió a ${order.estado} (${order.domiciliario || 'Entrega'})`
-                );
-              }
-            }
-            knownStaffOrdersRef.current = nextMap;
-            setOrders(list);
+            weekOrdersReady = true;
+            setLiveWeekOrders(latestWeekOrders);
+            evaluateStaffOrderNotifications();
           },
-          onErr('pedidos')
+          onErr('pedidos semana en curso')
+        )
+      );
+
+      // Listener 2: Pedidos activos arrastrados (Pendiente / En Ruta) de días previos para no perder entregas abiertas el lunes
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('orders'), where('estado', 'in', ['Pendiente', 'En Ruta'])),
+          (snap) => {
+            latestActiveOrders = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort(compareByDateDesc);
+            activeOrdersReady = true;
+            setLiveActiveOrders(latestActiveOrders);
+            evaluateStaffOrderNotifications();
+          },
+          onErr('pedidos activos')
         )
       );
     }
@@ -635,11 +708,11 @@ export default function App() {
             const list = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
-            setMovements(list);
+            setLiveWeekMovements(list);
           },
           (err) => {
             if (err?.code === 'permission-denied') {
-              setMovements([]);
+              setLiveWeekMovements([]);
               return;
             }
             onErr('gastos operativos')(err);
@@ -650,16 +723,19 @@ export default function App() {
         onSnapshot(
           query(getColRef('shifts'), where('domiciliarioId', '==', userUid)),
           (snap) =>
-            setShifts(snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)),
+            setLiveWeekShifts(
+              snap.docs.map((d) => ({ id: d.id, ...d.data() })).sort(compareByDateDesc)
+            ),
           (err) => {
             if (err?.code === 'permission-denied') {
-              setShifts([]);
+              setLiveWeekShifts([]);
               return;
             }
             onErr('mis turnos')(err);
           }
         )
       );
+      setLiveActiveShifts([]);
     }
 
     if (isAdmin || isDespachador) {
@@ -681,6 +757,31 @@ export default function App() {
 
     if (isAdmin) {
       knownAdminShiftsRef.current = null;
+      let weekShiftsReady = false;
+      let activeShiftsReady = false;
+      let latestWeekShifts = [];
+      let latestActiveShifts = [];
+
+      const evaluateAdminShiftNotifications = () => {
+        if (!weekShiftsReady || !activeShiftsReady) return;
+        const list = mergeDocsByIdDesc(latestWeekShifts, latestActiveShifts);
+        const prevMap = knownAdminShiftsRef.current;
+        const nextMap = new Map();
+        for (const sh of list) {
+          nextMap.set(sh.id, sh.estado);
+          if (!prevMap) continue;
+          const prevStatus = prevMap.get(sh.id);
+          if (!prevStatus && sh.estado === 'ACTIVO') {
+            notifyCourierShiftEvent(sh, 'INICIO_TURNO');
+            showToast(`🟢 ${sh.domiciliarioNombre} inició turno`);
+          } else if (prevStatus === 'ACTIVO' && sh.estado === 'FINALIZADO') {
+            notifyCourierShiftEvent(sh, 'FIN_TURNO');
+            showToast(`🔴 ${sh.domiciliarioNombre} finalizó turno`);
+          }
+        }
+        knownAdminShiftsRef.current = nextMap;
+      };
+
       unsubs.push(
         onSnapshot(
           getColRef('suppliers'),
@@ -688,55 +789,200 @@ export default function App() {
           onErr('proveedores')
         )
       );
+      // Movimientos acumulados desde el lunes de la semana en curso (índice simple en fecha)
       unsubs.push(
         onSnapshot(
-          getColRef('movements'),
+          query(getColRef('movements'), where('fecha', '>=', weekRange.startIso)),
           (snap) => {
             const list = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
-            setMovements(list);
+            setLiveWeekMovements(list);
           },
-          onErr('movimientos')
+          onErr('movimientos semana en curso')
+        )
+      );
+      // Turnos desde el lunes + turnos actualmente activos arrastrados de la noche anterior
+      unsubs.push(
+        onSnapshot(
+          query(getColRef('shifts'), where('inicioAt', '>=', weekRange.startIso)),
+          (snap) => {
+            latestWeekShifts = snap.docs
+              .map((d) => ({ id: d.id, ...d.data() }))
+              .sort(compareByDateDesc);
+            weekShiftsReady = true;
+            setLiveWeekShifts(latestWeekShifts);
+            evaluateAdminShiftNotifications();
+          },
+          onErr('turnos semana en curso')
         )
       );
       unsubs.push(
         onSnapshot(
-          getColRef('shifts'),
+          query(getColRef('shifts'), where('estado', '==', 'ACTIVO')),
           (snap) => {
-            const list = snap.docs
+            latestActiveShifts = snap.docs
               .map((d) => ({ id: d.id, ...d.data() }))
               .sort(compareByDateDesc);
-            const prevMap = knownAdminShiftsRef.current;
-            const nextMap = new Map();
-            for (const sh of list) {
-              nextMap.set(sh.id, sh.estado);
-              if (!prevMap) continue;
-              const prevStatus = prevMap.get(sh.id);
-              if (!prevStatus && sh.estado === 'ACTIVO') {
-                notifyCourierShiftEvent(sh, 'INICIO_TURNO');
-                showToast(`🟢 ${sh.domiciliarioNombre} inició turno`);
-              } else if (prevStatus === 'ACTIVO' && sh.estado === 'FINALIZADO') {
-                notifyCourierShiftEvent(sh, 'FIN_TURNO');
-                showToast(`🔴 ${sh.domiciliarioNombre} finalizó turno`);
-              }
-            }
-            knownAdminShiftsRef.current = nextMap;
-            setShifts(list);
+            activeShiftsReady = true;
+            setLiveActiveShifts(latestActiveShifts);
+            evaluateAdminShiftNotifications();
           },
-          onErr('turnos')
+          onErr('turnos activos')
         )
       );
     } else {
       setSuppliers([]);
-      if (!isDespachador) setMovements([]);
+      if (!isDespachador) setLiveWeekMovements([]);
       setCourierLocations([]);
       setSettlements([]);
-      if (!isDomiciliario && !isDespachador) setShifts([]);
+      if (!isDomiciliario && !isDespachador) {
+        setLiveWeekShifts([]);
+        setLiveActiveShifts([]);
+      }
     }
 
     return () => unsubs.forEach((unsubscribe) => unsubscribe());
   }, [userUid, activeOperatorId, isAdmin, isDespachador, isDomiciliario, showToast]);
+
+  // 3a-0. Consulta manual bajo demanda (una sola lectura getDocs, sin dejar listeners abiertos en semanas pasadas)
+  const handleLoadCustomHistoryRange = useCallback(
+    async (fromDateKey, toDateKey) => {
+      if (!userUid || !activeOperatorId || (!isAdmin && !isDespachador) || !isFirebaseConfigured) {
+        return;
+      }
+      const range = getBogotaDateRangeIso(fromDateKey, toDateKey);
+      setHistoryLoading(true);
+      try {
+        const tasks = [
+          getDocs(
+            query(
+              getColRef('orders'),
+              where('fecha', '>=', range.startIso),
+              where('fecha', '<=', range.endIso)
+            )
+          )
+        ];
+        if (isAdmin) {
+          tasks.push(
+            getDocs(
+              query(
+                getColRef('movements'),
+                where('fecha', '>=', range.startIso),
+                where('fecha', '<=', range.endIso)
+              )
+            )
+          );
+          tasks.push(
+            getDocs(
+              query(
+                getColRef('shifts'),
+                where('inicioAt', '>=', range.startIso),
+                where('inicioAt', '<=', range.endIso)
+              )
+            )
+          );
+        }
+
+        const results = await Promise.all(tasks);
+        const fetchedOrders = results[0].docs.map((d) => ({ id: d.id, ...d.data() }));
+        setExtraHistoricalOrders((prev) => mergeDocsByIdDesc(fetchedOrders, prev));
+
+        let fetchedMovsCount = 0;
+        if (isAdmin && results[1]) {
+          const fetchedMovs = results[1].docs.map((d) => ({ id: d.id, ...d.data() }));
+          fetchedMovsCount = fetchedMovs.length;
+          setExtraHistoricalMovements((prev) => mergeDocsByIdDesc(fetchedMovs, prev));
+        }
+        if (isAdmin && results[2]) {
+          const fetchedShifts = results[2].docs.map((d) => ({ id: d.id, ...d.data() }));
+          setExtraHistoricalShifts((prev) => mergeDocsByIdDesc(fetchedShifts, prev));
+        }
+
+        setHistoryScope((prev) => {
+          if (prev?.mode === 'ALL') return prev;
+          const mergedStart =
+            prev?.startDateKey && prev.startDateKey < range.startDateKey
+              ? prev.startDateKey
+              : range.startDateKey;
+          const mergedEnd =
+            prev?.endDateKey && prev.endDateKey > range.endDateKey
+              ? prev.endDateKey
+              : range.endDateKey;
+          const label =
+            mergedStart === mergedEnd
+              ? formatShortBogotaDateKey(mergedStart)
+              : `${formatShortBogotaDateKey(mergedStart)} → ${formatShortBogotaDateKey(mergedEnd)}`;
+          return {
+            mode: 'RANGE',
+            ...getBogotaDateRangeIso(mergedStart, mergedEnd),
+            label
+          };
+        });
+        setPeriodFilter('ALL');
+        showToast(
+          isAdmin
+            ? `Historial consultado (${range.startDateKey} a ${range.endDateKey}): ${fetchedOrders.length} pedidos y ${fetchedMovsCount} movimientos`
+            : `Historial consultado (${range.startDateKey} a ${range.endDateKey}): ${fetchedOrders.length} pedidos`
+        );
+      } catch (err) {
+        console.error('Error consultando historial bajo demanda:', err);
+        showToast(formatFirestoreError(err, 'No fue posible consultar ese rango de fechas'), 'error');
+      } finally {
+        setHistoryLoading(false);
+      }
+    },
+    [userUid, activeOperatorId, isAdmin, isDespachador, showToast]
+  );
+
+  const handleLoadPreviousWeek = useCallback(() => {
+    const prevWeek = getPreviousMondayWeekRange(historyScope?.startDateKey);
+    handleLoadCustomHistoryRange(prevWeek.startDateKey, prevWeek.endDateKey);
+  }, [historyScope?.startDateKey, handleLoadCustomHistoryRange]);
+
+  const handleLoadAllHistory = useCallback(async () => {
+    if (!userUid || !activeOperatorId || !isAdmin || !isFirebaseConfigured) return;
+    setHistoryLoading(true);
+    try {
+      const [ordersSnap, movsSnap, shiftsSnap] = await Promise.all([
+        getDocs(getColRef('orders')),
+        getDocs(getColRef('movements')),
+        getDocs(getColRef('shifts'))
+      ]);
+      const allOrders = ordersSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const allMovs = movsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      const allShifts = shiftsSnap.docs.map((d) => ({ id: d.id, ...d.data() }));
+
+      setExtraHistoricalOrders(allOrders);
+      setExtraHistoricalMovements(allMovs);
+      setExtraHistoricalShifts(allShifts);
+      setHistoryScope({
+        mode: 'ALL',
+        startDateKey: null,
+        endDateKey: getMondayToTodayRange().endDateKey,
+        label: 'Historial completo acumulado'
+      });
+      setPeriodFilter('ALL');
+      showToast(
+        `Historial completo cargado: ${allOrders.length} pedidos y ${allMovs.length} movimientos`
+      );
+    } catch (err) {
+      console.error('Error cargando historial completo:', err);
+      showToast(formatFirestoreError(err, 'No fue posible cargar el historial completo'), 'error');
+    } finally {
+      setHistoryLoading(false);
+    }
+  }, [userUid, activeOperatorId, isAdmin, showToast]);
+
+  const handleResetToCurrentWeek = useCallback(() => {
+    const freshWeek = getMondayToTodayRange();
+    setExtraHistoricalOrders([]);
+    setExtraHistoricalMovements([]);
+    setExtraHistoricalShifts([]);
+    setHistoryScope({ mode: 'WEEK', ...freshWeek });
+    setPeriodFilter('7D');
+    showToast(`Vista restablecida a semana en curso (${freshWeek.label})`);
+  }, [showToast]);
 
   // 3a. Suscripciones bajo demanda por pestaña para Administrador (ahorra cuota diaria de lecturas Firestore)
   useEffect(() => {
@@ -1833,6 +2079,20 @@ export default function App() {
           </div>
         )}
 
+        {(isAdmin || isDespachador) && (
+          <HistoryScopeBar
+            historyScope={historyScope}
+            historyLoading={historyLoading}
+            isAdmin={isAdmin}
+            ordersCount={orders.length}
+            movementsCount={movements.length}
+            onLoadPreviousWeek={handleLoadPreviousWeek}
+            onLoadCustomRange={handleLoadCustomHistoryRange}
+            onLoadAllHistory={handleLoadAllHistory}
+            onResetToCurrentWeek={handleResetToCurrentWeek}
+          />
+        )}
+
         {activeTab === 'dashboard' && isAdmin && (
           <ViewErrorBoundary viewName="Dashboard">
             <Suspense
@@ -1941,10 +2201,15 @@ export default function App() {
             kpis={kpis}
             config={config}
             movements={movements}
+            orders={orders}
             suppliers={suppliers}
             periodFilter={periodFilter}
             setPeriodFilter={setPeriodFilter}
             activeOperator={activeOperator}
+            historyScope={historyScope}
+            historyLoading={historyLoading}
+            onLoadDateRange={handleLoadCustomHistoryRange}
+            onLoadAllHistory={handleLoadAllHistory}
             showToast={showToast}
           />
         )}

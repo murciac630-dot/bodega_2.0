@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Building2, Edit3, Package, Trash2, TrendingUp, Wallet } from 'lucide-react';
+import { Building2, Database, Edit3, Package, RefreshCw, Trash2, TrendingUp, Wallet } from 'lucide-react';
 import { addDoc, deleteDoc, doc, runTransaction } from 'firebase/firestore';
+import DailyCashCloseSection from '../components/DailyCashCloseSection';
 import EditMovementModal from '../components/EditMovementModal';
 import { ConfirmModal, KpiCard } from '../components/ui';
 import { db, getColRef, getDocRef } from '../firebase';
@@ -22,10 +23,15 @@ export default function FinanceView({
   kpis,
   config,
   movements,
+  orders = [],
   suppliers = [],
   periodFilter,
   setPeriodFilter,
   activeOperator,
+  historyScope = null,
+  historyLoading = false,
+  onLoadDateRange = null,
+  onLoadAllHistory = null,
   showToast
 }) {
   const isAdmin = activeOperator?.rol === 'Administrador';
@@ -340,29 +346,65 @@ export default function FinanceView({
       </div>
 
       {isAdmin && (
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <KpiCard
-            title="Fondo Reposición"
-            value={formatCOP(kpis.fondoReposicion)}
-            subtitle={`Pagos proveedores descontados: ${formatCOP(totalReposicionOutflows)}`}
-            icon={Package}
-            accent="indigo"
-          />
-          <KpiCard
-            title="Bolsa Costos Operativos"
-            value={formatCOP(kpis.bolsaOperativa)}
-            subtitle={`Gastos descontados: ${formatCOP(kpis.gastosOperativos)}`}
-            icon={Wallet}
-            accent="orange"
-          />
-          <KpiCard
-            title="Bolsa Utilidades Netas"
-            value={formatCOP(kpis.bolsaUtilidades)}
-            subtitle="Ganancia neta protegida"
-            icon={TrendingUp}
-            accent="emerald"
-          />
+        <div className="space-y-3">
+          {historyScope && historyScope.mode !== 'ALL' && typeof onLoadAllHistory === 'function' && (
+            <div className="rounded-xl border border-indigo-500/30 bg-indigo-500/10 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-indigo-200">
+                Las <strong>Bolsas Financieras</strong> muestran el periodo cargado ({historyScope.label}).
+                Si necesitas los saldos acumulados históricos desde el inicio, cárgalo bajo demanda.
+              </span>
+              <button
+                type="button"
+                disabled={historyLoading}
+                onClick={onLoadAllHistory}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-bold text-[11px] transition shrink-0"
+              >
+                {historyLoading ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Database className="w-3.5 h-3.5" />
+                )}
+                Cargar acumulado total
+              </button>
+            </div>
+          )}
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <KpiCard
+              title="Fondo Reposición"
+              value={formatCOP(kpis.fondoReposicion)}
+              subtitle={`Pagos proveedores descontados: ${formatCOP(totalReposicionOutflows)}`}
+              icon={Package}
+              accent="indigo"
+            />
+            <KpiCard
+              title="Bolsa Costos Operativos"
+              value={formatCOP(kpis.bolsaOperativa)}
+              subtitle={`Gastos descontados: ${formatCOP(kpis.gastosOperativos)}`}
+              icon={Wallet}
+              accent="orange"
+            />
+            <KpiCard
+              title="Bolsa Utilidades Netas"
+              value={formatCOP(kpis.bolsaUtilidades)}
+              subtitle="Ganancia neta protegida"
+              icon={TrendingUp}
+              accent="emerald"
+            />
+          </div>
         </div>
+      )}
+
+      {isAdmin && (
+        <DailyCashCloseSection
+          movements={movements}
+          orders={orders}
+          config={config}
+          historyScope={historyScope}
+          historyLoading={historyLoading}
+          onLoadDateRange={onLoadDateRange}
+          showToast={showToast}
+        />
       )}
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">

@@ -18,6 +18,7 @@ import {
   buildClientCreditStatement,
   buildClientWhatsAppChatUrl,
   buildCsvContent,
+  buildDailyCashCloseTextSummary,
   buildEditedMovementPayload,
   buildMapsDirectionsUrl,
   buildMapsRouteFromOriginUrl,
@@ -44,6 +45,7 @@ import {
   computeAdminStockDeduction,
   computeCompactedCourierRouteUpdates,
   computeCourierRouteMap,
+  computeDailyCashCloseBreakdown,
   computeDailyGoalIncomeBreakdown,
   computeFinancialKpis,
   computeOrderCancelStockRestore,
@@ -71,23 +73,27 @@ import {
   formatShiftDateWithWeekday,
   getAvailableNavigationApps,
   getBlockingCourierOrder,
+  getBogotaDateRangeIso,
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
   getDailyGoalWindow,
   getDefaultShiftType,
   getDeliveryPendingAlertState,
   getMondayOfWeek,
+  getMondayToTodayRange,
   getNavigationAppLabel,
   getNextCourierRoutePosition,
   getOrderExpectedDeliveryCollection,
   getOrderPaymentBreakdown,
   getPayrollAdvancePendingBalance,
   getPendingPayrollAdvances,
+  getPreviousMondayWeekRange,
   getProductNetStock,
   getScheduleDays,
   getScheduleWeekStart,
   getUserAssignedRoles,
   isAppleMobileDevice,
+  isDateKeyCoveredByRange,
   isDateKeyInRange,
   isDigitalPaymentMethod,
   isIsoInDateRange,
@@ -97,6 +103,7 @@ import {
   isShiftPastAssignedSchedule,
   isShortenedOpaqueMapUrlWithoutAddress,
   isWithinPeriod,
+  mergeDocsByIdDesc,
   nextConsecutivo,
   normalizePreferredNavigationApp,
   normalizeStaffRolesSelection,
@@ -3942,6 +3949,254 @@ describe('Admin zero-stock dispatches & unidades pendientes de ingresar', () => 
       valorRecibidoEntrega: 0,
       recaudoEfectivoEntrega: 0
     });
+  });
+});
+
+describe('Carga semanal acumulada desde Lunes (ahorro cuota Firestore) y Arqueo de Caja Diario', () => {
+  it('calcula el rango acumulado desde el lunes según el día de la semana en hora Bogotá', () => {
+    // Lunes 2026-12-21 -> solo lunes (1 día)
+    const mon = getMondayToTodayRange(new Date('2026-12-21T15:00:00.000Z'));
+    expect(mon.startDateKey).toBe('2026-12-21');
+    expect(mon.endDateKey).toBe('2026-12-21');
+    expect(mon.dayCount).toBe(1);
+    expect(mon.startIso).toBe('2026-12-21T05:00:00.000Z');
+
+    // Martes 2026-12-22 -> Lunes y Martes (2 días)
+    const tue = getMondayToTodayRange(new Date('2026-12-22T15:00:00.000Z'));
+    expect(tue.startDateKey).toBe('2026-12-21');
+    expect(tue.endDateKey).toBe('2026-12-22');
+    expect(tue.dayCount).toBe(2);
+
+    // Jueves 2026-12-24 -> Lun, Mar, Mié, Jue (4 días)
+    const thu = getMondayToTodayRange(new Date('2026-12-24T18:00:00.000Z'));
+    expect(thu.startDateKey).toBe('2026-12-21');
+    expect(thu.endDateKey).toBe('2026-12-24');
+    expect(thu.dayCount).toBe(4);
+
+    // Domingo 2026-12-27 -> semana completa Lun a Dom (7 días)
+    const sun = getMondayToTodayRange(new Date('2026-12-27T20:00:00.000Z'));
+    expect(sun.startDateKey).toBe('2026-12-21');
+    expect(sun.endDateKey).toBe('2026-12-27');
+    expect(sun.dayCount).toBe(7);
+
+    // Semana anterior desde el lunes actual
+    const prev = getPreviousMondayWeekRange(thu.startDateKey);
+    expect(prev.startDateKey).toBe('2026-12-14');
+    expect(prev.endDateKey).toBe('2026-12-20');
+    expect(prev.dayCount).toBe(7);
+
+    // Cobertura de fechas y fusión de documentos en vivo + históricos
+    const rangeScope = { mode: 'WEEK', ...thu };
+    expect(isDateKeyCoveredByRange('2026-12-22', rangeScope)).toBe(true);
+    expect(isDateKeyCoveredByRange('2026-12-19', rangeScope)).toBe(false);
+    expect(isDateKeyCoveredByRange('2026-10-01', { mode: 'ALL' })).toBe(true);
+
+    // getBogotaDateRangeIso ordena si vienen invertidas
+    const swapped = getBogotaDateRangeIso('2026-12-20', '2026-12-15');
+    expect(swapped.startDateKey).toBe('2026-12-15');
+    expect(swapped.endDateKey).toBe('2026-12-20');
+
+    const merged = mergeDocsByIdDesc(
+      [{ id: 'a', fecha: '2026-12-24T15:00:00Z', estado: 'Entregado' }],
+      [
+        { id: 'a', fecha: '2026-12-24T15:00:00Z', estado: 'Pendiente' },
+        { id: 'b', fecha: '2026-12-18T12:00:00Z', estado: 'Entregado' }
+      ]
+    );
+    expect(merged.map((d) => `${d.id}:${d.estado}`)).toEqual(['a:Entregado', 'b:Entregado']);
+  });
+
+  it('discrimina el cierre y arqueo de caja diario por medio de pago, domiciliario y despachador sin duplicar ingresos', () => {
+    const dateKey = '2026-12-24';
+    const orders = [
+      {
+        id: 'ord-domi-1',
+        fecha: '2026-12-24T15:00:00.000Z',
+        fechaEntrega: '2026-12-24T16:00:00.000Z',
+        estado: 'Entregado',
+        tipoEntrega: 'DOMICILIARIO',
+        domiciliarioId: 'dom1',
+        domiciliario: 'Carlos Domi',
+        despachador: 'Laura Desp',
+        total: 100000,
+        saldoPendiente: 0,
+        movimientoId: 'mov-dispatch-none'
+      },
+      {
+        id: 'ord-retiro-1',
+        fecha: '2026-12-24T17:00:00.000Z',
+        fechaEntrega: '2026-12-24T17:05:00.000Z',
+        estado: 'Entregado',
+        tipoEntrega: 'RETIRO_BODEGA',
+        despachador: 'Laura Desp',
+        total: 80000,
+        saldoPendiente: 20000,
+        saldoAFavorAplicado: 10000,
+        movimientoId: 'mov-retiro-1'
+      },
+      {
+        id: 'ord-pend-1',
+        fecha: '2026-12-24T18:00:00.000Z',
+        estado: 'Pendiente',
+        tipoEntrega: 'DOMICILIARIO',
+        domiciliarioId: 'dom1',
+        domiciliario: 'Carlos Domi',
+        despachador: 'Admin Jefe',
+        total: 60000,
+        saldoPendiente: 60000
+      }
+    ];
+
+    const movements = [
+      // Domiciliario cobra Mixto: $60k efectivo + $40k transferencia
+      {
+        id: 'mov-domi-pay',
+        tipo: 'VENTA',
+        referenciaId: 'ord-domi-1',
+        fecha: '2026-12-24T16:00:00.000Z',
+        monto: 100000,
+        medioPago: 'Mixto',
+        deltaEfectivo: 60000,
+        deltaTransferencia: 40000,
+        deltaDatafono: 0,
+        usuario: 'Carlos Domi',
+        rol: 'Domiciliario'
+      },
+      // Despachadora cobra retiro en bodega por Datáfono $50k
+      {
+        id: 'mov-retiro-1',
+        tipo: 'VENTA',
+        referenciaId: 'ord-retiro-1',
+        fecha: '2026-12-24T17:00:00.000Z',
+        monto: 50000,
+        medioPago: 'Datáfono',
+        deltaEfectivo: 0,
+        deltaTransferencia: 0,
+        deltaDatafono: 50000,
+        usuario: 'Laura Desp',
+        rol: 'Despachador'
+      },
+      // Abono cliente en efectivo recibido por Admin en bodega
+      {
+        id: 'mov-abono-1',
+        tipo: 'ABONO_CLIENTE',
+        fecha: '2026-12-24T18:10:00.000Z',
+        monto: 30000,
+        medioPago: 'Efectivo',
+        usuario: 'Admin Jefe',
+        rol: 'Administrador'
+      },
+      // Abono cliente desde Saldo a Favor -> no duplica caja
+      {
+        id: 'mov-abono-favor',
+        tipo: 'ABONO_CLIENTE',
+        fecha: '2026-12-24T18:15:00.000Z',
+        monto: 10000,
+        medioPago: 'Saldo a Favor',
+        usuario: 'Admin Jefe',
+        rol: 'Administrador'
+      },
+      // Gasto operativo en efectivo por Laura Desp
+      {
+        id: 'mov-gasto-1',
+        tipo: 'GASTO_OPERATIVO',
+        fecha: '2026-12-24T19:00:00.000Z',
+        monto: 20000,
+        medioPago: 'Efectivo',
+        usuario: 'Laura Desp',
+        rol: 'Despachador'
+      },
+      // Movimiento de otro día -> debe excluirse
+      {
+        id: 'mov-prev-day',
+        tipo: 'VENTA',
+        fecha: '2026-12-23T19:00:00.000Z',
+        monto: 500000,
+        medioPago: 'Efectivo',
+        usuario: 'Laura Desp',
+        rol: 'Despachador'
+      }
+    ];
+
+    const report = computeDailyCashCloseBreakdown({ movements, orders, dateKey });
+
+    expect(report.dateKey).toBe('2026-12-24');
+    expect(report.ingresos).toEqual({
+      efectivo: 90000,
+      transferencia: 40000,
+      datafono: 50000,
+      otros: 0,
+      total: 180000
+    });
+    expect(report.egresos).toEqual({
+      efectivo: 20000,
+      transferencia: 0,
+      datafono: 0,
+      otros: 0,
+      total: 20000
+    });
+    expect(report.neto).toEqual({
+      efectivo: 70000,
+      transferencia: 40000,
+      datafono: 50000,
+      otros: 0,
+      total: 160000
+    });
+    expect(report.creditoOtorgado).toBe(80000);
+    expect(report.saldoAFavorAplicado).toBe(10000);
+    expect(report.totalOrdersDay).toBe(3);
+    expect(report.deliveredOrdersDay).toBe(2);
+    expect(report.pendingOrdersDay).toBe(1);
+
+    // Discriminado por Domiciliario
+    expect(report.byCourier).toHaveLength(1);
+    expect(report.byCourier[0]).toMatchObject({
+      nombre: 'Carlos Domi',
+      efectivo: 60000,
+      transferencia: 40000,
+      datafono: 0,
+      totalRecaudado: 100000,
+      entregasConfirmadas: 1,
+      entregasPendientes: 1
+    });
+
+    // Discriminado por Despachador / Bodega (sin duplicar ingresos del domiciliario ni duplicar fila de Admin Jefe)
+    expect(report.byDispatcher).toHaveLength(2);
+    const laura = report.byDispatcher.find((d) => d.nombre === 'Laura Desp');
+    const admin = report.byDispatcher.find((d) => d.nombre === 'Admin Jefe');
+    expect(laura).toMatchObject({
+      ingresosDatafono: 50000,
+      totalIngresos: 50000,
+      egresosEfectivo: 20000,
+      totalEgresos: 20000,
+      netoEfectivo: -20000,
+      netoTotal: 30000,
+      despachosRegistrados: 2
+    });
+    expect(admin).toMatchObject({
+      rol: 'Administrador',
+      ingresosEfectivo: 30000,
+      totalIngresos: 30000,
+      netoTotal: 30000,
+      despachosRegistrados: 1
+    });
+
+    // Suma exacta sin doble conteo
+    const totalByActors =
+      report.byCourier.reduce((s, c) => s + c.totalRecaudado, 0) +
+      report.byDispatcher.reduce((s, d) => s + d.totalIngresos, 0);
+    expect(totalByActors).toBe(report.ingresos.total);
+
+    // Texto resumen WhatsApp con conteo físico
+    const summaryText = buildDailyCashCloseTextSummary(report, {
+      nombreBodega: 'FERCO FARMA',
+      countedCash: 70000
+    });
+    expect(summaryText).toContain('CIERRE Y ARQUEO DE CAJA');
+    expect(summaryText).toContain('RESUMEN POR MEDIO DE PAGO');
+    expect(summaryText).toContain('ARQUEO FÍSICO VS SISTEMA');
+    expect(summaryText).toContain('Carlos Domi');
+    expect(summaryText).toContain('Laura Desp');
   });
 });
 
