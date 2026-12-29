@@ -1,10 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { Building2, Database, Edit3, Package, RefreshCw, Trash2, TrendingUp, Wallet } from 'lucide-react';
-import { addDoc, deleteDoc, doc, runTransaction } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import DailyCashCloseSection from '../components/DailyCashCloseSection';
 import EditMovementModal from '../components/EditMovementModal';
 import { ConfirmModal, KpiCard } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { addDoc, db, deleteDoc, getColRef, getDocRef, runTransaction } from '../firebase';
 import {
   EXPENSE_CATEGORIES,
   SUPPLIER_EXPENSE_CATEGORY,

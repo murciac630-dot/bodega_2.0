@@ -7,9 +7,9 @@ import {
   TrendingUp,
   X
 } from 'lucide-react';
-import { doc, runTransaction } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { Modal } from './ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction } from '../firebase';
 import {
   CREDIT_ABONO_PAYMENT_METHODS,
   buildSupplierSalesReport,

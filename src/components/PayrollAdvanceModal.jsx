@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Banknote, HandCoins, Info } from 'lucide-react';
-import { addDoc } from 'firebase/firestore';
+
 import { Modal } from './ui';
-import { getColRef } from '../firebase';
+import { addDoc, getColRef } from '../firebase';
 import {
   buildPayrollAdvanceMovementPayload,
   formatCOP,

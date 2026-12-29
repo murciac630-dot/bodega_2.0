@@ -10,9 +10,9 @@ import {
   Power,
   Radio
 } from 'lucide-react';
-import { updateDoc } from 'firebase/firestore';
+
 import { ConfirmModal } from '../components/ui';
-import { getDocRef } from '../firebase';
+import { getDocRef, updateDoc } from '../firebase';
 import {
   DEFAULT_DISPATCH_CENTER,
   SHIFT_TYPES,

@@ -357,36 +357,3 @@ export const notifyDailySalesGoalReached = async ({
     }
   });
 };
-
-export const notifyPendingDeliveryReminder = async (order, elapsedMinutes = 15, milestone = 1) => {
-  if (!order) return;
-  if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-    try {
-      navigator.vibrate([260, 110, 260, 110, 260]);
-    } catch {
-      // Ignore vibration failures
-    }
-  }
-  playUrgentAlertSound();
-
-  const orderId = order.id || null;
-  const mins = Math.max(15, Math.round(Number(elapsedMinutes) || 15));
-  const title = `⏰ Entrega pendiente (${mins} min): ${order.consecutivo || 'Pedido'}`;
-  const assignee = order.domiciliario || 'Sin asignar';
-  const body = `${order.clienteNombre || 'Cliente'} · ${assignee} · Estado: ${order.estado || 'Pendiente'} (${formatCOP(order.total ?? 0)})`;
-
-  await showBrowserNotification(title, {
-    body,
-    tag: `pending-delivery-${orderId || order.consecutivo || 'ord'}-m${milestone}`,
-    vibrate: [260, 110, 260, 110, 260],
-    renotify: true,
-    requireInteraction: true,
-    data: {
-      tab: 'deliveries',
-      orderId,
-      url: orderId
-        ? `./?tab=deliveries&orderId=${encodeURIComponent(orderId)}`
-        : './?tab=deliveries'
-    }
-  });
-};

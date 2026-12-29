@@ -15,11 +15,11 @@ import {
   Truck,
   Wallet
 } from 'lucide-react';
-import { addDoc, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import PayrollAdvanceModal from '../components/PayrollAdvanceModal';
 import PayrollCompliancePanel from '../components/PayrollCompliancePanel';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { addDoc, db, deleteDoc, getColRef, getDocRef, runTransaction, updateDoc } from '../firebase';
 import {
   DEFAULT_DISPATCHER_HOURLY_RATE,
   SHIFT_TYPES,
@@ -36,6 +36,7 @@ import {
   getPayrollAdvancePendingBalance,
   getPendingPayrollAdvances,
   getScheduleWeekStart,
+  isDomiExtraSettlement,
   isIsoInDateRange,
   isPayrollAdvanceMovement,
   isShiftPastAssignedSchedule,
@@ -619,144 +620,169 @@ export default function CourierPayrollView({
       const allTargetOrders = [...targetPayableOrders, ...targetExcludedOrders];
       let finalAppliedAdvances = 0;
       let finalNetToPay = targetGrossTotal;
+      let maxOrderKeyCount = 0;
 
-      await runTransaction(db, async (tx) => {
-        const shiftSnaps = [];
-        for (const shift of targetShifts) {
-          const ref = getDocRef('shifts', shift.id);
-          shiftSnaps.push({ shift, ref, snap: await tx.get(ref) });
-        }
-
-        const orderSnaps = [];
-        for (const order of allTargetOrders) {
-          const ref = getDocRef('orders', order.id);
-          orderSnaps.push({ order, ref, snap: await tx.get(ref) });
-        }
-
-        const advanceSnaps = [];
-        for (const adv of advancesToCheck) {
-          const ref = getDocRef('movements', adv.id);
-          advanceSnaps.push({ adv, ref, snap: await tx.get(ref) });
-        }
-
-        for (const { snap } of shiftSnaps) {
-          if (!snap.exists()) {
-            throw new Error('Uno de los turnos ya no existe. Recarga e intenta de nuevo.');
+      const executeSettlementTransaction = async ({ legacyDomiExtraCompat = false } = {}) => {
+        await runTransaction(db, async (tx) => {
+          const shiftSnaps = [];
+          for (const shift of targetShifts) {
+            const ref = getDocRef('shifts', shift.id);
+            shiftSnaps.push({ shift, ref, snap: await tx.get(ref) });
           }
-          const liveShift = snap.data();
-          if (liveShift.estado === 'LIQUIDADO' || liveShift.liquidacionId) {
-            throw new Error(
-              'Uno o más turnos ya fueron liquidados por otro administrador. Se actualizó la vista.'
-            );
+
+          const orderSnaps = [];
+          for (const order of allTargetOrders) {
+            const ref = getDocRef('orders', order.id);
+            orderSnaps.push({ order, ref, snap: await tx.get(ref) });
           }
-        }
 
-        for (const { snap } of orderSnaps) {
-          if (!snap.exists()) {
-            throw new Error('Uno de los pedidos ya no existe. Recarga e intenta de nuevo.');
+          const advanceSnaps = [];
+          for (const adv of advancesToCheck) {
+            const ref = getDocRef('movements', adv.id);
+            advanceSnaps.push({ adv, ref, snap: await tx.get(ref) });
           }
-          const liveOrder = snap.data();
-          if (liveOrder.liquidacionId) {
-            throw new Error(
-              'Uno o más pedidos ya fueron liquidados por otro administrador. Se actualizó la vista.'
-            );
+
+          for (const { snap } of shiftSnaps) {
+            if (!snap.exists()) {
+              throw new Error('Uno de los turnos ya no existe. Recarga e intenta de nuevo.');
+            }
+            const liveShift = snap.data();
+            if (liveShift.estado === 'LIQUIDADO' || liveShift.liquidacionId) {
+              throw new Error(
+                'Uno o más turnos ya fueron liquidados por otro administrador. Se actualizó la vista.'
+              );
+            }
           }
-        }
 
-        const liveAdvances = [];
-        const advRefById = new Map();
-        for (const { adv, ref, snap } of advanceSnaps) {
-          if (!snap.exists()) continue;
-          const liveData = { id: adv.id, ...snap.data() };
-          if (getPayrollAdvancePendingBalance(liveData) > 0) {
-            liveAdvances.push(liveData);
-            advRefById.set(adv.id, ref);
+          for (const { snap } of orderSnaps) {
+            if (!snap.exists()) {
+              throw new Error('Uno de los pedidos ya no existe. Recarga e intenta de nuevo.');
+            }
+            const liveOrder = snap.data();
+            const keyLen = Object.keys(liveOrder || {}).length;
+            if (keyLen > maxOrderKeyCount) maxOrderKeyCount = keyLen;
+            if (liveOrder.liquidacionId) {
+              throw new Error(
+                'Uno o más pedidos ya fueron liquidados por otro administrador. Se actualizó la vista.'
+              );
+            }
           }
-        }
 
-        const liveDeduction = computePayrollAdvanceDeduction({
-          grossAmount: targetGrossTotal,
-          pendingAdvances: liveAdvances
-        });
-        finalAppliedAdvances = liveDeduction.appliedTotal;
-        finalNetToPay = liveDeduction.netToPay;
+          const liveAdvances = [];
+          const advRefById = new Map();
+          for (const { adv, ref, snap } of advanceSnaps) {
+            if (!snap.exists()) continue;
+            const liveData = { id: adv.id, ...snap.data() };
+            if (getPayrollAdvancePendingBalance(liveData) > 0) {
+              liveAdvances.push(liveData);
+              advRefById.set(adv.id, ref);
+            }
+          }
 
-        const movRef = finalNetToPay > 0 ? doc(getColRef('movements')) : null;
-
-        tx.set(settlementRef, {
-          consecutivo,
-          tipoLiquidacion: isDomiExtraScope ? 'DOMI_EXTRA' : 'SEMANAL',
-          domiciliarioId: courier.id,
-          domiciliarioNombre: courier.nombre,
-          shiftIds: targetShifts.map((s) => s.id),
-          orderIds: targetPayableOrders.map((o) => o.id),
-          excludedOrderIds: targetExcludedOrders.map((o) => o.id),
-          nocheCount: targetNocheCount,
-          madrugadaCount: targetMadrugadaCount,
-          totalTurnos: targetTotalTurnos,
-          entregasCount: targetPayableOrders.length,
-          totalDomicilios: targetTotalDomicilios,
-          totalAdelantos: finalAppliedAdvances,
-          adelantoIds: liveDeduction.updates.map((u) => u.advance.id),
-          totalPagar: finalNetToPay,
-          efectivoRecaudadoReferencia: targetEfectivoRef,
-          medioPago: settleMethod,
-          registradoEnCaja: Boolean(movRef),
-          movimientoId: movRef?.id || null,
-          notas: cleanSettleNotes,
-          fecha: nowIso,
-          liquidadoPor: activeOperator.nombre
-        });
-
-        for (const { shift, ref } of shiftSnaps) {
-          tx.update(ref, {
-            estado: 'LIQUIDADO',
-            liquidacionId: settlementRef.id,
-            ...(shift.estado === 'ACTIVO' ? { finAt: nowIso } : {})
+          const liveDeduction = computePayrollAdvanceDeduction({
+            grossAmount: targetGrossTotal,
+            pendingAdvances: liveAdvances
           });
-        }
+          finalAppliedAdvances = liveDeduction.appliedTotal;
+          finalNetToPay = liveDeduction.netToPay;
 
-        for (const { ref } of orderSnaps) {
-          tx.update(ref, {
-            liquidacionId: settlementRef.id
-          });
-        }
+          const movRef = finalNetToPay > 0 ? doc(getColRef('movements')) : null;
 
-        for (const upd of liveDeduction.updates) {
-          const advRef = advRefById.get(upd.advance.id);
-          if (!advRef) continue;
-          tx.update(advRef, {
-            montoAplicado: upd.nextMontoAplicado,
-            saldoPendienteAdelanto: upd.nextSaldoPendiente,
-            ultimaLiquidacionId: settlementRef.id,
-            ...(upd.fullySettled ? { liquidacionId: settlementRef.id } : {})
-          });
-        }
-
-        if (movRef) {
-          tx.set(movRef, {
-            consecutivo: nextConsecutivo('MOV'),
-            tipo: 'GASTO_OPERATIVO',
-            descripcion: isDomiExtraScope
-              ? finalAppliedAdvances > 0
-                ? `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
-                : `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (${targetPayableOrders.length} domis extra)`
-              : finalAppliedAdvances > 0
-                ? `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
-                : `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (${targetShifts.length} turnos + ${targetPayableOrders.length} domicilios)`,
-            observaciones: cleanSettleNotes,
-            monto: finalNetToPay,
-            costoReposicion: 0,
-            montoOperativo: -finalNetToPay,
-            montoUtilidad: 0,
+          const settlementPayload = {
+            consecutivo,
+            ...(legacyDomiExtraCompat
+              ? { esDomiExtra: true }
+              : { tipoLiquidacion: isDomiExtraScope ? 'DOMI_EXTRA' : 'SEMANAL' }),
+            domiciliarioId: courier.id,
+            domiciliarioNombre: courier.nombre,
+            ...(targetShifts.length > 0 ? { shiftIds: targetShifts.map((s) => s.id) } : {}),
+            ...(targetPayableOrders.length > 0
+              ? { orderIds: targetPayableOrders.map((o) => o.id) }
+              : {}),
+            ...(targetExcludedOrders.length > 0
+              ? { excludedOrderIds: targetExcludedOrders.map((o) => o.id) }
+              : {}),
+            ...(targetNocheCount > 0 ? { nocheCount: targetNocheCount } : {}),
+            ...(targetMadrugadaCount > 0 ? { madrugadaCount: targetMadrugadaCount } : {}),
+            totalTurnos: targetTotalTurnos,
+            entregasCount: targetPayableOrders.length,
+            totalDomicilios: targetTotalDomicilios,
+            ...(finalAppliedAdvances > 0 ? { totalAdelantos: finalAppliedAdvances } : {}),
+            ...(liveDeduction.updates.length > 0
+              ? { adelantoIds: liveDeduction.updates.map((u) => u.advance.id) }
+              : {}),
+            totalPagar: finalNetToPay,
+            efectivoRecaudadoReferencia: targetEfectivoRef,
             medioPago: settleMethod,
-            usuario: activeOperator.nombre,
-            rol: activeOperator.rol,
+            registradoEnCaja: Boolean(movRef),
+            movimientoId: movRef?.id || null,
+            notas: cleanSettleNotes,
             fecha: nowIso,
-            referenciaId: settlementRef.id
-          });
+            liquidadoPor: activeOperator.nombre
+          };
+
+          tx.set(settlementRef, settlementPayload);
+
+          for (const { shift, ref } of shiftSnaps) {
+            tx.update(ref, {
+              estado: 'LIQUIDADO',
+              liquidacionId: settlementRef.id,
+              ...(shift.estado === 'ACTIVO' ? { finAt: nowIso } : {})
+            });
+          }
+
+          for (const { ref } of orderSnaps) {
+            tx.update(ref, {
+              liquidacionId: settlementRef.id
+            });
+          }
+
+          for (const upd of liveDeduction.updates) {
+            const advRef = advRefById.get(upd.advance.id);
+            if (!advRef) continue;
+            tx.update(advRef, {
+              montoAplicado: upd.nextMontoAplicado,
+              saldoPendienteAdelanto: upd.nextSaldoPendiente,
+              ultimaLiquidacionId: settlementRef.id,
+              ...(upd.fullySettled ? { liquidacionId: settlementRef.id } : {})
+            });
+          }
+
+          if (movRef) {
+            tx.set(movRef, {
+              consecutivo: nextConsecutivo('MOV'),
+              tipo: 'GASTO_OPERATIVO',
+              descripcion: isDomiExtraScope
+                ? finalAppliedAdvances > 0
+                  ? `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+                  : `[Nómina / Domis Extra] Pago del día ${consecutivo} - ${courier.nombre} (${targetPayableOrders.length} domis extra)`
+                : finalAppliedAdvances > 0
+                  ? `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (Bruto ${formatCOP(targetGrossTotal)} - Adelantos ${formatCOP(finalAppliedAdvances)})`
+                  : `[Nómina / Domiciliarios] Liquidación semanal ${consecutivo} - ${courier.nombre} (${targetShifts.length} turnos + ${targetPayableOrders.length} domicilios)`,
+              observaciones: cleanSettleNotes,
+              monto: finalNetToPay,
+              costoReposicion: 0,
+              montoOperativo: -finalNetToPay,
+              montoUtilidad: 0,
+              medioPago: settleMethod,
+              usuario: activeOperator.nombre,
+              rol: activeOperator.rol,
+              fecha: nowIso,
+              referenciaId: settlementRef.id
+            });
+          }
+        });
+      };
+
+      try {
+        await executeSettlementTransaction({ legacyDomiExtraCompat: false });
+      } catch (txErr) {
+        if (isDomiExtraScope && txErr?.code === 'permission-denied') {
+          await executeSettlementTransaction({ legacyDomiExtraCompat: true });
+        } else {
+          throw txErr;
         }
-      });
+      }
       const hasActiveCourierOrders = orders.some(
         (o) =>
           o.domiciliarioId === courier.id &&
@@ -800,8 +826,15 @@ export default function CourierPayrollView({
             : `Liquidación semanal ${consecutivo} aplicada a ${courier.nombre}`
       );
     } catch (err) {
-      console.error(err);
-      showToast(formatFirestoreError(err, 'Error al liquidar domiciliario'), 'error');
+      console.error('Error liquidando nómina:', err, { maxOrderKeyCount, settleScope });
+      if (err?.code === 'permission-denied') {
+        showToast(
+          'Firestore bloqueó la liquidación por reglas desactualizadas (publica firestore.rules actualizado en Firebase Console).',
+          'error'
+        );
+      } else {
+        showToast(formatFirestoreError(err, 'Error al liquidar domiciliario'), 'error');
+      }
     } finally {
       setBusy(false);
     }
@@ -826,7 +859,7 @@ export default function CourierPayrollView({
     ];
     const rows = filteredCourierSettlements.map((s) => [
       s.consecutivo || s.id,
-      s.tipoLiquidacion === 'DOMI_EXTRA' ? 'Domi Extra (Diario)' : 'Semanal (Turnos + Domis)',
+      isDomiExtraSettlement(s) ? 'Domi Extra (Diario)' : 'Semanal (Turnos + Domis)',
       formatDateTime(s.fecha),
       s.domiciliarioNombre || '',
       s.nocheCount || 0,
@@ -1493,12 +1526,12 @@ export default function CourierPayrollView({
                         </span>
                         <span
                           className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                            s.tipoLiquidacion === 'DOMI_EXTRA'
+                            isDomiExtraSettlement(s)
                               ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                               : 'bg-purple-500/20 text-purple-200 border border-purple-500/30'
                           }`}
                         >
-                          {s.tipoLiquidacion === 'DOMI_EXTRA' ? 'Domi Extra' : 'Semanal'}
+                          {isDomiExtraSettlement(s) ? 'Domi Extra' : 'Semanal'}
                         </span>
                       </div>
                       <span className="text-[11px] text-slate-500">{formatDateTime(s.fecha)}</span>

@@ -282,6 +282,10 @@ export const formatFirestoreError = (
   context = ''
 ) => {
   if (!err) return fallback;
+  if (err.savedToLocalCache) {
+    const detail = err.backupSummary ? ` (${err.backupSummary})` : '';
+    return `Cupo de escritura en Firestore agotado: se guardó copia de seguridad en caché local${detail}. Podrás sincronizarla desde "Respaldo caché".`;
+  }
   const code = typeof err.code === 'string' ? err.code : '';
   if (code && FIREBASE_ERROR_MESSAGES[code]) {
     if (code === 'permission-denied') {
@@ -292,7 +296,7 @@ export const formatFirestoreError = (
     return FIREBASE_ERROR_MESSAGES[code];
   }
   const rawMessage = typeof err.message === 'string' ? err.message : '';
-  if (/quota\s*exceeded|resource[\s-]*exhausted/i.test(rawMessage)) {
+  if (/quota\s*exceeded|resource[\s_-]*exhausted/i.test(rawMessage)) {
     return FIREBASE_ERROR_MESSAGES['resource-exhausted'];
   }
   if (rawMessage.includes('INTERNAL ASSERTION FAILED')) {
@@ -6043,6 +6047,14 @@ export const buildDailyCashCloseTextSummary = (
 
   return lines.join('\n');
 };
+
+export const isDomiExtraSettlement = (settlement) =>
+  Boolean(
+    settlement &&
+      (settlement.tipoLiquidacion === 'DOMI_EXTRA' ||
+        settlement.esDomiExtra === true ||
+        String(settlement.consecutivo || '').startsWith('EXT-'))
+  );
 
 
 

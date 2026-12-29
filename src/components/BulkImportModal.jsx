@@ -1,8 +1,8 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Download, FileSpreadsheet, Upload } from 'lucide-react';
-import { doc, writeBatch } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { Modal } from './ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, writeBatch } from '../firebase';
 import {
   formatFirestoreError,
   formatQuantity,

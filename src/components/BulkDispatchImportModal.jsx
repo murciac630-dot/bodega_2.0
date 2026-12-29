@@ -8,9 +8,9 @@ import {
   Truck,
   Upload
 } from 'lucide-react';
-import { doc, runTransaction } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { Modal, StatusBadge } from './ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction } from '../firebase';
 import {
   calcularRepartoFinanciero,
   computeAdminStockDeduction,

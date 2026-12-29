@@ -4,8 +4,6 @@ import {
   ArrowDown,
   ArrowLeftRight,
   ArrowUp,
-  Bell,
-  BellOff,
   Camera,
   CheckCircle2,
   ChevronRight,
@@ -32,7 +30,7 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { doc, increment, runTransaction, writeBatch } from 'firebase/firestore';
+import { doc, increment } from 'firebase/firestore';
 import BulkDispatchImportModal from '../components/BulkDispatchImportModal';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import EditOrderModal from '../components/EditOrderModal';
@@ -45,7 +43,7 @@ import NavigationAppPickerModal from '../components/NavigationAppPickerModal';
 import PaymentProofModal from '../components/PaymentProofModal';
 import ReceiptModal from '../components/ReceiptModal';
 import { ConfirmModal, Modal, StatusBadge } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction, writeBatch } from '../firebase';
 import {
   NAVIGATION_APP_PREF_KEY,
   SHIFT_TYPES,
@@ -72,7 +70,6 @@ import {
   getCourierDeliveryInstruction,
   getCourierOrderFlowState,
   getDefaultShiftType,
-  getDeliveryPendingAlertState,
   getNavigationAppLabel,
   getOrderExpectedDeliveryCollection,
   hasResolvableNavigationDestination,
@@ -117,9 +114,7 @@ export default function DeliveriesView({
   shiftControls,
   courierShifts = [],
   focusedOrderId = null,
-  onConsumeFocusedOrder = null,
-  deliveryTimeAlertsEnabled = true,
-  onToggleDeliveryTimeAlerts = null
+  onConsumeFocusedOrder = null
 }) {
   const isDom = activeOperator.rol === 'Domiciliario';
   const isDesp = activeOperator.rol === 'Despachador';
@@ -141,14 +136,6 @@ export default function DeliveriesView({
   const [reassignCourierKey, setReassignCourierKey] = useState('');
   const [reassignRoutePosition, setReassignRoutePosition] = useState(1);
   const [reassignEsDomiExtra, setReassignEsDomiExtra] = useState(false);
-  const [pendingTimerNowMs, setPendingTimerNowMs] = useState(() => Date.now());
-
-  useEffect(() => {
-    const timer = setInterval(() => {
-      setPendingTimerNowMs(Date.now());
-    }, 30000);
-    return () => clearInterval(timer);
-  }, []);
   const [annulledForm, setAnnulledForm] = useState({
     clienteId: '',
     clienteNombre: '',
@@ -3336,31 +3323,6 @@ export default function DeliveriesView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {typeof onToggleDeliveryTimeAlerts === 'function' && (
-            <button
-              type="button"
-              onClick={onToggleDeliveryTimeAlerts}
-              title={
-                deliveryTimeAlertsEnabled
-                  ? 'Desactivar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
-                  : 'Activar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
-              }
-              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold whitespace-nowrap transition ${
-                deliveryTimeAlertsEnabled
-                  ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/40 text-amber-200'
-                  : 'bg-[#0f1229] hover:bg-[#161a38] border-slate-600/50 text-slate-400'
-              }`}
-            >
-              {deliveryTimeAlertsEnabled ? (
-                <Bell className="w-3.5 h-3.5 text-amber-300" />
-              ) : (
-                <BellOff className="w-3.5 h-3.5 text-slate-400" />
-              )}
-              <span>
-                Alertas tiempo: {deliveryTimeAlertsEnabled ? 'Activas' : 'Desactivadas'}
-              </span>
-            </button>
-          )}
           {isDom && (
             <button
               type="button"
@@ -3671,27 +3633,6 @@ export default function DeliveriesView({
                             {flowBadge.text}
                           </span>
                         )}
-                        {isActiveOrder && (() => {
-                          const timer = getDeliveryPendingAlertState(o, pendingTimerNowMs);
-                          if (!timer.active) return null;
-                          return (
-                            <span
-                              title="Alerta automática cada 15 minutos hasta confirmar la entrega"
-                              className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
-                                timer.severity === 'critical'
-                                  ? 'bg-rose-500/25 text-rose-100 border-rose-400/60 animate-pulse'
-                                  : timer.severity === 'warning'
-                                    ? 'bg-amber-500/25 text-amber-100 border-amber-400/55'
-                                    : 'bg-indigo-500/15 text-indigo-200 border-indigo-400/35'
-                              }`}
-                            >
-                              <Clock className="w-3 h-3 shrink-0" />
-                              {timer.isOverdue
-                                ? `${timer.elapsedMinutes} min pendiente · Alerta ${timer.milestone * 15}m`
-                                : `${timer.elapsedMinutes} min · alerta en ${timer.minutesUntilNext}m`}
-                            </span>
-                          );
-                        })()}
                       </div>
                       <StatusBadge status={o.estado} />
                     </div>
@@ -3880,27 +3821,6 @@ export default function DeliveriesView({
                           Pago por confirmar
                         </span>
                       )}
-                      {isActiveOrder && (() => {
-                        const timer = getDeliveryPendingAlertState(o, pendingTimerNowMs);
-                        if (!timer.active) return null;
-                        return (
-                          <span
-                            title="Alerta automática cada 15 minutos hasta confirmar la entrega"
-                            className={`text-[11px] font-extrabold px-2 py-0.5 rounded-md border inline-flex items-center gap-1 ${
-                              timer.severity === 'critical'
-                                ? 'bg-rose-500/25 text-rose-100 border-rose-400/60 animate-pulse'
-                                : timer.severity === 'warning'
-                                  ? 'bg-amber-500/25 text-amber-100 border-amber-400/55'
-                                  : 'bg-indigo-500/15 text-indigo-200 border-indigo-400/35'
-                            }`}
-                          >
-                            <Clock className="w-3 h-3 shrink-0" />
-                            {timer.isOverdue
-                              ? `${timer.elapsedMinutes} min pendiente · Alerta ${timer.milestone * 15}m`
-                              : `${timer.elapsedMinutes} min · alerta en ${timer.minutesUntilNext}m`}
-                          </span>
-                        );
-                      })()}
                     </div>
                     <div className="flex items-center gap-1.5">
                       {canReorderRoutes && routeInfo && routeInfo.totalStops > 1 && (

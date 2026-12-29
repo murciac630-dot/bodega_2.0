@@ -15,7 +15,7 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { addDoc, doc, runTransaction } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import BulkDispatchImportModal from '../components/BulkDispatchImportModal';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import DecimalQtyInput from '../components/DecimalQtyInput';
@@ -27,7 +27,7 @@ import MixtoPaymentSelector, {
   parseMixtoSplit
 } from '../components/MixtoPaymentSelector';
 import { Modal } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { addDoc, db, getColRef, getDocRef, runTransaction } from '../firebase';
 import {
   calcularRepartoFinanciero,
   calculatePosTotals,

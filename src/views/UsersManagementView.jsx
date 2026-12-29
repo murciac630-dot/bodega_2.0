@@ -1,8 +1,8 @@
 import React, { useState } from 'react';
 import { Check, Copy, Plus, ShieldCheck, Trash2 } from 'lucide-react';
-import { doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { ConfirmModal, Modal } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction, updateDoc, writeBatch } from '../firebase';
 import {
   STAFF_ROLES,
   formatFirestoreError,

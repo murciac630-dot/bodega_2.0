@@ -8,9 +8,9 @@ import {
   Search,
   Users
 } from 'lucide-react';
-import { doc, runTransaction, writeBatch } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { Modal } from './ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction, writeBatch } from '../firebase';
 import {
   buildMergedClientProposal,
   calcularRepartoFinanciero,

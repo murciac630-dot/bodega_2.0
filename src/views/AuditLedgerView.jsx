@@ -1,10 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Download, Edit3, Image as ImageIcon, ShieldCheck, Trash2 } from 'lucide-react';
-import { deleteDoc } from 'firebase/firestore';
+
 import EditMovementModal from '../components/EditMovementModal';
 import PaymentProofModal from '../components/PaymentProofModal';
 import { ConfirmModal } from '../components/ui';
-import { getDocRef } from '../firebase';
+import { deleteDoc, getDocRef } from '../firebase';
 import { formatCOP, formatDateTime, formatFirestoreError } from '../utils';
 import { logSystemActivity } from '../utils/activityLog';
 

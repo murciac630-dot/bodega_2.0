@@ -12,10 +12,10 @@ import {
   Trash2,
   Wallet
 } from 'lucide-react';
-import { addDoc, deleteDoc, doc, runTransaction, updateDoc } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import PayrollCompliancePanel from '../components/PayrollCompliancePanel';
 import { ConfirmModal, KpiCard, Modal } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { addDoc, db, deleteDoc, getColRef, getDocRef, runTransaction, updateDoc } from '../firebase';
 import {
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DISPATCHER_SHIFT_TYPE,

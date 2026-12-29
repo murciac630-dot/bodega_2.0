@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { doc, setDoc, updateDoc } from 'firebase/firestore';
-import { getColRef, getDocRef } from '../firebase';
+import { doc } from 'firebase/firestore';
+import { getColRef, getDocRef, setDoc, updateDoc } from '../firebase';
 import {
   SHIFT_TYPES,
   calculateDistanceMeters,

@@ -12,9 +12,9 @@ import {
   UserPlus,
   X
 } from 'lucide-react';
-import { deleteDoc, writeBatch } from 'firebase/firestore';
+
 import { ConfirmModal } from '../components/ui';
-import { db, getDocRef } from '../firebase';
+import { db, deleteDoc, getDocRef, writeBatch } from '../firebase';
 import {
   WEEK_DAYS,
   addDaysToDateKey,

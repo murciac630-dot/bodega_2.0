@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { doc, setDoc, updateDoc } from 'firebase/firestore';
-import { getColRef, getDocRef } from '../firebase';
+import { doc } from 'firebase/firestore';
+import { getColRef, getDocRef, setDoc, updateDoc } from '../firebase';
 import {
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DISPATCHER_SHIFT_TYPE,

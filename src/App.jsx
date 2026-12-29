@@ -5,15 +5,15 @@ import {
   signInWithEmailAndPassword,
   signOut
 } from 'firebase/auth';
-import { getDocs, limit, onSnapshot, orderBy, query, updateDoc, where, writeBatch } from 'firebase/firestore';
+import { getDocs, limit, onSnapshot, orderBy, query, where } from 'firebase/firestore';
 import {
-  AlertTriangle,
   ArrowLeftRight,
   Bell,
-  BellOff,
   CalendarDays,
   Clock,
   Coins,
+  DatabaseBackup,
+  Download,
   FileText,
   History,
   LayoutDashboard,
@@ -32,16 +32,23 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { auth, db, ensureMemoryAuthPersistence, getColRef, getDocRef, isFirebaseConfigured } from './firebase';
+import {
+  auth,
+  db,
+  ensureMemoryAuthPersistence,
+  getColRef,
+  getDocRef,
+  isFirebaseConfigured,
+  updateDoc,
+  writeBatch
+} from './firebase';
 import {
   APP_VERSION,
   DEFAULT_DAILY_SALES_GOAL,
   DEFAULT_DISPATCH_CENTER,
   DEFAULT_DISPATCHER_HOURLY_RATE,
   DEFAULT_INACTIVITY_MINUTES,
-  DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
   buildCsvContent,
-  collectDueDeliveryPendingAlerts,
   compareByDateDesc,
   compareProductsBySkuAsc,
   computeDailyGoalIncomeBreakdown,
@@ -66,7 +73,6 @@ import {
   notifyCourierShiftEvent,
   notifyDailySalesGoalReached,
   notifyNewOrderAssigned,
-  notifyPendingDeliveryReminder,
   notifyScheduleUpdated,
   notifyStaffOrderUpdate,
   registerServiceWorker,
@@ -80,6 +86,12 @@ import { FercoLogo, Toast, ViewErrorBoundary } from './components/ui';
 import QuickNotesModal from './components/QuickNotesModal';
 import BulkDispatchImportModal from './components/BulkDispatchImportModal';
 import HistoryScopeBar from './components/HistoryScopeBar';
+import QuotaBackupModal from './components/QuotaBackupModal';
+import {
+  exportBackupEntriesJson,
+  setBackupCacheOperator,
+  subscribeBackupCache
+} from './utils/firestoreQuotaCache';
 import LoginScreen from './views/LoginScreen';
 import DispatchPOSView from './views/DispatchPOSView';
 import DeliveriesView from './views/DeliveriesView';
@@ -182,6 +194,8 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [notificationState, setNotificationState] = useState(() => getNotificationStatus());
+  const [backupEntries, setBackupEntries] = useState([]);
+  const [quotaBackupOpen, setQuotaBackupOpen] = useState(false);
   const toastTimerRef = useRef(null);
   const knownCourierOrdersRef = useRef(null);
   const knownStaffOrdersRef = useRef(null);
@@ -251,6 +265,37 @@ export default function App() {
     };
   }, []);
 
+  useEffect(() => {
+    const unsubscribe = subscribeBackupCache((entries) => {
+      setBackupEntries(Array.isArray(entries) ? entries : []);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  const pendingBackupCount = useMemo(
+    () => backupEntries.filter((entry) => entry.status !== 'SYNCED').length,
+    [backupEntries]
+  );
+
+  const handleQuickDownloadBackup = useCallback(async () => {
+    try {
+      const jsonText = await exportBackupEntriesJson();
+      const blob = new Blob([jsonText], { type: 'application/json;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      link.href = url;
+      link.download = `FERCO_FARMA_Respaldo_Cache_${stamp}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      showToast('Copia de seguridad descargada (.json)');
+    } catch {
+      showToast('No fue posible descargar el archivo de respaldo', 'error');
+    }
+  }, [showToast]);
+
   const ownAssignedRoles = useMemo(() => {
     if (!user || !profileReady || !ownProfile) return [];
     if (ownProfile.id !== user.uid || ownProfile.uid !== user.uid || ownProfile.activo === false) {
@@ -281,6 +326,10 @@ export default function App() {
       setSelectedSessionRole(ownAssignedRoles[0]);
     }
   }, [user, profileReady, ownProfile, ownAssignedRoles, selectedSessionRole]);
+
+  useEffect(() => {
+    setBackupCacheOperator(activeOperator);
+  }, [activeOperator]);
 
   const userUid = user?.uid || null;
   const activeOperatorId = activeOperator?.id || null;
@@ -1160,126 +1209,6 @@ export default function App() {
     );
   }, [isAdmin, activeOperator, movements, orders, goalClockTick, config?.metaVentasDiaria, showToast]);
 
-  // Alerta recurrente cada 15 min por cada entrega pendiente desde su asignación hasta confirmar entrega
-  const DELIVERY_TIME_ALERTS_PREF_KEY = 'ferco_delivery_time_alerts_enabled_v1';
-  const [deliveryTimeAlertsEnabled, setDeliveryTimeAlertsEnabled] = useState(() => {
-    try {
-      if (typeof window !== 'undefined') {
-        const saved = window.localStorage.getItem(DELIVERY_TIME_ALERTS_PREF_KEY);
-        if (saved === 'false') return false;
-      }
-    } catch {
-      // Ignore storage access errors
-    }
-    return true;
-  });
-  const [deliveryAlertClockTick, setDeliveryAlertClockTick] = useState(0);
-  const deliveryAlertNotifiedRef = useRef(null);
-
-  const handleToggleDeliveryTimeAlerts = useCallback(() => {
-    setDeliveryTimeAlertsEnabled((prev) => {
-      const next = !prev;
-      try {
-        if (typeof window !== 'undefined') {
-          window.localStorage.setItem(DELIVERY_TIME_ALERTS_PREF_KEY, String(next));
-        }
-      } catch {
-        // Ignore storage restrictions
-      }
-      showToast(
-        next
-          ? 'Alertas de tiempo de entrega activadas (cada 15 min)'
-          : 'Alertas de tiempo de entrega desactivadas',
-        next ? 'success' : 'warning'
-      );
-      return next;
-    });
-  }, [showToast]);
-
-  useEffect(() => {
-    if (!activeOperator || !deliveryTimeAlertsEnabled) return undefined;
-    const timer = setInterval(() => {
-      setDeliveryAlertClockTick((t) => t + 1);
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [activeOperator, deliveryTimeAlertsEnabled]);
-
-  const overduePendingAlerts = useMemo(() => {
-    if (!activeOperator || !deliveryTimeAlertsEnabled) return [];
-    const { overdueOrders } = collectDueDeliveryPendingAlerts(orders, {
-      nowMs: Date.now(),
-      notifiedMap: {},
-      intervalMinutes: DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
-      isDom: isDomiciliario,
-      operatorId: activeOperator.id
-    });
-    return overdueOrders;
-  }, [activeOperator, deliveryTimeAlertsEnabled, orders, isDomiciliario, deliveryAlertClockTick]);
-
-  useEffect(() => {
-    if (!activeOperator || !deliveryTimeAlertsEnabled || orders.length === 0) return;
-    const STORAGE_KEY = 'ferco_delivery_15m_alerts_v1';
-    let notifiedMap = deliveryAlertNotifiedRef.current;
-    if (!notifiedMap) {
-      try {
-        const raw = typeof window !== 'undefined' ? window.localStorage.getItem(STORAGE_KEY) : null;
-        notifiedMap = raw ? JSON.parse(raw) : {};
-      } catch {
-        notifiedMap = {};
-      }
-      if (!notifiedMap || typeof notifiedMap !== 'object') notifiedMap = {};
-      deliveryAlertNotifiedRef.current = notifiedMap;
-    }
-
-    const { newlyDueAlerts, activeIds } = collectDueDeliveryPendingAlerts(orders, {
-      nowMs: Date.now(),
-      notifiedMap,
-      intervalMinutes: DELIVERY_PENDING_ALERT_INTERVAL_MINUTES,
-      isDom: isDomiciliario,
-      operatorId: activeOperator.id
-    });
-
-    // Limpiar del mapa pedidos ya entregados o anulados
-    let mapChanged = false;
-    Object.keys(notifiedMap).forEach((id) => {
-      if (!activeIds.has(id)) {
-        delete notifiedMap[id];
-        mapChanged = true;
-      }
-    });
-
-    if (newlyDueAlerts.length > 0) {
-      newlyDueAlerts.forEach(({ order, elapsedMinutes, milestone }) => {
-        notifiedMap[order.id] = milestone;
-        mapChanged = true;
-      });
-      const top = newlyDueAlerts[0];
-      notifyPendingDeliveryReminder(top.order, top.elapsedMinutes, top.milestone);
-      if (newlyDueAlerts.length === 1) {
-        showToast(
-          `⏰ Alerta 15m: ${top.order.consecutivo || 'Pedido'} (${top.order.clienteNombre || 'Cliente'}) lleva ${top.elapsedMinutes} min pendiente`,
-          'warning'
-        );
-      } else {
-        showToast(
-          `⏰ Alerta 15m: ${newlyDueAlerts.length} entregas llevan más de 15 min pendientes (${top.order.consecutivo}: ${top.elapsedMinutes} min)`,
-          'warning'
-        );
-      }
-    }
-
-    if (mapChanged) {
-      deliveryAlertNotifiedRef.current = { ...notifiedMap };
-      try {
-        if (typeof window !== 'undefined') {
-          window.localStorage.setItem(STORAGE_KEY, JSON.stringify(notifiedMap));
-        }
-      } catch {
-        // Ignore storage restrictions
-      }
-    }
-  }, [activeOperator, deliveryTimeAlertsEnabled, orders, isDomiciliario, deliveryAlertClockTick, showToast]);
-
   const pendingQuickNotesCount = useMemo(
     () => quickNotes.filter((n) => n.estado !== 'PROCESADA').length,
     [quickNotes]
@@ -1660,35 +1589,29 @@ export default function App() {
           </button>
           <button
             type="button"
-            onClick={handleToggleDeliveryTimeAlerts}
-            title={
-              deliveryTimeAlertsEnabled
-                ? 'Desactivar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
-                : 'Activar notificaciones de tiempo transcurrido en entregas (cada 15 min)'
-            }
+            onClick={() => setQuotaBackupOpen(true)}
+            title="Copia de seguridad local en caché ante agotamiento de cuota en Firestore"
             className={`w-full py-1.5 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-between gap-1.5 transition ${
-              deliveryTimeAlertsEnabled
-                ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/35 text-amber-200'
-                : 'bg-slate-800/70 hover:bg-slate-800 border-slate-600/50 text-slate-400'
+              pendingBackupCount > 0
+                ? 'bg-orange-500/20 hover:bg-orange-500/30 border-orange-400/50 text-orange-100 animate-pulse'
+                : 'bg-[#161a38] hover:bg-[#1e2349] border-purple-500/25 text-slate-300'
             }`}
           >
             <span className="inline-flex items-center gap-1.5 truncate">
-              {deliveryTimeAlertsEnabled ? (
-                <Bell className="w-3.5 h-3.5 text-amber-300 shrink-0" />
-              ) : (
-                <BellOff className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-              )}
-              <span className="truncate">Alertas tiempo (15m)</span>
+              <DatabaseBackup
+                className={`w-3.5 h-3.5 shrink-0 ${
+                  pendingBackupCount > 0 ? 'text-orange-300' : 'text-purple-400'
+                }`}
+              />
+              <span className="truncate">Respaldo caché</span>
             </span>
-            <span
-              className={`px-1.5 py-0.5 rounded text-[9px] font-black shrink-0 ${
-                deliveryTimeAlertsEnabled
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'bg-slate-700 text-slate-300'
-              }`}
-            >
-              {deliveryTimeAlertsEnabled ? 'ON' : 'OFF'}
-            </span>
+            {pendingBackupCount > 0 ? (
+              <span className="px-1.5 py-0.5 rounded-full text-[9px] font-black bg-orange-400 text-slate-950 shrink-0">
+                {pendingBackupCount}
+              </span>
+            ) : (
+              <span className="text-[9px] font-bold text-emerald-400 shrink-0">OK</span>
+            )}
           </button>
           {notificationState === 'granted' && (
             <button
@@ -1735,31 +1658,20 @@ export default function App() {
               </span>
             )}
           </button>
-          <button
-            type="button"
-            onClick={handleToggleDeliveryTimeAlerts}
-            title={
-              deliveryTimeAlertsEnabled
-                ? 'Alertas de tiempo de entrega activas (toca para desactivar)'
-                : 'Alertas de tiempo de entrega desactivadas (toca para activar)'
-            }
-            aria-label={
-              deliveryTimeAlertsEnabled
-                ? 'Desactivar alertas de tiempo de entrega'
-                : 'Activar alertas de tiempo de entrega'
-            }
-            className={`p-2 rounded-lg border transition ${
-              deliveryTimeAlertsEnabled
-                ? 'bg-amber-500/15 text-amber-300 border-amber-400/35'
-                : 'bg-slate-800/80 text-slate-400 border-slate-600/50'
-            }`}
-          >
-            {deliveryTimeAlertsEnabled ? (
-              <Clock className="w-4 h-4" />
-            ) : (
-              <BellOff className="w-4 h-4" />
-            )}
-          </button>
+          {pendingBackupCount > 0 && (
+            <button
+              type="button"
+              onClick={() => setQuotaBackupOpen(true)}
+              title="Respaldos guardados en caché local"
+              aria-label="Respaldos guardados en caché local"
+              className="relative p-2 rounded-lg bg-orange-500/20 text-orange-300 border border-orange-400/50 animate-pulse"
+            >
+              <DatabaseBackup className="w-4 h-4" />
+              <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-orange-400 text-slate-950 text-[9px] font-black flex items-center justify-center">
+                {pendingBackupCount}
+              </span>
+            </button>
+          )}
           {notificationState === 'granted' ? (
             <button
               type="button"
@@ -1857,30 +1769,31 @@ export default function App() {
             <div className="pt-3 mt-3 border-t border-purple-500/15 space-y-2">
               <button
                 type="button"
-                onClick={handleToggleDeliveryTimeAlerts}
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setQuotaBackupOpen(true);
+                }}
                 className={`w-full py-2 px-3 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 transition ${
-                  deliveryTimeAlertsEnabled
-                    ? 'bg-amber-500/15 border-amber-400/35 text-amber-200'
-                    : 'bg-slate-800/80 border-slate-600/50 text-slate-300'
+                  pendingBackupCount > 0
+                    ? 'bg-orange-500/20 border-orange-400/50 text-orange-100'
+                    : 'bg-[#161a38] border-purple-500/25 text-slate-300'
                 }`}
               >
                 <span className="inline-flex items-center gap-2">
-                  {deliveryTimeAlertsEnabled ? (
-                    <Bell className="w-4 h-4 text-amber-300" />
-                  ) : (
-                    <BellOff className="w-4 h-4 text-slate-400" />
-                  )}
-                  Alertas tiempo (15m)
+                  <DatabaseBackup
+                    className={`w-4 h-4 ${
+                      pendingBackupCount > 0 ? 'text-orange-300' : 'text-purple-400'
+                    }`}
+                  />
+                  Respaldo caché
                 </span>
-                <span
-                  className={`px-2 py-0.5 rounded text-[10px] font-black ${
-                    deliveryTimeAlertsEnabled
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'bg-slate-700 text-slate-300'
-                  }`}
-                >
-                  {deliveryTimeAlertsEnabled ? 'ACTIVO' : 'INACTIVO'}
-                </span>
+                {pendingBackupCount > 0 ? (
+                  <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-orange-400 text-slate-950">
+                    {pendingBackupCount}
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold text-emerald-400">OK</span>
+                )}
               </button>
               <p className="text-[11px] text-slate-400 flex items-center justify-between">
                 <span className="flex items-center gap-1.5">
@@ -1902,6 +1815,46 @@ export default function App() {
       )}
 
       <main className="flex-1 p-4 md:p-6 lg:p-8 pb-24 md:pb-8 max-w-7xl w-full mx-auto overflow-x-hidden">
+        {pendingBackupCount > 0 && (
+          <div className="mb-5 rounded-2xl border border-orange-400/55 bg-gradient-to-r from-orange-500/20 via-amber-500/15 to-rose-500/15 px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg shadow-orange-950/30">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-orange-500/25 border border-orange-400/45 flex items-center justify-center shrink-0 mt-0.5">
+                <DatabaseBackup className="w-5 h-5 text-orange-300" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-xs sm:text-sm font-extrabold text-orange-100">
+                  Copia de seguridad en caché activa: {pendingBackupCount}{' '}
+                  {pendingBackupCount === 1
+                    ? 'registro pendiente por subir a Firestore'
+                    : 'registros pendientes por subir a Firestore'}
+                </p>
+                <p className="text-[11px] text-orange-200/85 mt-0.5">
+                  Tus cambios se guardaron localmente al agotarse el cupo de escritura en la nube.
+                  Sincronízalos cuando el cupo se restablezca o descarga la copia .json.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={handleQuickDownloadBackup}
+                className="px-3 py-2 rounded-xl bg-[#161a38] hover:bg-[#1f254f] border border-orange-400/40 text-orange-100 text-xs font-bold inline-flex items-center gap-1.5 transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Descargar (.json)
+              </button>
+              <button
+                type="button"
+                onClick={() => setQuotaBackupOpen(true)}
+                className="px-3.5 py-2 rounded-xl bg-orange-500 hover:bg-orange-400 text-slate-950 text-xs font-black inline-flex items-center gap-1.5 transition"
+              >
+                <DatabaseBackup className="w-3.5 h-3.5" />
+                Ver y Sincronizar
+              </button>
+            </div>
+          </div>
+        )}
+
         {notificationState && notificationState !== 'granted' && notificationState !== 'unsupported' && (
           <div className="mb-5 bg-purple-500/15 border border-purple-500/35 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-purple-100 flex items-center gap-2">
@@ -2015,70 +1968,6 @@ export default function App() {
           </div>
         )}
 
-        {overduePendingAlerts.length > 0 && (
-          <div className="mb-4 rounded-2xl border border-amber-400/50 bg-gradient-to-r from-amber-500/15 via-rose-500/15 to-amber-500/15 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 shadow-lg shadow-amber-950/30">
-            <div className="flex items-start gap-2.5 min-w-0">
-              <div className="w-8 h-8 rounded-xl bg-amber-500/25 border border-amber-400/40 flex items-center justify-center shrink-0 mt-0.5">
-                <AlertTriangle className="w-4 h-4 text-amber-300 animate-pulse" />
-              </div>
-              <div className="min-w-0">
-                <p className="text-xs sm:text-sm font-extrabold text-amber-200">
-                  ⏰ {overduePendingAlerts.length}{' '}
-                  {overduePendingAlerts.length === 1
-                    ? 'entrega pendiente supera los 15 min'
-                    : 'entregas pendientes superan los 15 min'}
-                  <span className="ml-2 text-[10px] font-semibold text-amber-300/80">
-                    (recordatorio automático cada 15 min hasta confirmar entrega)
-                  </span>
-                </p>
-                <div className="flex flex-wrap gap-1.5 mt-1.5">
-                  {overduePendingAlerts.slice(0, 4).map(({ order, elapsedMinutes, severity }) => (
-                    <button
-                      key={order.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTab('deliveries');
-                        setFocusedOrderId(order.id);
-                      }}
-                      className={`text-[11px] font-bold px-2.5 py-1 rounded-lg border transition-colors ${
-                        severity === 'critical'
-                          ? 'bg-rose-500/25 border-rose-400/50 text-rose-100 hover:bg-rose-500/35'
-                          : 'bg-amber-500/20 border-amber-400/40 text-amber-100 hover:bg-amber-500/30'
-                      }`}
-                    >
-                      {order.consecutivo || 'Pedido'} · {elapsedMinutes} min ·{' '}
-                      {order.domiciliario || 'Sin asignar'}
-                    </button>
-                  ))}
-                  {overduePendingAlerts.length > 4 && (
-                    <span className="text-[11px] font-semibold text-amber-200/80 self-center">
-                      +{overduePendingAlerts.length - 4} más
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0 self-start sm:self-center">
-              <button
-                type="button"
-                onClick={handleToggleDeliveryTimeAlerts}
-                className="px-3 py-2 rounded-xl bg-slate-900/80 hover:bg-slate-800 border border-amber-400/35 text-amber-200 text-xs font-bold inline-flex items-center gap-1.5 transition"
-              >
-                <BellOff className="w-3.5 h-3.5" /> Desactivar alertas
-              </button>
-              {activeTab !== 'deliveries' && (
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('deliveries')}
-                  className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-black"
-                >
-                  Ver Entregas
-                </button>
-              )}
-            </div>
-          </div>
-        )}
-
         {(isAdmin || isDespachador) && (
           <HistoryScopeBar
             historyScope={historyScope}
@@ -2152,8 +2041,6 @@ export default function App() {
             courierShifts={shifts}
             focusedOrderId={focusedOrderId}
             onConsumeFocusedOrder={() => setFocusedOrderId(null)}
-            deliveryTimeAlertsEnabled={deliveryTimeAlertsEnabled}
-            onToggleDeliveryTimeAlerts={handleToggleDeliveryTimeAlerts}
           />
         )}
 
@@ -2301,6 +2188,13 @@ export default function App() {
         onSendToBulkImport={isAdmin || isDespachador ? handleSendQuickNotesToBulk : null}
         permissionDenied={quickNotesPermissionDenied}
         onRetrySync={() => setQuickNotesRetryTick((n) => n + 1)}
+      />
+
+      <QuotaBackupModal
+        isOpen={quotaBackupOpen}
+        onClose={() => setQuotaBackupOpen(false)}
+        entries={backupEntries}
+        showToast={showToast}
       />
 
       {(isAdmin || isDespachador) && (

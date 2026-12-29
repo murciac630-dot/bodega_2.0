@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Percent, Plus, Trash2 } from 'lucide-react';
-import { doc, runTransaction } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import { Modal } from './ui';
 import ClientAutocomplete from './ClientAutocomplete';
 import DecimalQtyInput from './DecimalQtyInput';
@@ -8,7 +8,7 @@ import MixtoPaymentSelector, {
   EMPTY_MIXTO_SPLIT,
   parseMixtoSplit
 } from './MixtoPaymentSelector';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction } from '../firebase';
 import {
   calcularRepartoFinanciero,
   calculatePosTotals,

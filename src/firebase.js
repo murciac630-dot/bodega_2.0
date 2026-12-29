@@ -5,8 +5,18 @@ import {
   doc,
   getFirestore,
   initializeFirestore,
-  memoryLocalCache
+  memoryLocalCache,
+  persistentLocalCache,
+  persistentMultipleTabManager
 } from 'firebase/firestore';
+import {
+  resilientAddDoc,
+  resilientDeleteDoc,
+  resilientRunTransaction,
+  resilientSetDoc,
+  resilientUpdateDoc,
+  resilientWriteBatch
+} from './utils/firestoreQuotaCache';
 
 const env = import.meta.env;
 
@@ -60,11 +70,20 @@ const createFirestore = (firebaseApp) => {
   if (!isNewApp) return getFirestore(firebaseApp);
   try {
     return initializeFirestore(firebaseApp, {
-      localCache: memoryLocalCache(),
+      localCache: persistentLocalCache({
+        tabManager: persistentMultipleTabManager()
+      }),
       experimentalAutoDetectLongPolling: true
     });
   } catch {
-    return getFirestore(firebaseApp);
+    try {
+      return initializeFirestore(firebaseApp, {
+        localCache: memoryLocalCache(),
+        experimentalAutoDetectLongPolling: true
+      });
+    } catch {
+      return getFirestore(firebaseApp);
+    }
   }
 };
 
@@ -72,3 +91,12 @@ export const db = createFirestore(app);
 
 export const getColRef = (colName) => collection(db, colName);
 export const getDocRef = (colName, docId) => doc(db, colName, docId);
+
+export {
+  resilientAddDoc as addDoc,
+  resilientSetDoc as setDoc,
+  resilientUpdateDoc as updateDoc,
+  resilientDeleteDoc as deleteDoc,
+  resilientWriteBatch as writeBatch,
+  resilientRunTransaction as runTransaction
+};

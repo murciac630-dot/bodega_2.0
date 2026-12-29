@@ -14,9 +14,9 @@ import {
   Trash2,
   Upload
 } from 'lucide-react';
-import { addDoc, deleteDoc, updateDoc } from 'firebase/firestore';
+
 import { Modal } from './ui';
-import { getColRef, getDocRef } from '../firebase';
+import { addDoc, deleteDoc, getColRef, getDocRef, updateDoc } from '../firebase';
 import {
   BULK_DISPATCH_TEMPLATE_HEADERS,
   QUICK_NOTE_TYPES,

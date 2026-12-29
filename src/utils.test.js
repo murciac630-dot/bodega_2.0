@@ -96,6 +96,7 @@ import {
   isDateKeyCoveredByRange,
   isDateKeyInRange,
   isDigitalPaymentMethod,
+  isDomiExtraSettlement,
   isIsoInDateRange,
   isOrderAssignedToCourier,
   isPayrollAdvanceMovement,
@@ -4197,6 +4198,14 @@ describe('Carga semanal acumulada desde Lunes (ahorro cuota Firestore) y Arqueo 
     expect(summaryText).toContain('ARQUEO FÍSICO VS SISTEMA');
     expect(summaryText).toContain('Carlos Domi');
     expect(summaryText).toContain('Laura Desp');
+  });
+
+  it('reconoce liquidaciones de Domis Extra por tipoLiquidacion, bandera esDomiExtra o prefijo EXT-', () => {
+    expect(isDomiExtraSettlement({ tipoLiquidacion: 'DOMI_EXTRA' })).toBe(true);
+    expect(isDomiExtraSettlement({ esDomiExtra: true })).toBe(true);
+    expect(isDomiExtraSettlement({ consecutivo: 'EXT-20261226-ABC' })).toBe(true);
+    expect(isDomiExtraSettlement({ tipoLiquidacion: 'SEMANAL', consecutivo: 'LIQ-20261226-ABC' })).toBe(false);
+    expect(isDomiExtraSettlement(null)).toBe(false);
   });
 });
 

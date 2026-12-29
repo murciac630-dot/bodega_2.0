@@ -1,7 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Clock, Crosshair, MapPin, ShieldCheck } from 'lucide-react';
-import { setDoc } from 'firebase/firestore';
-import { getDocRef } from '../firebase';
+import { getDocRef, setDoc } from '../firebase';
 import {
   DEFAULT_DAILY_SALES_GOAL,
   DEFAULT_DISPATCH_CENTER,

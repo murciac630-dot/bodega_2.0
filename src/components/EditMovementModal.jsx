@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Calculator, Save } from 'lucide-react';
-import { updateDoc } from 'firebase/firestore';
+
 import { Modal } from './ui';
-import { getDocRef } from '../firebase';
+import { getDocRef, updateDoc } from '../firebase';
 import {
   EXPENSE_CATEGORIES,
   SUPPLIER_EXPENSE_CATEGORY,

@@ -353,7 +353,7 @@ service cloud.firestore {
       }
 
       function isValidOrderBase(d) {
-        return d.keys().size() <= 80
+        return d.keys().size() <= 120
           && d.get('estado', '') in ['Pendiente', 'En Ruta', 'Entregado', 'Anulado']
           && numOrZero(d.get('total', 0)) >= 0
           && numOrZero(d.get('montoPagado', 0)) >= 0
@@ -804,7 +804,7 @@ service cloud.firestore {
     match /settlements/{settlementId} {
       function isValidSettlementPayload() {
         let d = request.resource.data;
-        return d.keys().size() <= 30
+        return d.keys().size() <= 40
           && validStringLength(d.get('domiciliarioId', ''), 1, 128)
           && d.get('totalTurnos', -1) is number
           && d.totalTurnos >= 0

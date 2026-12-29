@@ -14,14 +14,14 @@ import {
   Wallet,
   X
 } from 'lucide-react';
-import { doc, runTransaction } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import AccountStatementModal from '../components/AccountStatementModal';
 import ClientAutocomplete from '../components/ClientAutocomplete';
 import PaymentProofModal from '../components/PaymentProofModal';
 import ReceiptModal from '../components/ReceiptModal';
 import SupplierSalesReportSection from '../components/SupplierSalesReportSection';
 import { Modal, StatusBadge } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { db, getColRef, getDocRef, runTransaction } from '../firebase';
 import {
   CREDIT_ABONO_PAYMENT_METHODS,
   allocateClientPaymentWithCreditPriority,

@@ -12,12 +12,12 @@ import {
   UserCheck,
   UserX
 } from 'lucide-react';
-import { addDoc, doc, runTransaction, updateDoc, writeBatch } from 'firebase/firestore';
+import { doc } from 'firebase/firestore';
 import BulkImportModal from '../components/BulkImportModal';
 import DuplicateClientAlertModal from '../components/DuplicateClientAlertModal';
 import MergeClientsModal from '../components/MergeClientsModal';
 import { ConfirmModal, Modal } from '../components/ui';
-import { db, getColRef, getDocRef } from '../firebase';
+import { addDoc, db, getColRef, getDocRef, runTransaction, updateDoc, writeBatch } from '../firebase';
 import {
   compareClientsByNameDesc,
   compareProductsBySkuAsc,
